@@ -1,7 +1,7 @@
 {#- One entry in a list (Today, the week). Expects `r`: entries::pages::EntryRow. -#}
 <li>
   <a class="list-row pf-entry" href="{{ r.href }}">
-    <span class="pf-dot{% if !r.color.is_empty() %} pf-dot-{{ r.color }}{% else %} pf-dot-none{% endif %}" aria-hidden="true"></span>
+    <span class="pf-tile{% if !r.color.is_empty() %} pf-dot-{{ r.color }}{% else %} pf-tile-none{% endif %}" aria-hidden="true"><svg class="icon"><use href="/static/icons.svg#{% if r.running %}play{% else %}clock{% endif %}"></use></svg></span>
     <span class="list-main">
       <span class="list-title list-title-wrap">{{ r.project }}</span>
       <span class="list-sub"><span class="num">{{ r.times }}</span>{% if !r.description.is_empty() %} · {{ r.description }}{% endif %}</span>

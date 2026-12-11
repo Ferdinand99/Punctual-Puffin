@@ -319,3 +319,7 @@ err_name = "Skriv et navn på høyst 100 tegn."
 err_timezone = "Velg en tidssone fra lista."
 err_max_hours = "Skriv et helt antall timer fra 1 til 24."
 err_calendar = "Velg en helligdagskalender."
+
+[shell]
+manage = "Administrer"
+people = "Personer"

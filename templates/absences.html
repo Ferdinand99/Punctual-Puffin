@@ -1,31 +1,27 @@
 {% extends "kit/layout.html" %}
 {% import "kit/macros.html" as m %}
+{% import "partials/pf.html" as pf %}
 
 {% block content %}
 <link rel="stylesheet" href="/static/puffin.css">
-{% call m::page_header(tr("absences.title"), tr("absences.sub")) %}{% endcall %}
+{{ pf::head("sun", tr("absences.title"), tr("absences.sub")) }}
 
-{%- if let Some(p) = picker %}
-<form class="toolbar pf-picker" method="get" action="/absences">
-  <input type="hidden" name="year" value="{{ year_field }}">
-  <label class="label" for="f-user">{{ tr("people.show") }}</label>
-  <select id="f-user" name="user">
-    {%- for c in p.people %}
-    <option value="{{ c.id }}"{% if c.selected %} selected{% endif %}>{{ c.name }}</option>
-    {%- endfor %}
-  </select>
-  {{ m::button(tr("people.go"), "secondary", "", "submit", "sm") }}
-</form>
-{%- endif %}
+<div class="pf-bar">
+  <nav class="pf-pills" aria-label="{{ tr("absences.year_nav") }}">
+    <a class="btn btn-secondary btn-sm" href="{{ prev_href }}">{{ m::icon("chevron-left") }}<span>{{ year - 1 }}</span></a>
+    <span class="pf-pill-current num" aria-current="page">{{ year }}</span>
+    <a class="btn btn-secondary btn-sm" href="{{ next_href }}"><span>{{ year + 1 }}</span>{{ m::icon("chevron-right") }}</a>
+  </nav>
+  {%- if let Some(p) = picker %}
+  {{ pf::picker(p, "/absences", "year", year_field) }}
+  {%- endif %}
+  {%- if can_edit %}
+  <div class="pf-bar-end"><a class="btn btn-primary" href="#add-title">{{ m::icon("plus") }}<span>{{ tr("absences.add") }}</span></a></div>
+  {%- endif %}
+</div>
 {%- if !other_name.is_empty() %}
 {{ m::callout("info", tr1("people.viewing", "name", other_name)) }}
 {%- endif %}
-
-<nav class="toolbar pf-week-nav" aria-label="{{ tr("absences.year_nav") }}">
-  <a class="btn btn-secondary btn-sm" href="{{ prev_href }}">{{ m::icon("chevron-left") }}<span>{{ year - 1 }}</span></a>
-  <span class="pf-strip-title num">{{ year }}</span>
-  <a class="btn btn-secondary btn-sm" href="{{ next_href }}"><span>{{ year + 1 }}</span>{{ m::icon("chevron-right") }}</a>
-</nav>
 
 <div class="card pf-strip" id="vacation">
   <span class="pf-strip-title">{{ tr1("absences.vacation_title", "year", vacation.year) }}</span>
@@ -56,17 +52,18 @@
 </section>
 {%- endif %}
 
-<section class="section" aria-labelledby="list-title">
-  {% call m::section_head(tr1("absences.list_title", "year", year), "", "list-title") %}
+<section class="pf-listcard" aria-labelledby="list-title">
+  <div class="pf-listcard-head">
+    <h2 class="pf-listcard-title" id="list-title">{{ tr1("absences.list_title", "year", year) }}</h2>
     <span class="pf-strip-sums">
       <span class="num">{{ tr1("absences.holiday_total", "hours", holiday_total) }}</span>
       <span class="num">{{ tr1("absences.sickness_total", "hours", sickness_total) }}</span>
     </span>
-  {% endcall %}
+  </div>
   {%- if rows.is_empty() %}
   <p class="list-empty">{{ tr("absences.empty") }}</p>
   {%- else %}
-  <ul class="list" role="list" id="absences">
+  <ul class="list pf-rows" role="list" id="absences">
     {%- for a in rows %}
     {% include "partials/absence_row.html" %}
     {%- endfor %}
