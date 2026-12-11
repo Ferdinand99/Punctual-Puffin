@@ -5,7 +5,7 @@
 
 use jiff::civil;
 
-use crate::period;
+use crate::period::{self, HolidayCalendar};
 
 /// What kind of absence a day is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,13 +75,15 @@ impl Totals {
 
 /// The totals for the days `from` to `to` (both included); lines on other
 /// days are ignored. The target is a fifth of the weekly target for every
-/// Monday to Friday in the period, so a partial week gets a partial target.
+/// Monday to Friday in the period that is not a public holiday in `cal`, so a
+/// partial week gets a partial target. Work logged on a holiday still counts.
 pub fn totals(
     work: &[WorkLine],
     absences: &[AbsenceLine],
     weekly_target_min: Option<i64>,
     from: civil::Date,
     to: civil::Date,
+    cal: HolidayCalendar,
 ) -> Totals {
     let inside = |d: civil::Date| d >= from && d <= to;
     let (mut counted_s, mut other_s) = (0, 0);
@@ -99,7 +101,7 @@ pub fn totals(
             AbsenceKind::Sickness => sickness_s += a.minutes * 60,
         }
     }
-    let target_s = weekly_target_min.map(|w| period::target_minutes(w, from, to) * 60);
+    let target_s = weekly_target_min.map(|w| period::target_minutes(w, from, to, cal) * 60);
     let mut t = Totals {
         counted_s,
         other_s,
@@ -216,7 +218,7 @@ mod tests {
             kind: AbsenceKind::Holiday,
             minutes: 450,
         }];
-        let t = totals(&w, &a, Some(2250), from, to);
+        let t = totals(&w, &a, Some(2250), from, to, HolidayCalendar::None);
         assert_eq!(t.counted_s, 30 * H);
         assert_eq!(t.other_s, 2 * H);
         assert_eq!(t.holiday_s, 7 * H + 1800);
@@ -227,10 +229,33 @@ mod tests {
     }
 
     #[test]
+    fn public_holidays_lower_the_target_and_work_on_them_counts() {
+        // 2026-W14: Maundy Thursday and Good Friday; 7,5 h worked on each of
+        // the three other days.
+        let from = date(2026, 3, 30);
+        let to = date(2026, 4, 5);
+        let w: Vec<_> = [(3, 30), (3, 31), (4, 1)]
+            .iter()
+            .map(|&(m, d)| work((2026, m, d), Some(1), true, 7 * H + 1800))
+            .collect();
+        let t = totals(&w, &[], Some(2250), from, to, HolidayCalendar::Norway);
+        assert_eq!(t.target_s, Some(22 * H + 1800));
+        assert_eq!(t.deviation_s, Some(0));
+        // Working on Good Friday as well gives a plus.
+        let mut more = w.clone();
+        more.push(work((2026, 4, 3), Some(1), true, 2 * H));
+        let t = totals(&more, &[], Some(2250), from, to, HolidayCalendar::Norway);
+        assert_eq!(t.deviation_s, Some(2 * H));
+        // Without the calendar the same week is 15 hours short.
+        let t = totals(&w, &[], Some(2250), from, to, HolidayCalendar::None);
+        assert_eq!(t.deviation_s, Some(-15 * H));
+    }
+
+    #[test]
     fn work_without_project_is_other() {
         let (from, to) = week();
         let w = [work(WEEK_FROM, None, true, 3 * H)];
-        let t = totals(&w, &[], Some(2250), from, to);
+        let t = totals(&w, &[], Some(2250), from, to, HolidayCalendar::None);
         assert_eq!((t.counted_s, t.other_s), (0, 3 * H));
         assert_eq!(t.deviation_s, Some(-(37 * H + 1800)));
     }
@@ -250,7 +275,7 @@ mod tests {
                 minutes: 60,
             },
         ];
-        let t = totals(&[], &a, Some(2250), from, to);
+        let t = totals(&[], &a, Some(2250), from, to, HolidayCalendar::None);
         assert_eq!((t.sickness_s, t.holiday_s), (8 * H + 1800, 0));
         assert_eq!(t.sum_s(), 8 * H + 1800);
     }
@@ -261,7 +286,7 @@ mod tests {
         let w: Vec<_> = (7..=11)
             .map(|d| work((2026, 12, d), Some(7), true, 7 * H + 1800))
             .collect();
-        let t = totals(&w, &[], Some(2250), from, to);
+        let t = totals(&w, &[], Some(2250), from, to, HolidayCalendar::None);
         assert_eq!(t.counted_s, 37 * H + 1800);
         assert_eq!(t.deviation_s, Some(0));
     }
@@ -270,7 +295,7 @@ mod tests {
     fn no_target_means_no_deviation() {
         let (from, to) = week();
         let w = [work(WEEK_FROM, Some(1), true, H)];
-        let t = totals(&w, &[], None, from, to);
+        let t = totals(&w, &[], None, from, to, HolidayCalendar::None);
         assert_eq!((t.target_s, t.deviation_s), (None, None));
         assert_eq!(t.counted_s, H);
     }
@@ -284,7 +309,7 @@ mod tests {
             work((2026, 12, 8), Some(1), true, 9 * H), // before the range
             work((2026, 12, 9), Some(1), true, 8 * H),
         ];
-        let t = totals(&w, &[], Some(2250), from, to);
+        let t = totals(&w, &[], Some(2250), from, to, HolidayCalendar::None);
         assert_eq!(t.counted_s, 8 * H);
         assert_eq!(t.target_s, Some(22 * H + 1800));
         assert_eq!(t.deviation_s, Some(8 * H - (22 * H + 1800)));
@@ -315,7 +340,14 @@ mod tests {
             });
         }
         assert_eq!(lines[6].seconds, 7 * H);
-        let t = totals(&lines, &[], None, w13.monday(), w13.days()[6]);
+        let t = totals(
+            &lines,
+            &[],
+            None,
+            w13.monday(),
+            w13.days()[6],
+            HolidayCalendar::None,
+        );
         assert_eq!(t.counted_s, 49 * H);
     }
 

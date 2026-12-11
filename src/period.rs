@@ -314,21 +314,115 @@ pub fn day_target_minutes(weekly_target_min: i64) -> i64 {
     weekly_target_min / 5
 }
 
+/// Which public holidays lower the target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum HolidayCalendar {
+    /// The Norwegian public holidays (see [`holidays_no`]).
+    #[default]
+    Norway,
+    /// No public holidays: every Monday to Friday counts.
+    None,
+}
+
+impl HolidayCalendar {
+    /// The stored form: `"no"` or `"none"`.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Norway => "no",
+            Self::None => "none",
+        }
+    }
+
+    /// The reverse of [`as_str`](Self::as_str).
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "no" => Some(Self::Norway),
+            "none" => Some(Self::None),
+            _ => None,
+        }
+    }
+}
+
+/// Easter Sunday of `year` in the Gregorian calendar (the Meeus/Jones/Butcher
+/// algorithm).
+fn easter_sunday(year: i16) -> Option<civil::Date> {
+    let y = i32::from(year);
+    let (a, b, c) = (y % 19, y / 100, y % 100);
+    let (d, e) = (b / 4, b % 4);
+    let f = (b + 8) / 25;
+    let g = (b - f + 1) / 3;
+    let h = (19 * a + b - d - g + 15) % 30;
+    let (i, k) = (c / 4, c % 4);
+    let l = (32 + 2 * e + 2 * i - h - k) % 7;
+    let m = (a + 11 * h + 22 * l) / 451;
+    let month = (h + l - 7 * m + 114) / 31;
+    let day = (h + l - 7 * m + 114) % 31 + 1;
+    civil::Date::new(year, i8::try_from(month).ok()?, i8::try_from(day).ok()?).ok()
+}
+
+/// The Norwegian public holidays of `year`, in date order: 1 January, Maundy
+/// Thursday, Good Friday, Easter Monday, 1 May, 17 May, Ascension Day (39
+/// days after Easter), Whit Monday (50 days after Easter), and 25 and 26
+/// December. Christmas Eve and New Year's Eve are not public holidays.
+pub fn holidays_no(year: i16) -> Vec<civil::Date> {
+    let mut days: Vec<civil::Date> = [(1, 1), (5, 1), (5, 17), (12, 25), (12, 26)]
+        .into_iter()
+        .filter_map(|(m, d)| civil::Date::new(year, m, d).ok())
+        .collect();
+    if let Some(easter) = easter_sunday(year) {
+        for offset in [-3, -2, 1, 39, 50] {
+            if let Ok(d) = easter.checked_add(Span::new().days(offset)) {
+                days.push(d);
+            }
+        }
+    }
+    days.sort_unstable();
+    days
+}
+
+/// Whether `d` is a public holiday in `cal`.
+pub fn is_holiday(cal: HolidayCalendar, d: civil::Date) -> bool {
+    match cal {
+        HolidayCalendar::Norway => holidays_no(d.year()).contains(&d),
+        HolidayCalendar::None => false,
+    }
+}
+
 /// The target for the days `from` to `to` (both included): a fifth of the
-/// weekly target for every Monday to Friday. Zero when `from` is after `to`.
-pub fn target_minutes(weekly_target_min: i64, from: civil::Date, to: civil::Date) -> i64 {
-    let mut weekdays: i64 = 0;
+/// weekly target for every Monday to Friday that is not a public holiday in
+/// `cal`. Holidays on a Saturday or Sunday change nothing. Zero when `from`
+/// is after `to`.
+pub fn target_minutes(
+    weekly_target_min: i64,
+    from: civil::Date,
+    to: civil::Date,
+    cal: HolidayCalendar,
+) -> i64 {
+    let mut workdays: i64 = 0;
+    // The holidays of the year being walked, found once per year.
+    let mut holidays: (i16, Vec<civil::Date>) = (i16::MIN, Vec::new());
     let mut d = from;
     while d <= to {
         if !matches!(d.weekday(), Weekday::Saturday | Weekday::Sunday) {
-            weekdays += 1;
+            let off = match cal {
+                HolidayCalendar::None => false,
+                HolidayCalendar::Norway => {
+                    if holidays.0 != d.year() {
+                        holidays = (d.year(), holidays_no(d.year()));
+                    }
+                    holidays.1.contains(&d)
+                }
+            };
+            if !off {
+                workdays += 1;
+            }
         }
         match d.tomorrow() {
             Ok(next) => d = next,
             Err(_) => break,
         }
     }
-    weekdays * weekly_target_min / 5
+    workdays * weekly_target_min / 5
 }
 
 /// Hours with two decimals, a comma and a real minus sign: `7,50`, `−2,00`.
@@ -746,7 +840,12 @@ mod tests {
     fn target_prorated_for_partial_week() {
         // Wednesday to Sunday of 2026-W50: three weekdays.
         assert_eq!(
-            target_minutes(2250, date(2026, 12, 9), date(2026, 12, 13)),
+            target_minutes(
+                2250,
+                date(2026, 12, 9),
+                date(2026, 12, 13),
+                HolidayCalendar::None
+            ),
             1350
         );
     }
@@ -754,23 +853,154 @@ mod tests {
     #[test]
     fn target_for_full_and_multi_week_and_empty_ranges() {
         assert_eq!(
-            target_minutes(2250, date(2026, 12, 7), date(2026, 12, 13)),
+            target_minutes(
+                2250,
+                date(2026, 12, 7),
+                date(2026, 12, 13),
+                HolidayCalendar::None
+            ),
             2250
         );
         assert_eq!(
-            target_minutes(2250, date(2026, 12, 7), date(2026, 12, 20)),
+            target_minutes(
+                2250,
+                date(2026, 12, 7),
+                date(2026, 12, 20),
+                HolidayCalendar::None
+            ),
             4500
         );
         // Weekend only, and from after to.
         assert_eq!(
-            target_minutes(2250, date(2026, 12, 12), date(2026, 12, 13)),
+            target_minutes(
+                2250,
+                date(2026, 12, 12),
+                date(2026, 12, 13),
+                HolidayCalendar::None
+            ),
             0
         );
         assert_eq!(
-            target_minutes(2250, date(2026, 12, 13), date(2026, 12, 7)),
+            target_minutes(
+                2250,
+                date(2026, 12, 13),
+                date(2026, 12, 7),
+                HolidayCalendar::None
+            ),
             0
         );
-        assert_eq!(target_minutes(0, date(2026, 12, 7), date(2026, 12, 13)), 0);
+        assert_eq!(
+            target_minutes(
+                0,
+                date(2026, 12, 7),
+                date(2026, 12, 13),
+                HolidayCalendar::None
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn easter_dates_for_known_years() {
+        for (y, m, d) in [
+            (2000, 4, 23),
+            (2011, 4, 24),
+            (2019, 4, 21),
+            (2024, 3, 31),
+            (2025, 4, 20),
+            (2026, 4, 5),
+            (2027, 3, 28),
+            (2038, 4, 25),
+        ] {
+            assert_eq!(easter_sunday(y), Some(date(y, m, d)), "{y}");
+        }
+    }
+
+    #[test]
+    fn norwegian_holidays_of_2026() {
+        assert_eq!(
+            holidays_no(2026),
+            [
+                date(2026, 1, 1),
+                date(2026, 4, 2),
+                date(2026, 4, 3),
+                date(2026, 4, 6),
+                date(2026, 5, 1),
+                date(2026, 5, 14),
+                date(2026, 5, 17),
+                date(2026, 5, 25),
+                date(2026, 12, 25),
+                date(2026, 12, 26),
+            ]
+        );
+        // Not holidays: the eves.
+        assert!(!is_holiday(HolidayCalendar::Norway, date(2026, 12, 24)));
+        assert!(!is_holiday(HolidayCalendar::Norway, date(2026, 12, 31)));
+        assert!(is_holiday(HolidayCalendar::Norway, date(2026, 5, 17)));
+        assert!(!is_holiday(HolidayCalendar::None, date(2026, 5, 17)));
+    }
+
+    #[test]
+    fn holiday_calendar_round_trips_and_defaults_to_norway() {
+        assert_eq!(HolidayCalendar::default(), HolidayCalendar::Norway);
+        for c in [HolidayCalendar::Norway, HolidayCalendar::None] {
+            assert_eq!(HolidayCalendar::parse(c.as_str()), Some(c));
+        }
+        assert_eq!(HolidayCalendar::parse("se"), None);
+        assert_eq!(HolidayCalendar::Norway.as_str(), "no");
+    }
+
+    #[test]
+    fn easter_week_target_loses_the_holidays() {
+        let no = HolidayCalendar::Norway;
+        // 2026-W14 (30 March to 5 April): Maundy Thursday and Good Friday.
+        let w14 = IsoWeek::parse("2026-W14").unwrap();
+        assert_eq!(target_minutes(2250, w14.monday(), w14.days()[6], no), 1350);
+        // 2026-W15 starts with Easter Monday.
+        let w15 = w14.next();
+        assert_eq!(target_minutes(2250, w15.monday(), w15.days()[6], no), 1800);
+        // Across both weeks: 10 weekdays minus 3 holidays.
+        assert_eq!(target_minutes(2250, w14.monday(), w15.days()[6], no), 3150);
+        // Without the calendar nothing changes.
+        let none = HolidayCalendar::None;
+        assert_eq!(
+            target_minutes(2250, w14.monday(), w14.days()[6], none),
+            2250
+        );
+    }
+
+    #[test]
+    fn holiday_on_a_weekend_removes_nothing() {
+        let no = HolidayCalendar::Norway;
+        // 17 May 2026 is a Sunday; 26 December 2026 is a Saturday.
+        let w20 = IsoWeek::parse("2026-W20").unwrap();
+        assert!(w20.days().contains(&date(2026, 5, 17)));
+        // Only Ascension Day (Thursday 14 May) lowers that week, not Sunday 17 May.
+        assert_eq!(target_minutes(2250, w20.monday(), w20.days()[6], no), 1800);
+        assert_eq!(
+            target_minutes(2250, w20.monday(), w20.days()[6], no),
+            target_minutes(2250, w20.monday(), date(2026, 5, 16), no)
+        );
+        assert_eq!(
+            target_minutes(2250, date(2026, 12, 26), date(2026, 12, 26), no),
+            0
+        );
+    }
+
+    #[test]
+    fn holiday_on_a_weekday_in_a_year_change_week() {
+        let no = HolidayCalendar::Norway;
+        // 2026-W53 (28 December to 3 January) holds Friday 1 January 2027.
+        let w = IsoWeek::parse("2026-W53").unwrap();
+        assert_eq!(target_minutes(2250, w.monday(), w.days()[6], no), 1800);
+        // 2026-W52: Friday 25 December; Saturday 26 December changes nothing.
+        let w = IsoWeek::parse("2026-W52").unwrap();
+        assert_eq!(target_minutes(2250, w.monday(), w.days()[6], no), 1800);
+        // A range over the year change finds the holidays of both years.
+        assert_eq!(
+            target_minutes(2250, date(2026, 12, 21), date(2027, 1, 3), no),
+            2250 * 2 - 900
+        );
     }
 
     #[test]
