@@ -321,3 +321,7 @@ err_name = "Enter a name of at most 100 characters."
 err_timezone = "Pick a time zone from the list."
 err_max_hours = "Enter a whole number of hours from 1 to 24."
 err_calendar = "Pick a public holiday calendar."
+
+[shell]
+manage = "Manage"
+people = "People"

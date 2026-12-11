@@ -1,0 +1,32 @@
+{#-
+  Puffin's page parts in the layout of the Hedgerow web vault (static/puffin.css):
+      {% import "partials/pf.html" as pf %}
+  A title with its picture, and the person picker for administrators.
+-#}
+
+{#- The page's title with the picture of its side-menu entry. -#}
+{% macro head(icon_name, title, subtitle = "") -%}
+<header class="page-head pf-head">
+  <h1 class="page-title pf-title"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#{{ icon_name }}"></use></svg><span>{{ title }}</span></h1>
+  {%- if !subtitle.is_empty() %}
+  <p class="page-sub">{{ subtitle }}</p>
+  {%- endif %}
+</header>
+{%- endmacro %}
+
+{#- Whose time the page shows (administrators). `keep_name`/`keep_value` is a
+    query field the page keeps (the week, the year); empty for none. -#}
+{% macro picker(choices, action, keep_name = "", keep_value = "") -%}
+<form class="pf-person" method="get" action="{{ action }}">
+  {%- if !keep_name.is_empty() %}
+  <input type="hidden" name="{{ keep_name }}" value="{{ keep_value }}">
+  {%- endif %}
+  <label class="pf-person-label" for="f-user"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#user"></use></svg><span>{{ tr("people.show") }}</span></label>
+  <select id="f-user" name="user">
+    {%- for c in choices.people %}
+    <option value="{{ c.id }}"{% if c.selected %} selected{% endif %}>{{ c.name }}</option>
+    {%- endfor %}
+  </select>
+  <button type="submit" class="btn btn-secondary btn-sm"><span>{{ tr("people.go") }}</span></button>
+</form>
+{%- endmacro %}

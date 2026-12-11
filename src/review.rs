@@ -30,10 +30,10 @@ use std::collections::HashMap;
 use askama::Template;
 use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::Uri;
+use axum::http::{Uri, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get as on_get, post};
-use axum::{Extension, Router};
+use axum::{Extension, Json, Router};
 use axum_extra::extract::cookie::SignedCookieJar;
 use jiff::Timestamp;
 use jiff::civil;
@@ -673,6 +673,25 @@ pub fn router() -> Router<Core> {
         .route("/review/approve", post(approve_one))
         .route("/review/revert", post(revert_one))
         .route("/review/approve-week", post(approve_whole_week))
+        .route("/review/count", on_get(count))
+}
+
+/// `GET /review/count`: how many things in the signed-in person's own time
+/// need a look (`{"count": n}`), the number the side menu shows beside the
+/// review page. The same list as the page's ([`pending`]).
+async fn count(State(core): State<Core>, user: CurrentUser) -> ApiResult<Response> {
+    let uid = user.id;
+    let n = core
+        .with_conn(move |c| {
+            let org = org::org(c)?;
+            Ok(pending(c, org.id, uid)?.len())
+        })
+        .await?;
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({ "count": n })),
+    )
+        .into_response())
 }
 
 /// One item on the page.
