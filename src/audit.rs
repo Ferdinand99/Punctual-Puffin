@@ -39,6 +39,8 @@ pub enum Subject {
     /// A person's own settings (weekly target, vacation days, workout
     /// project); the id is the user's.
     Member(i64),
+    /// A file handed out (a row in `exports`).
+    Export(i64),
     Org,
 }
 
@@ -55,6 +57,7 @@ impl Subject {
             Subject::Zone(_) => "zone",
             Subject::HookKey(_) => "hook_key",
             Subject::Member(_) => "member",
+            Subject::Export(_) => "export",
             Subject::Org => "org",
         }
     }
@@ -70,7 +73,8 @@ impl Subject {
             | Subject::Tag(id)
             | Subject::Zone(id)
             | Subject::HookKey(id)
-            | Subject::Member(id) => *id,
+            | Subject::Member(id)
+            | Subject::Export(id) => *id,
             Subject::Org => ORG_ID,
         }
     }

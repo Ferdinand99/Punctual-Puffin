@@ -27,10 +27,11 @@ fn side_link<'a>(nav: &'a str, href: &str) -> Option<&'a str> {
 }
 
 /// Everybody's entries, in order.
-const EVERYONE: [&str; 7] = [
+const EVERYONE: [&str; 8] = [
     "/",
     "/entries",
     "/absences",
+    "/timesheet",
     "/review",
     "/settings/projects",
     "/settings/me",
@@ -77,6 +78,7 @@ async fn the_current_page_is_marked() {
         ("/", "/"),
         ("/entries", "/entries"),
         ("/absences", "/absences"),
+        ("/timesheet", "/timesheet"),
         ("/review", "/review"),
         ("/settings/projects", "/settings/projects"),
         ("/settings/me", "/settings/me"),
@@ -137,6 +139,7 @@ async fn the_menu_speaks_norwegian() {
         "I dag",
         "Oppføringer",
         "Fravær",
+        "Timeliste",
         "Må sjekkes",
         "Prosjekter",
         "Meg",

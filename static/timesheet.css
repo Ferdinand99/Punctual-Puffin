@@ -1,0 +1,138 @@
+/* The timesheet page (templates/timesheet.html, timesheet_confirm.html). The
+   bar, list cards and badges come from puffin.css and the kit; this file only
+   adds what the sheet's tables and sums need. */
+
+.pf-sheet-period {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 8px;
+}
+.pf-sheet-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.pf-sheet-field input {
+  min-width: 10.5rem;
+}
+
+.pf-sheet-download {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3) var(--sp-5);
+  padding: var(--sp-4);
+}
+.pf-sheet-download-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px 20px;
+}
+
+.pf-sheet-table th[scope="row"] {
+  font-weight: 600;
+  white-space: nowrap;
+  vertical-align: top;
+}
+.pf-sheet-table td,
+.pf-sheet-table th {
+  padding-top: 8px;
+  padding-bottom: 8px;
+}
+.pf-sheet-table .num {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.pf-sheet-table tbody.pf-sheet-day + tbody.pf-sheet-day > tr:first-child > * {
+  border-top: 1px solid var(--line);
+}
+.pf-sheet-sum td {
+  font-weight: 600;
+  white-space: nowrap;
+}
+.pf-sheet-absence td:nth-child(2) {
+  font-style: italic;
+}
+.pf-sheet-text {
+  margin-inline-end: 6px;
+}
+.pf-sheet-table .badge {
+  margin-block: 2px;
+}
+
+.pf-sheet-sums {
+  display: grid;
+  grid-template-columns: minmax(0, 22rem);
+  gap: 2px;
+  margin: 0;
+  padding: 12px 16px 16px;
+  font-size: 0.875rem;
+}
+.pf-sheet-sums-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+}
+.pf-sheet-sums-row dt,
+.pf-sheet-sums-row dd {
+  margin: 0;
+}
+.pf-sheet-sums-row.is-strong {
+  font-weight: 600;
+}
+.pf-sheet-vacation {
+  margin: 0;
+  padding: 0 16px 16px;
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+
+.pf-sheet-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+  padding: var(--sp-4);
+}
+.pf-sheet-confirm .pf-sheet-vacation {
+  padding: 0;
+}
+.pf-sheet-footnote {
+  font-size: 0.8125rem;
+}
+.pf-sheet-confirm-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.pf-sheet-download .section-title,
+.pf-sheet-download .section-sub {
+  margin: 0;
+}
+
+/* Phones: the period form takes its own line. */
+@media (max-width: 720px) {
+  .pf-sheet-period {
+    flex: 1 1 100%;
+  }
+  .pf-sheet-field {
+    flex: 1 1 8rem;
+  }
+  .pf-sheet-field input {
+    min-width: 0;
+  }
+  /* The clock times stay in the Word file; the hours stay in view. */
+  .pf-sheet-table .pf-sheet-time {
+    display: none;
+  }
+  .pf-sheet-table td,
+  .pf-sheet-table th {
+    padding-inline: 10px;
+  }
+}
+.pf-sheet-sum .text-muted {
+  font-weight: 400;
+}
