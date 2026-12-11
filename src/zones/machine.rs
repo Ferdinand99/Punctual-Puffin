@@ -21,6 +21,7 @@ use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
 
 use crate::db::whole_seconds;
+use crate::period::next_midnight;
 
 /// How a zone turns events into entries.
 #[derive(Debug, Clone)]
@@ -304,15 +305,6 @@ fn plus(t: Timestamp, d: SignedDuration) -> Timestamp {
     } else {
         Timestamp::MAX
     })
-}
-
-/// The first instant of the local day after the one `t` falls on.
-fn next_midnight(t: Timestamp, tz: &TimeZone) -> Timestamp {
-    t.to_zoned(tz.clone())
-        .date()
-        .tomorrow()
-        .and_then(|day| day.to_zoned(tz.clone()))
-        .map_or(Timestamp::MAX, |z| z.timestamp())
 }
 
 #[cfg(test)]
