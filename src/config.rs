@@ -5,7 +5,7 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches, Parser};
 
 /// Punctual Puffin: a self-hosted time tracker with location-based entries.
 #[derive(Debug, Clone, Parser)]
@@ -33,6 +33,24 @@ pub struct Config {
 }
 
 impl Config {
+    /// Parses `args` without reading the `PUFFIN_*` environment variables, so
+    /// that tests of the defaults give the same answer on every machine.
+    ///
+    /// # Errors
+    /// If `args` are not valid flags.
+    pub fn try_parse_from_ignoring_env<I, T>(args: I) -> Result<Self, clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<std::ffi::OsString> + Clone,
+    {
+        let mut command = Self::command();
+        for id in ["data_dir", "host", "port", "public_url"] {
+            command = command.mut_arg(id, |arg| arg.env(clap::builder::Resettable::Reset));
+        }
+        let matches = command.try_get_matches_from(args)?;
+        Self::from_arg_matches(&matches)
+    }
+
     pub fn bind_addr(&self) -> SocketAddr {
         SocketAddr::new(self.host, self.port)
     }
@@ -57,12 +75,12 @@ mod tests {
 
     #[test]
     fn flags_and_defaults() {
-        let c = Config::try_parse_from(["punctual-puffin"]).unwrap();
+        let c = Config::try_parse_from_ignoring_env(["punctual-puffin"]).unwrap();
         assert_eq!(c.port, 3020);
         assert_eq!(c.data_dir, PathBuf::from("./data"));
         assert_eq!(c.bind_addr().to_string(), "0.0.0.0:3020");
         assert_eq!(c.public_url, None);
-        let c = Config::try_parse_from([
+        let c = Config::try_parse_from_ignoring_env([
             "punctual-puffin",
             "--port",
             "8080",

@@ -1,10 +1,10 @@
 /* Punctual Puffin's own touches on the family design system (style.css is the
    kit's). The family's purple stays the interactive colour (links, focus,
-   buttons) on every page, the kit's included; the puffin's orange marks
-   Puffin's own things. Orange text on a light background fails contrast, so
-   text uses a deep orange there. */
+   buttons) on every page, the kit's included; the puffin's red-orange marks
+   Puffin's own things. Red-orange text on a light background fails contrast
+   at the brand tone, so text uses a deeper one there (same tokens as site/). */
 :root {
-  --accent: #ff8a3d;
-  --accent-text: light-dark(#a24a00, #ff8a3d);
-  --accent-fill: light-dark(rgba(255, 138, 61, 0.16), rgba(255, 138, 61, 0.14));
+  --accent: #e8402a;
+  --accent-text: light-dark(#c4301b, #ff6a52);
+  --accent-fill: light-dark(rgba(232, 64, 42, 0.11), rgba(232, 64, 42, 0.17));
 }

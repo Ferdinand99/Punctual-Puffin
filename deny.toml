@@ -1,4 +1,5 @@
-# cargo-deny configuration, used by the Audit workflow (advisories only).
+# cargo-deny configuration, used by the Audit workflow (advisories, sources and bans).
+# Licences are not checked here: scripts/notices.sh and about.toml enforce the allowlist in CI.
 [advisories]
 ignore = [
     # basic-toml is unmaintained. askama's derive macro uses it at build time to

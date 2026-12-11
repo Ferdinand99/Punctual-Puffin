@@ -22,6 +22,8 @@ rust-toolchain.toml
 # Not needed to build the binary
 docs/
 assets/
+# ...except the fonts that the PDF export embeds (added with that feature).
+!assets/fonts/
 tests/
 *.md
 docker-compose*.yml

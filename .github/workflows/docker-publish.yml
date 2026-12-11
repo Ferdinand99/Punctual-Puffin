@@ -7,15 +7,15 @@
 #   release (called by release-please.yml with the new tag)
 #                    -> :X.Y.Z, :X.Y, :X, :latest
 #   push tag vX.Y.Z  -> same as a release (for tags pushed by hand)
-#   push to main     -> :edge
-#   manual run       -> same as the ref it runs on
+#   manual run       -> run it on a tag (same as pushing that tag)
+#
+# Nothing is published from branches: Puffin has no image until its first release.
 #
 # Pull requests build the image for both architectures in ci.yml without pushing.
 name: Docker images
 
 on:
   push:
-    branches: [main]
     tags: ["v[0-9]+.[0-9]+.[0-9]+", "v[0-9]+.[0-9]+.[0-9]+-*"]
   workflow_dispatch:
   workflow_call:
@@ -76,7 +76,6 @@ jobs:
           tags: |
             type=semver,pattern={{version}},value=${{ inputs.tag }},enable=${{ inputs.tag != '' }}
             type=semver,pattern={{version}},enable=${{ inputs.tag == '' && startsWith(github.ref, 'refs/tags/v') }}
-            type=edge,branch=main,enable=${{ inputs.tag == '' }}
             type=ref,event=branch,enable=${{ inputs.tag == '' }}
 
       - name: Build and push by digest
@@ -150,7 +149,6 @@ jobs:
             type=semver,pattern={{major}}.{{minor}},enable=${{ inputs.tag == '' }}
             type=semver,pattern={{major}},enable=${{ inputs.tag == '' }}
             type=raw,value=latest,enable=${{ inputs.tag != '' || startsWith(github.ref, 'refs/tags/v') }}
-            type=edge,branch=main,enable=${{ inputs.tag == '' }}
 
       - name: Create and push manifest
         working-directory: ${{ runner.temp }}/digests

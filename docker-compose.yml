@@ -1,7 +1,9 @@
 services:
   punctual-puffin:
-    image: ghcr.io/ferdinand99/punctual-puffin:latest
-    # build: { context: ., target: server }  # build from this checkout instead of pulling the image
+    # There is no published image before the first release: build from this checkout.
+    build: { context: ., target: server }
+    # After the first release, pull the image instead (and drop the build line):
+    # image: ghcr.io/ferdinand99/punctual-puffin:latest
     container_name: punctual-puffin
     restart: unless-stopped
     ports:
@@ -13,9 +15,9 @@ services:
       - ./data:/data
     environment:
       - PUFFIN_DATA_DIR=/data
-      # - PUFFIN_PUBLIC_URL=https://time.example.com  # the address people use; without it, each request's own
+      # - PUFFIN_PUBLIC_URL=https://time.example.com  # the address people use; without it, each request's own address is used
       # - PUFFIN_TRUST_PROXY=1             # behind a reverse proxy (Caddy/Traefik/nginx) that sets X-Forwarded-*
-      # - PUFFIN_SETUP_TOKEN=change-me     # /setup only opens with ?token=change-me (unset: a random one is logged at the first start)
+      # - PUFFIN_SETUP_TOKEN=<a long random value>  # /setup only opens with ?token=<that value> (generate one, for example with `openssl rand -hex 32`; unset: a random one is logged at the first start)
       # - PUFFIN_SETUP_OPEN=1              # scripted installs: /setup needs no token
       # - TZ=Europe/Oslo                   # log timestamps
       # - RUST_LOG=info,punctual_puffin=debug

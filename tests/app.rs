@@ -5,7 +5,6 @@ mod common;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use clap::Parser as _;
 use common::{App, Web};
 use punctual_puffin::config::Config;
 use vole_kit::i18n::{Lang, catalog};
@@ -63,7 +62,7 @@ fn nb_catalog_is_complete() {
 
 #[test]
 fn config_defaults() {
-    let c = Config::try_parse_from(["punctual-puffin"]).unwrap();
+    let c = Config::try_parse_from_ignoring_env(["punctual-puffin"]).unwrap();
     assert_eq!(c.port, 3020);
     assert_eq!(c.data_dir, std::path::PathBuf::from("./data"));
     assert_eq!(c.public_url, None);

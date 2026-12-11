@@ -18,10 +18,10 @@ permissions:
 
 jobs:
   advisories:
-    name: RustSec advisories
+    name: RustSec advisories, sources and bans
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
-          command: check advisories
+          command: check advisories sources bans

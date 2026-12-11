@@ -115,9 +115,8 @@ pub fn router(puffin: Puffin) -> Router {
         .route("/settings", get(settings_home))
         .merge(kit_pages::router())
         .route_layer(from_fn_with_state(core.clone(), guard::require_auth));
-    // Programs, not browsers: the machine headers on every answer. The hook
-    // endpoints (`/api/hooks/*`) are mounted here by the tasks that add them.
-    let machines = Router::new().layer(map_response(headers::machine));
+    // Programs, not browsers: the machine headers on every answer.
+    let machines = machine(hook_routes());
     // Sign-in, first-run setup, logout, health and static files.
     let public = Router::new()
         .route("/healthz", get(vole_kit::http::healthz))
@@ -133,6 +132,23 @@ pub fn router(puffin: Puffin) -> Router {
         .layer(from_fn(vole_kit::http::error::negotiate))
         .layer(from_fn(headers::security_headers))
         .with_state(core)
+}
+
+/// The endpoints for programs (`/api/hooks/*`). The tasks that add the zone
+/// and workout inputs append their `.route(...)` calls here, before [`machine`]
+/// wraps the router, so that the machine headers cover them.
+fn hook_routes() -> Router<Core> {
+    Router::new()
+}
+
+/// Puts the machine headers (no CSP a browser would use, no caching) on every
+/// route of `routes`. Call it once the routes are all added: a route added
+/// after this call does not get them.
+fn machine<S>(routes: Router<S>) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    routes.layer(map_response(headers::machine))
 }
 
 #[derive(Template)]
@@ -168,4 +184,40 @@ async fn settings_home(user: CurrentUser) -> Redirect {
     } else {
         "/settings/security"
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt as _;
+    use vole_kit::http::headers::HeaderPolicy;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn machine_headers_cover_the_routes_given_to_it() {
+        let routes: Router<()> = Router::new().route("/api/hooks/ping", get(|| async { "ok" }));
+        let res = machine(routes)
+            .oneshot(Request::get("/api/hooks/ping").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            res.extensions().get::<HeaderPolicy>(),
+            Some(&HeaderPolicy::Machine)
+        );
+    }
+
+    #[tokio::test]
+    async fn an_empty_hook_router_still_merges_with_the_rest() {
+        let merged: Router<()> = Router::new()
+            .route("/healthz", get(|| async { "ok" }))
+            .merge(machine(Router::new()))
+            .fallback(|| async { "missing" });
+        let res = merged
+            .oneshot(Request::get("/nothing").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), axum::http::StatusCode::OK);
+    }
 }
