@@ -22,6 +22,7 @@ pub mod product;
 pub mod projects;
 pub mod review;
 pub mod server;
+pub mod shell;
 pub mod summary;
 pub mod timesheet;
 pub mod zones;
@@ -134,6 +135,7 @@ pub fn router(puffin: Puffin) -> Router {
     let public = Router::new()
         .route("/healthz", get(vole_kit::http::healthz))
         .route("/static/{*path}", get(vole_kit::http::assets::static_asset))
+        .merge(shell::routes())
         .merge(machines)
         .merge(kit_pages::public_router());
     protected

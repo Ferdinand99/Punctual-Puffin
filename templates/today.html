@@ -1,24 +1,20 @@
 {% extends "kit/layout.html" %}
 {% import "kit/macros.html" as m %}
+{% import "partials/pf.html" as pf %}
 
 {% block content %}
 <link rel="stylesheet" href="/static/puffin.css">
-{% call m::page_header(tr("today.title"), date_label.as_str()) %}
-  {%- if can_edit %}
-  {{ m::link_button(add_href.as_str(), tr("entries.add"), "secondary", "plus") }}
-  {%- endif %}
-{% endcall %}
+{{ pf::head("clock", tr("today.title"), date_label.as_str()) }}
 
-{%- if let Some(p) = picker %}
-<form class="toolbar pf-picker" method="get" action="/">
-  <label class="label" for="f-user">{{ tr("people.show") }}</label>
-  <select id="f-user" name="user">
-    {%- for c in p.people %}
-    <option value="{{ c.id }}"{% if c.selected %} selected{% endif %}>{{ c.name }}</option>
-    {%- endfor %}
-  </select>
-  {{ m::button(tr("people.go"), "secondary", "", "submit", "sm") }}
-</form>
+{%- if picker.is_some() || can_edit %}
+<div class="pf-bar">
+  {%- if let Some(p) = picker %}
+  {{ pf::picker(p, "/") }}
+  {%- endif %}
+  {%- if can_edit %}
+  <div class="pf-bar-end">{{ m::link_button(add_href.as_str(), tr("entries.add"), "primary", "plus") }}</div>
+  {%- endif %}
+</div>
 {%- endif %}
 {%- if !other_name.is_empty() %}
 {{ m::callout("info", tr1("people.viewing", "name", other_name)) }}
@@ -99,14 +95,15 @@
 </section>
 {%- endif %}
 
-<section class="section" aria-labelledby="day-title">
-  {% call m::section_head(tr("today.entries_title"), "", "day-title") %}
+<section class="pf-listcard" aria-labelledby="day-title">
+  <div class="pf-listcard-head">
+    <h2 class="pf-listcard-title" id="day-title">{{ tr("today.entries_title") }}</h2>
     <span class="num pf-hours">{{ tr1("today.day_total", "hours", day_total) }}</span>
-  {% endcall %}
+  </div>
   {%- if rows.is_empty() && absences.is_empty() %}
   <p class="list-empty">{{ tr("today.empty") }}</p>
   {%- else %}
-  <ul class="list" role="list">
+  <ul class="list pf-rows" role="list">
     {%- for a in absences %}
     {% include "partials/absence_row.html" %}
     {%- endfor %}
@@ -117,13 +114,14 @@
   {%- endif %}
 </section>
 
-<a class="card pf-strip" href="{{ strip.href }}">
-  <span class="pf-strip-title">{{ strip.title }}</span>
-  {% include "partials/week_strip.html" %}
-</a>
-
-<a class="card pf-strip" href="{% if vacation.known() || !other_name.is_empty() %}/absences{{ user_q }}{% else %}/settings/me{% endif %}">
-  <span class="pf-strip-title">{{ tr1("absences.vacation_title", "year", vacation.year) }}</span>
-  {% include "partials/vacation.html" %}
-</a>
+<div class="pf-strips">
+  <a class="card pf-strip" href="{{ strip.href }}">
+    <span class="pf-strip-title">{{ m::icon("calendar") }}<span>{{ strip.title }}</span></span>
+    {% include "partials/week_strip.html" %}
+  </a>
+  <a class="card pf-strip" href="{% if vacation.known() || !other_name.is_empty() %}/absences{{ user_q }}{% else %}/settings/me{% endif %}">
+    <span class="pf-strip-title">{{ m::icon("sun") }}<span>{{ tr1("absences.vacation_title", "year", vacation.year) }}</span></span>
+    {% include "partials/vacation.html" %}
+  </a>
+</div>
 {% endblock %}
