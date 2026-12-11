@@ -214,11 +214,13 @@ pub fn stop_timer_at(
 }
 
 /// Closes the organisation's forgotten timers: every running entry from the
-/// timer (not zones, which have their own rules) that started `max_hours` or
-/// more ago ends `max_hours` after its start and is marked for review
-/// (`auto_closed`, unless it already needs a look for another reason), by
-/// the system. Its breaks are made to fit. Returns the closed entries.
-/// `max_hours` is held to 1 to 24.
+/// timer that started `max_hours` or more ago ends `max_hours` after its
+/// start. A running zone entry that a person has taken over (`locked`, so the
+/// zone no longer ends it) ends at its zone's deadline from its start (the
+/// longest entry or local midnight; `max_hours` when the zone is gone). Each
+/// is marked for review (`auto_closed`, unless it already needs a look for
+/// another reason), by the system, with its breaks made to fit. Returns the
+/// closed entries. `max_hours` is held to 1 to 24.
 pub fn close_stale(
     conn: &Connection,
     now: Timestamp,
@@ -229,7 +231,9 @@ pub fn close_stale(
     let limit = SignedDuration::from_hours(max_hours.clamp(1, 24));
     write(conn, || {
         let mut stmt = conn.prepare(&format!(
-            "{} WHERE org_id = ?1 AND end_at IS NULL AND source = 'timer' ORDER BY id",
+            "{} WHERE org_id = ?1 AND end_at IS NULL
+                  AND (source = 'timer' OR (source = 'zone' AND locked = 1))
+                ORDER BY id",
             super::SELECT
         ))?;
         let running: Vec<Entry> = stmt
@@ -237,46 +241,72 @@ pub fn close_stale(
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut closed = Vec::new();
         for e in running {
-            let Ok(end) = e.start.checked_add(limit) else {
-                continue;
+            let zone = match e.zone_id.filter(|_| e.source == Source::Zone) {
+                Some(id) => crate::zones::get(conn, id)?,
+                None => None,
+            };
+            let end = match zone {
+                Some(zone) => {
+                    let tz: String = conn.query_row(
+                        "SELECT timezone FROM organisations WHERE id = ?1",
+                        [org_id],
+                        |r| r.get(0),
+                    )?;
+                    crate::zones::rules(&zone, crate::period::tz_from_name(&tz)).deadline(e.start)
+                }
+                None => match e.start.checked_add(limit) {
+                    Ok(end) => end,
+                    Err(_) => continue,
+                },
             };
             if end > now {
                 continue;
             }
-            let tags = tag_ids(conn, e.id)?;
-            fit_breaks(conn, now, Actor::System, &e, end)?;
-            let (status, review_reason) = flagged(&e, Some(ReviewReason::AutoClosed));
-            conn.execute(
-                "UPDATE time_entries
-                    SET end_at = ?2, status = ?3, review_reason = ?4,
-                        updated_by = NULL, updated_at = ?5
-                  WHERE id = ?1",
-                params![
-                    e.id,
-                    ts(end),
-                    status.as_str(),
-                    review_reason.map(|r| r.as_str()),
-                    ts(now)
-                ],
-            )?;
-            let after = Entry {
-                end: Some(end),
-                status,
-                review_reason,
-                updated_by: None,
-                ..e.clone()
-            };
-            audit(
-                conn,
-                now,
-                Actor::System,
-                &after,
-                "auto_close",
-                Some(&snapshot(&e, &tags)),
-                Some(&snapshot(&after, &tags)),
-            )?;
+            auto_close(conn, now, &e, end)?;
             closed.push(e.id);
         }
         Ok(closed)
     })
+}
+
+/// Ends the running entry `e` at `end`, marked `auto_closed`, by the system.
+fn auto_close(
+    conn: &Connection,
+    now: Timestamp,
+    e: &Entry,
+    end: Timestamp,
+) -> rusqlite::Result<()> {
+    let tags = tag_ids(conn, e.id)?;
+    fit_breaks(conn, now, Actor::System, e, end)?;
+    let (status, review_reason) = flagged(e, Some(ReviewReason::AutoClosed));
+    conn.execute(
+        "UPDATE time_entries
+            SET end_at = ?2, status = ?3, review_reason = ?4,
+                updated_by = NULL, updated_at = ?5
+          WHERE id = ?1",
+        params![
+            e.id,
+            ts(end),
+            status.as_str(),
+            review_reason.map(|r| r.as_str()),
+            ts(now)
+        ],
+    )?;
+    let after = Entry {
+        end: Some(end),
+        status,
+        review_reason,
+        updated_by: None,
+        ..e.clone()
+    };
+    audit(
+        conn,
+        now,
+        Actor::System,
+        &after,
+        "auto_close",
+        Some(&snapshot(e, &tags)),
+        Some(&snapshot(&after, &tags)),
+    )?;
+    Ok(())
 }

@@ -1,10 +1,13 @@
-//! The clock that drives the automation: every [`INTERVAL`], and at once
-//! when a zone event arrives (`Puffin::zone_wake`), it reconciles the zones
-//! and closes forgotten timers. Once a night, at [`PRUNE_HOUR`] local time
-//! (or on the first tick after it), it runs the privacy clean-up.
+//! The clock that drives the automation. Every [`INTERVAL`] it reconciles
+//! the zones and closes forgotten timers; when a zone event arrives
+//! (`Puffin::zone_wake`), it reconciles at once the zones of the people whose
+//! events came in. Once a night, at [`PRUNE_HOUR`] local time (or on the
+//! first tick after it), it runs the privacy clean-up.
 //!
-//! "Now" is always the app's clock (`Puffin::clock`), so tests drive the
-//! ticker with a manual clock through [`tick`].
+//! Each zone is reconciled on its own connection call and in its own
+//! transaction: a zone that fails (or panics) is logged and the others go
+//! on. "Now" is always the app's clock (`Puffin::clock`), so tests drive the
+//! ticker with a manual clock through [`tick`] and [`wake`].
 
 use std::time::Duration;
 
@@ -41,58 +44,75 @@ pub struct TickReport {
 pub fn spawn(p: Puffin) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut pruned: Option<Date> = None;
+        let mut seen_event = match p.core.with_conn(|c| newest_event(c, 0)).await {
+            Ok(id) => id,
+            Err(err) => {
+                tracing::warn!(%err, "zone ticker: no event log");
+                0
+            }
+        };
+        let mut woken = false;
         loop {
-            if let Err(err) = tick(&p).await {
-                tracing::warn!(%err, "zone ticker failed");
+            if woken {
+                match wake(&p, seen_event).await {
+                    Ok((_, id)) => seen_event = id,
+                    Err(err) => tracing::warn!(%err, "zone ticker failed"),
+                }
+            } else {
+                if let Err(err) = tick(&p).await {
+                    tracing::warn!(%err, "zone ticker failed");
+                }
+                match prune_if_due(&p, pruned).await {
+                    Ok(day) => pruned = day,
+                    Err(err) => tracing::warn!(%err, "nightly clean-up failed"),
+                }
             }
-            match prune_if_due(&p, pruned).await {
-                Ok(day) => pruned = day,
-                Err(err) => tracing::warn!(%err, "nightly clean-up failed"),
-            }
-            tokio::select! {
-                () = tokio::time::sleep(INTERVAL) => {}
-                () = p.zone_wake.notified() => {}
-            }
+            woken = tokio::select! {
+                () = tokio::time::sleep(INTERVAL) => false,
+                () = p.zone_wake.notified() => true,
+            };
         }
     })
 }
 
-/// One tick at the app clock's now (see [`run`]).
+/// One full tick at the app clock's now: reconciles every active zone with
+/// a project that has events in the act window or an open entry, then
+/// closes the organisation's forgotten timers.
 pub async fn tick(p: &Puffin) -> Result<TickReport, ApiError> {
-    let now = p.clock.now();
-    p.core.with_conn(move |c| run(c, now)).await
+    let now = whole_seconds(p.clock.now());
+    let ids = p.core.with_conn(move |c| due_zones(c, now, None)).await?;
+    let mut report = reconcile_each(p, now, ids).await;
+    report.timers_closed = p
+        .core
+        .with_conn(move |c| {
+            let org = org::org(c)?;
+            Ok(close_stale(c, now, org.id, org.max_timer_hours)?.len())
+        })
+        .await?;
+    Ok(report)
 }
 
-/// Reconciles every active zone with a project that has events in the act
-/// window or an open entry, each in its own transaction (a zone that fails
-/// is logged and the rest go on), then closes the organisation's forgotten
-/// timers.
-pub fn run(conn: &Connection, now: Timestamp) -> rusqlite::Result<TickReport> {
-    let now = whole_seconds(now);
-    let org = org::org(conn)?;
-    let tz = period::tz_from_name(&org.timezone);
-    let act_from = now.checked_sub(ACT_WINDOW).unwrap_or(Timestamp::MIN);
-    let ids: Vec<i64> = {
-        let mut stmt = conn.prepare(
-            "SELECT z.id FROM zones z
-              WHERE z.org_id = ?1 AND z.active = 1 AND z.project_id IS NOT NULL
-                AND (EXISTS (SELECT 1 FROM zone_events e
-                              WHERE e.zone_id = z.id AND e.outcome = 'recorded'
-                                AND e.occurred_at >= ?2)
-                     OR EXISTS (SELECT 1 FROM time_entries t
-                                 WHERE t.zone_id = z.id AND t.end_at IS NULL))
-              ORDER BY z.id",
-        )?;
-        stmt.query_map(params![org.id, ts(act_from)], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?
-    };
+/// A tick after a wake: reconciles only the zones of the people whose events
+/// came in after event row `after`. Returns what it did and the newest event
+/// row id (the next wake's `after`).
+pub async fn wake(p: &Puffin, after: i64) -> Result<(TickReport, i64), ApiError> {
+    let now = whole_seconds(p.clock.now());
+    let (ids, newest) = p
+        .core
+        .with_conn(move |c| {
+            let newest = newest_event(c, after)?;
+            Ok((due_zones(c, now, Some(after))?, newest))
+        })
+        .await?;
+    Ok((reconcile_each(p, now, ids).await, newest))
+}
+
+/// Reconciles each zone in `ids` on its own connection call: a zone that
+/// fails is logged and the rest go on.
+async fn reconcile_each(p: &Puffin, now: Timestamp, ids: Vec<i64>) -> TickReport {
     let mut report = TickReport::default();
     for id in ids {
-        let Some(zone) = super::get(conn, id)? else {
-            continue;
-        };
-        let rules = super::rules(&zone, tz.clone());
-        match reconcile::reconcile(conn, &zone, &rules, now) {
+        match p.core.with_conn(move |c| reconcile_zone(c, id, now)).await {
             Ok(r) => {
                 report.zones += 1;
                 report.entries += r;
@@ -100,8 +120,48 @@ pub fn run(conn: &Connection, now: Timestamp) -> rusqlite::Result<TickReport> {
             Err(err) => tracing::warn!(zone = id, %err, "reconciling a zone failed"),
         }
     }
-    report.timers_closed = close_stale(conn, now, org.id, org.max_timer_hours)?.len();
-    Ok(report)
+    report
+}
+
+/// Reconciles zone `zone_id` at `now` with the organisation's time zone.
+pub fn reconcile_zone(conn: &Connection, zone_id: i64, now: Timestamp) -> rusqlite::Result<Report> {
+    let org = org::org(conn)?;
+    let Some(zone) = super::get(conn, zone_id)? else {
+        return Ok(Report::default());
+    };
+    let rules = super::rules(&zone, period::tz_from_name(&org.timezone));
+    reconcile::reconcile(conn, &zone, &rules, now)
+}
+
+/// The newest event row id (`after` when there is none newer).
+fn newest_event(conn: &Connection, after: i64) -> rusqlite::Result<i64> {
+    conn.query_row(
+        "SELECT MAX(?1, COALESCE(MAX(id), 0)) FROM zone_events",
+        params![after],
+        |r| r.get(0),
+    )
+}
+
+/// The active zones with a project that have recorded events in the act
+/// window or an open entry; with `after`, only those of people with an
+/// event row after it.
+fn due_zones(conn: &Connection, now: Timestamp, after: Option<i64>) -> rusqlite::Result<Vec<i64>> {
+    let org = org::org(conn)?;
+    let act_from = now.checked_sub(ACT_WINDOW).unwrap_or(Timestamp::MIN);
+    let mut stmt = conn.prepare(
+        "SELECT z.id FROM zones z
+          WHERE z.org_id = ?1 AND z.active = 1 AND z.project_id IS NOT NULL
+            AND (?3 IS NULL
+                 OR z.user_id IN (SELECT user_id FROM zone_events WHERE id > ?3))
+            AND (EXISTS (SELECT 1 FROM zone_events e
+                          WHERE e.zone_id = z.id AND e.outcome = 'recorded'
+                            AND e.occurred_at >= ?2)
+                 OR EXISTS (SELECT 1 FROM time_entries t
+                             WHERE t.zone_id = z.id AND t.end_at IS NULL))
+          ORDER BY z.id",
+    )?;
+    stmt.query_map(params![org.id, ts(act_from), after], |r| r.get(0))?
+        .collect()
 }
 
 /// The day to run the nightly clean-up for at `now`, or `None` when it is

@@ -53,6 +53,9 @@ pub struct Zone {
     pub max_open_h: i64,
     pub close_at_midnight: bool,
     pub active: bool,
+    /// When the zone last started making entries: made, switched on, or
+    /// linked to a project. No entry is made or made longer from before it.
+    pub active_since: Timestamp,
     /// The tags its entries get, by id.
     pub tag_ids: Vec<i64>,
 }
@@ -269,8 +272,9 @@ pub fn insert(
         };
         conn.execute(
             "INSERT INTO zones (org_id, user_id, public_id, name, project_id, enter_delay_s,
-                                leave_grace_s, max_open_h, close_at_midnight, active, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                                leave_grace_s, max_open_h, close_at_midnight, active, active_since,
+                                created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
             params![
                 ORG_ID,
                 user_id,
@@ -317,10 +321,14 @@ pub fn update(
     crate::db::write(conn, || {
         let before = get(conn, id)?.ok_or(ZoneError::NotFound)?;
         let (name, tags) = validate(conn, input)?;
+        // Switched on, or linked to a project: entries start from now.
+        let starts = (!before.active && input.active)
+            || (before.project_id.is_none() && input.project_id.is_some());
+        let active_since = if starts { at } else { before.active_since };
         conn.execute(
             "UPDATE zones
                 SET name = ?2, project_id = ?3, enter_delay_s = ?4, leave_grace_s = ?5,
-                    max_open_h = ?6, close_at_midnight = ?7, active = ?8
+                    max_open_h = ?6, close_at_midnight = ?7, active = ?8, active_since = ?9
               WHERE id = ?1",
             params![
                 id,
@@ -331,6 +339,7 @@ pub fn update(
                 input.max_open_h,
                 input.close_at_midnight,
                 input.active,
+                ts(whole_seconds(active_since)),
             ],
         )?;
         set_tags(conn, id, &tags)?;
@@ -409,7 +418,7 @@ pub fn delete(
 }
 
 const ZONE_SELECT: &str = "SELECT id, org_id, user_id, public_id, name, project_id, enter_delay_s,
-        leave_grace_s, max_open_h, close_at_midnight, active
+        leave_grace_s, max_open_h, close_at_midnight, active, active_since
    FROM zones";
 
 fn zone_row(r: &Row<'_>) -> rusqlite::Result<Zone> {
@@ -425,6 +434,7 @@ fn zone_row(r: &Row<'_>) -> rusqlite::Result<Zone> {
         max_open_h: r.get(8)?,
         close_at_midnight: r.get(9)?,
         active: r.get(10)?,
+        active_since: parse_ts_at(&r.get::<_, String>(11)?, 11)?,
         tag_ids: Vec::new(),
     })
 }
