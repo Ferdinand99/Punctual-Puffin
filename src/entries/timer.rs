@@ -133,8 +133,9 @@ fn close_running(
 /// Starts a timer for `user_id` now. A running entry is stopped first, in
 /// the same transaction: a normal stop when `actor` is the person, a stop by
 /// another ([`StopReason::Other`]) when it is someone or something else.
-/// When the new timer cannot start (an unknown project, say), nothing
-/// changes.
+/// A zone entry stopped this way records the takeover (`taken_over_by`), so
+/// its zone takes the stay back after the timer. When the new timer cannot
+/// start (an unknown project, say), nothing changes.
 pub fn start_timer(
     conn: &Connection,
     now: Timestamp,
@@ -151,9 +152,12 @@ pub fn start_timer(
         StopReason::Other
     };
     write(conn, || {
-        let stopped = match running(conn, org_id, user_id)? {
-            Some(old) => close_running(conn, now, now, actor, &old, why)?,
-            None => None,
+        let (stopped, zone_entry) = match running(conn, org_id, user_id)? {
+            Some(old) => (
+                close_running(conn, now, now, actor, &old, why)?,
+                old.source == Source::Zone,
+            ),
+            None => (None, false),
         };
         let input = EntryInput {
             project_id,
@@ -163,8 +167,23 @@ pub fn start_timer(
             tag_ids: Vec::new(),
         };
         let entry_id = insert(conn, now, actor, org_id, user_id, &input, Source::Timer)?;
+        if let Some(old) = stopped.filter(|_| zone_entry) {
+            record_takeover(conn, old, entry_id)?;
+        }
         Ok(StartOutcome { entry_id, stopped })
     })
+}
+
+/// Records that entry `by` took over from the zone entry `zone_entry` when it
+/// started (and stopped it): the zone takes the stay back after `by` ends.
+/// Only this record counts as a takeover; a Stop or a new end followed by
+/// another entry that starts in the same second does not.
+pub fn record_takeover(conn: &Connection, zone_entry: i64, by: i64) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE time_entries SET taken_over_by = ?2 WHERE id = ?1",
+        params![zone_entry, by],
+    )?;
+    Ok(())
 }
 
 /// Stops the person's running entry now (whatever started it) and ends its

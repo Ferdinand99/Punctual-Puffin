@@ -361,6 +361,25 @@ async fn second_timer_stops_the_first() {
 }
 
 #[tokio::test]
+async fn break_button_from_a_page_without_an_action_asks_for_a_reload() {
+    let (clock, app) = clocked().await;
+    let mut alice = Web::new(&app, "alice", "editor").await;
+    alice.post("/timer/start", &[]).await;
+    clock.advance(SignedDuration::from_hours(1));
+    // An old cached Today page posts the form without `action`.
+    let res = alice.post("/timer/break", &[]).await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    assert_eq!(app.count("SELECT COUNT(*) FROM breaks").await, 0);
+    let page = alice.get("/").await;
+    assert!(
+        page.body.contains("Please reload the page"),
+        "{}",
+        page.body
+    );
+    assert!(!page.body.contains("There is no break to end"));
+}
+
+#[tokio::test]
 async fn stop_timer_closes_open_break() {
     let (clock, app) = clocked().await;
     let mut alice = Web::new(&app, "alice", "editor").await;
