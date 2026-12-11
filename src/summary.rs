@@ -120,18 +120,14 @@ pub struct VacationBalance {
     pub total_days: i64,
     /// Holiday minutes in the year.
     pub used_min: i64,
-    /// Minutes in a full day (weekly target / 5); 0 without a target.
+    /// Minutes in a full day (weekly target / 5); always above zero.
     pub day_min: i64,
 }
 
 impl VacationBalance {
-    /// Days used. Zero when a full day has no length (no weekly target).
+    /// Days used.
     pub fn used_days(&self) -> f64 {
-        if self.day_min <= 0 {
-            0.0
-        } else {
-            self.used_min as f64 / self.day_min as f64
-        }
+        self.used_min as f64 / self.day_min as f64
     }
 
     /// Days left; negative when more is taken than the year allows.
@@ -141,23 +137,30 @@ impl VacationBalance {
 }
 
 /// The vacation balance for calendar year `year`: only holiday absences dated
-/// in that year count, never sickness.
+/// in that year count, never sickness. `None` when the person has no weekly
+/// target (or one too small to give a day any length): then a day cannot be
+/// measured, and the caller shows that a target is needed instead of a
+/// balance that looks full.
 pub fn vacation_balance(
     total_days: i64,
-    weekly_target_min: i64,
+    weekly_target_min: Option<i64>,
     year: i16,
     absences: &[AbsenceLine],
-) -> VacationBalance {
+) -> Option<VacationBalance> {
+    let day_min = period::day_target_minutes(weekly_target_min?);
+    if day_min <= 0 {
+        return None;
+    }
     let used_min = absences
         .iter()
         .filter(|a| a.kind == AbsenceKind::Holiday && a.date.year() == year)
         .map(|a| a.minutes)
         .sum();
-    VacationBalance {
+    Some(VacationBalance {
         total_days,
         used_min,
-        day_min: period::day_target_minutes(weekly_target_min),
-    }
+        day_min,
+    })
 }
 
 /// Days the Norwegian way: comma, at most two decimals, no trailing zeros
@@ -345,7 +348,7 @@ mod tests {
             minutes,
         };
         let lines = [mk(1, 450), mk(2, 450), mk(3, 450), mk(4, 225)];
-        let b = vacation_balance(25, 2250, 2026, &lines);
+        let b = vacation_balance(25, Some(2250), 2026, &lines).unwrap();
         assert_eq!(b.used_days(), 3.5);
         assert_eq!(b.left_days(), 21.5);
         assert_eq!(b.total_days, 25);
@@ -380,22 +383,28 @@ mod tests {
                 minutes: 450,
             },
         ];
-        let b = vacation_balance(25, 2250, 2026, &lines);
+        let b = vacation_balance(25, Some(2250), 2026, &lines).unwrap();
         assert_eq!(b.used_days(), 2.0);
         assert_eq!(b.left_days(), 23.0);
     }
 
     #[test]
-    fn vacation_balance_can_go_negative_and_handles_no_target() {
+    fn vacation_balance_can_go_negative_and_needs_a_target() {
         let lines = [AbsenceLine {
             date: date(2026, 6, 1),
             kind: AbsenceKind::Holiday,
             minutes: 450,
         }];
-        assert_eq!(vacation_balance(0, 2250, 2026, &lines).left_days(), -1.0);
-        // Without a weekly target a day has no length: nothing can be counted.
-        let b = vacation_balance(25, 0, 2026, &lines);
-        assert_eq!((b.used_days(), b.left_days()), (0.0, 25.0));
+        assert_eq!(
+            vacation_balance(0, Some(2250), 2026, &lines)
+                .unwrap()
+                .left_days(),
+            -1.0
+        );
+        // Without a weekly target a day has no length: no balance, not a full one.
+        assert_eq!(vacation_balance(25, None, 2026, &lines), None);
+        assert_eq!(vacation_balance(25, Some(0), 2026, &lines), None);
+        assert_eq!(vacation_balance(25, Some(4), 2026, &lines), None);
     }
 
     #[test]

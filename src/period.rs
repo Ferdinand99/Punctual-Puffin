@@ -4,6 +4,7 @@
 //! rounding happens only in the `fmt_*` functions.
 
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use jiff::civil::{self, ISOWeekDate, Weekday};
 use jiff::tz::TimeZone;
@@ -14,16 +15,32 @@ use crate::org::Org;
 /// The zone used when the organisation's zone name is not known.
 pub const FALLBACK_ZONE: &str = "Europe/Oslo";
 
+/// The zone for an IANA name, or `None` if the host does not know it. Use
+/// this to validate a name when it is saved.
+pub fn try_tz_from_name(name: &str) -> Option<TimeZone> {
+    TimeZone::get(name).ok()
+}
+
+/// Set once the first fallback has been logged, so a bad name does not flood
+/// the log when this runs on every request.
+static FALLBACK_LOGGED: AtomicBool = AtomicBool::new(false);
+
 /// The zone for an IANA name. An unknown name falls back to `Europe/Oslo`
-/// and logs a warning, so a typo in the settings never stops the app.
+/// (or to UTC if the host does not even know Oslo), so a typo in the settings
+/// never stops the app. The first fallback is logged, naming the zone that is
+/// really used; later ones are silent.
 pub fn tz_from_name(name: &str) -> TimeZone {
-    match TimeZone::get(name) {
-        Ok(tz) => tz,
-        Err(e) => {
-            tracing::warn!(zone = name, error = %e, "unknown time zone, using {FALLBACK_ZONE}");
-            TimeZone::get(FALLBACK_ZONE).unwrap_or(TimeZone::UTC)
-        }
+    if let Some(tz) = try_tz_from_name(name) {
+        return tz;
     }
+    let (tz, used) = match try_tz_from_name(FALLBACK_ZONE) {
+        Some(oslo) => (oslo, FALLBACK_ZONE),
+        None => (TimeZone::UTC, "UTC"),
+    };
+    if !FALLBACK_LOGGED.swap(true, Ordering::Relaxed) {
+        tracing::warn!(zone = name, used, "unknown time zone, using a fallback");
+    }
+    tz
 }
 
 /// Why a local date or time could not be read.
@@ -80,26 +97,79 @@ pub fn next_midnight(t: Timestamp, tz: &TimeZone) -> Timestamp {
     day_bounds(local_date(t, tz), tz).1
 }
 
-/// A local date and time (`"2026-12-11"`, `"08:00"`) as a UTC timestamp. A
-/// time that does not exist (the hour skipped in spring) moves forward; a time
+/// Reads exactly `YYYY-MM-DD`.
+fn parse_date_strict(s: &str) -> Option<civil::Date> {
+    let b = s.as_bytes();
+    let shape_ok = b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b.iter()
+            .enumerate()
+            .all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit());
+    if !shape_ok {
+        return None;
+    }
+    civil::Date::new(
+        s[0..4].parse().ok()?,
+        s[5..7].parse().ok()?,
+        s[8..10].parse().ok()?,
+    )
+    .ok()
+}
+
+/// Reads exactly `H:MM` or `HH:MM` (hours 0 to 23, minutes 0 to 59).
+fn parse_time_strict(s: &str) -> Option<civil::Time> {
+    let (h, m) = s.split_once(':')?;
+    let digits = |p: &str| p.bytes().all(|c| c.is_ascii_digit());
+    if !(1..=2).contains(&h.len()) || m.len() != 2 || !digits(h) || !digits(m) {
+        return None;
+    }
+    civil::Time::new(h.parse().ok()?, m.parse().ok()?, 0, 0).ok()
+}
+
+/// A local date (`"2026-12-11"`) and time (`"08:00"` or `"8:00"`) as a UTC
+/// timestamp, whole seconds. The input is strict: a date is exactly
+/// `YYYY-MM-DD`, a time exactly `H:MM` or `HH:MM`, with no spaces. A time
+/// that does not exist (the hour skipped in spring) moves forward; a time
 /// that exists twice (the hour repeated in autumn) takes the earlier one
 /// (`Disambiguation::Compatible`).
 pub fn parse_local(date: &str, time: &str, tz: &TimeZone) -> Result<Timestamp, PeriodError> {
-    let d: civil::Date = date.trim().parse().map_err(|_| PeriodError::InvalidDate)?;
-    let t: civil::Time = time.trim().parse().map_err(|_| PeriodError::InvalidTime)?;
+    let d = parse_date_strict(date).ok_or(PeriodError::InvalidDate)?;
+    let t = parse_time_strict(time).ok_or(PeriodError::InvalidTime)?;
     tz.to_ambiguous_timestamp(d.to_datetime(t))
         .compatible()
         .map_err(|_| PeriodError::OutOfRange)
 }
 
 /// An ISO 8601 week (Monday to Sunday), written `2026-W50`.
+///
+/// The fields are private, so a value always names a week that exists; build
+/// one with [`IsoWeek::new`], [`IsoWeek::parse`] or [`iso_week`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct IsoWeek {
-    pub year: i16,
-    pub week: i8,
+    year: i16,
+    week: i8,
+    monday: civil::Date,
 }
 
 impl IsoWeek {
+    /// The week `week` of ISO year `year`; `None` if there is no such week
+    /// (for example week 53 in a year that has only 52).
+    pub fn new(year: i16, week: i8) -> Option<Self> {
+        let monday = ISOWeekDate::new(year, week, Weekday::Monday).ok()?.date();
+        Some(Self { year, week, monday })
+    }
+
+    /// The ISO year (the year that holds the week's Thursday).
+    pub fn year(&self) -> i16 {
+        self.year
+    }
+
+    /// The week number, 1 to 53.
+    pub fn week(&self) -> i8 {
+        self.week
+    }
+
     /// Reads `YYYY-Www`; `None` for anything else, including week 53 in a
     /// year that has only 52.
     pub fn parse(s: &str) -> Option<Self> {
@@ -108,16 +178,12 @@ impl IsoWeek {
         {
             return None;
         }
-        let (year, week) = (y.parse().ok()?, w.parse().ok()?);
-        // Building the date is what checks that the week exists.
-        ISOWeekDate::new(year, week, Weekday::Monday).ok()?;
-        Some(Self { year, week })
+        Self::new(y.parse().ok()?, w.parse().ok()?)
     }
 
     /// The Monday of the week.
     pub fn monday(&self) -> civil::Date {
-        ISOWeekDate::new(self.year, self.week, Weekday::Monday)
-            .map_or(civil::Date::MIN, |w| w.date())
+        self.monday
     }
 
     /// The seven days, Monday first.
@@ -158,6 +224,9 @@ pub fn iso_week(d: civil::Date) -> IsoWeek {
     IsoWeek {
         year: w.year(),
         week: w.week(),
+        monday: d
+            .checked_sub(Span::new().days(i64::from(d.weekday().to_monday_zero_offset())))
+            .unwrap_or(d),
     }
 }
 
@@ -223,17 +292,19 @@ pub fn net_seconds(
                 if a < start.as_second() || b > end.as_second() {
                     return Err(BreakError::Outside);
                 }
-                break_s += b - a;
+                break_s = break_s.saturating_add(b - a);
                 ranges.push((a, b));
             }
+        }
+        // Stop as soon as the running sum passes the entry: the sum can then
+        // never overflow, whatever order the breaks come in.
+        if break_s > total {
+            return Err(BreakError::ExceedsEntry);
         }
     }
     ranges.sort_unstable();
     if ranges.windows(2).any(|w| w[1].0 < w[0].1) {
         return Err(BreakError::Overlap);
-    }
-    if break_s > total {
-        return Err(BreakError::ExceedsEntry);
     }
     Ok(total - break_s)
 }
@@ -371,6 +442,22 @@ mod tests {
     }
 
     #[test]
+    fn next_midnight_on_the_autumn_switch_day() {
+        // The day has 25 hours: from local noon the next midnight is 23:00Z.
+        let t = at("2026-10-25", "12:00");
+        assert_eq!(
+            next_midnight(t, &oslo()),
+            "2026-10-25T23:00:00Z".parse::<Timestamp>().unwrap()
+        );
+        // And from the repeated hour itself.
+        let t = at("2026-10-25", "02:30");
+        assert_eq!(
+            next_midnight(t, &oslo()),
+            "2026-10-25T23:00:00Z".parse::<Timestamp>().unwrap()
+        );
+    }
+
+    #[test]
     fn local_date_uses_the_zone() {
         let t: Timestamp = "2026-12-11T23:30:00Z".parse().unwrap();
         assert_eq!(local_date(t, &oslo()), date(2026, 12, 12));
@@ -414,6 +501,65 @@ mod tests {
             parse_local("2026-12-11", "", &tz),
             Err(PeriodError::InvalidTime)
         );
+        for bad in [
+            "2026-12-11T08:00",
+            "20261211",
+            "+002026-12-11",
+            "2026-12-11 ",
+            " 2026-12-11",
+            "2026-1-1",
+            "2026-12-1",
+            "26-12-11",
+            "2026-12-11\u{0}",
+        ] {
+            assert_eq!(
+                parse_local(bad, "08:00", &tz),
+                Err(PeriodError::InvalidDate),
+                "date {bad:?}"
+            );
+        }
+        for bad in [
+            "0800",
+            "08",
+            "T08:00",
+            "08:00:30",
+            "08:00:30.5",
+            "08:0",
+            "08:000",
+            ":30",
+            "8:",
+            "24:00",
+            "08:60",
+            " 08:00",
+            "08:00 ",
+            "-1:00",
+            "+8:00",
+            "008:00",
+            "8.00",
+        ] {
+            assert_eq!(
+                parse_local("2026-12-11", bad, &tz),
+                Err(PeriodError::InvalidTime),
+                "time {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_local_accepts_one_digit_hours() {
+        let tz = oslo();
+        assert_eq!(
+            parse_local("2026-12-11", "8:00", &tz).unwrap(),
+            parse_local("2026-12-11", "08:00", &tz).unwrap()
+        );
+        assert_eq!(
+            parse_local("2026-12-11", "0:00", &tz).unwrap(),
+            "2026-12-10T23:00:00Z".parse::<Timestamp>().unwrap()
+        );
+        assert_eq!(
+            parse_local("2026-12-11", "23:59", &tz).unwrap(),
+            "2026-12-11T22:59:00Z".parse::<Timestamp>().unwrap()
+        );
     }
 
     #[test]
@@ -426,6 +572,13 @@ mod tests {
             max_timer_hours: 12,
         };
         assert_eq!(tz_of(&org).iana_name(), Some("Europe/Berlin"));
+    }
+
+    #[test]
+    fn try_tz_validates_names() {
+        assert!(try_tz_from_name("Europe/Oslo").is_some());
+        assert!(try_tz_from_name("Mars/Olympus").is_none());
+        assert!(try_tz_from_name("").is_none());
     }
 
     #[test]
@@ -444,13 +597,13 @@ mod tests {
         assert_eq!(iso_week(date(2027, 1, 4)).to_string(), "2027-W01");
         assert_eq!(iso_week(date(2027, 1, 3)).to_string(), "2026-W53");
         let w = IsoWeek::parse("2026-W50").unwrap();
-        assert_eq!(
-            w,
-            IsoWeek {
-                year: 2026,
-                week: 50
-            }
-        );
+        assert_eq!(w, IsoWeek::new(2026, 50).unwrap());
+        assert_eq!((w.year(), w.week()), (2026, 50));
+        // A week 1 that starts in December, and one that starts in a leap year.
+        assert_eq!(iso_week(date(2025, 12, 29)).to_string(), "2026-W01");
+        assert_eq!(iso_week(date(2025, 12, 29)).monday(), date(2025, 12, 29));
+        assert_eq!(iso_week(date(2024, 12, 30)).to_string(), "2025-W01");
+        assert_eq!(iso_week(date(2026, 1, 1)).monday(), date(2025, 12, 29));
         assert_eq!(w.to_string(), "2026-W50");
         assert_eq!(w.monday(), date(2026, 12, 7));
         assert_eq!(w.days()[6], date(2026, 12, 13));
@@ -473,6 +626,13 @@ mod tests {
         ] {
             assert!(IsoWeek::parse(bad).is_none(), "{bad}");
         }
+        assert!(IsoWeek::new(2027, 53).is_none());
+        assert!(IsoWeek::new(2026, 0).is_none());
+        assert!(IsoWeek::new(2026, 53).is_some());
+        assert_eq!(
+            IsoWeek::new(2027, 52).unwrap().next().to_string(),
+            "2028-W01"
+        );
     }
 
     #[test]
@@ -540,6 +700,29 @@ mod tests {
         );
         // Exactly the whole entry is allowed (net 0).
         assert_eq!(net_seconds(s, e, &[BreakSpan::Minutes(480)]).unwrap(), 0);
+    }
+
+    #[test]
+    fn huge_minutes_break_is_exceeds_not_overflow() {
+        let s = at("2026-12-11", "08:00");
+        let e = at("2026-12-11", "16:00");
+        let range = BreakSpan::Range(at("2026-12-11", "12:00"), at("2026-12-11", "12:15"));
+        for huge in [i64::MAX, i64::MAX / 60, i64::MAX / 60 - 1, 1 << 60] {
+            let big = BreakSpan::Minutes(huge);
+            assert_eq!(
+                net_seconds(s, e, &[big, range]),
+                Err(BreakError::ExceedsEntry)
+            );
+            assert_eq!(
+                net_seconds(s, e, &[range, big]),
+                Err(BreakError::ExceedsEntry)
+            );
+            assert_eq!(
+                net_seconds(s, e, &[big, big]),
+                Err(BreakError::ExceedsEntry)
+            );
+            assert_eq!(net_seconds(s, e, &[big]), Err(BreakError::ExceedsEntry));
+        }
     }
 
     #[test]
