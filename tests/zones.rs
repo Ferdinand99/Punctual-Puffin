@@ -1,5 +1,6 @@
-//! Zones in the database: the model, the event log and its outcomes, and the
-//! machine fed from the log.
+//! Zones in the database: the model, the event log and its outcomes, the
+//! machine fed from the log, and the reconciler and ticker that turn it into
+//! entries.
 
 mod common;
 
@@ -10,7 +11,12 @@ use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
 use punctual_puffin::audit::{Actor, Subject, for_subject};
 use punctual_puffin::clock::{Clock, ManualClock};
+use punctual_puffin::db::Source;
+use punctual_puffin::entries::timer::{StopReason, start_timer, stop_timer};
+use punctual_puffin::entries::{self, EntryInput};
 use punctual_puffin::zones::machine::{ACT_WINDOW, Derived, Kind, LOOKBACK, derive_window};
+use punctual_puffin::zones::reconcile::{self, Report};
+use punctual_puffin::zones::ticker::{self, TickReport};
 use punctual_puffin::zones::{
     self, Deleted, MAX_AGE, MAX_AHEAD, Outcome, PUBLIC_ID_LEN, PUBLIC_ID_PREFIX, Zone, ZoneError,
     ZoneInput,
@@ -781,4 +787,967 @@ async fn deleting_the_person_removes_their_zones_and_events() {
         .await;
     assert_eq!(app.count("SELECT COUNT(*) FROM zones").await, 0);
     assert_eq!(app.count("SELECT COUNT(*) FROM zone_events").await, 0);
+}
+
+// Reconcile and ticker: entries from the log, on the manual clock.
+
+/// A local time in Oslo, e.g. `2026-12-10T08:00`.
+fn local(s: &str) -> Timestamp {
+    s.parse::<jiff::civil::DateTime>()
+        .unwrap()
+        .to_zoned(oslo())
+        .unwrap()
+        .timestamp()
+}
+
+/// A local time on Thursday 2026-12-10, e.g. `08:00` or `08:00:30`.
+fn thu(hm: &str) -> Timestamp {
+    local(&format!("2026-12-10T{hm}"))
+}
+
+/// A zone for `user` with `input`.
+async fn zone_with(app: &App, user: i64, input: ZoneInput) -> Zone {
+    let id = insert(app, user, input).await.unwrap();
+    get(app, id).await.unwrap()
+}
+
+/// A zone with the standard rules, linked to `project`.
+async fn work_zone(app: &App, user: i64, project: i64) -> Zone {
+    zone_with(
+        app,
+        user,
+        ZoneInput {
+            project_id: Some(project),
+            ..ZoneInput::new("Workplace")
+        },
+    )
+    .await
+}
+
+/// Records an event that comes in as it happens.
+async fn ev(app: &App, zone: &Zone, kind: Kind, at: Timestamp) {
+    assert_eq!(
+        record(app, zone, kind, at, at, None).await,
+        Outcome::Recorded
+    );
+}
+
+/// Records an event that comes in at `received`.
+async fn late(app: &App, zone: &Zone, kind: Kind, at: Timestamp, received: Timestamp) {
+    assert_eq!(
+        record(app, zone, kind, at, received, None).await,
+        Outcome::Recorded
+    );
+}
+
+/// Sets the clock to `at` and runs one tick.
+async fn tick(app: &App, clock: &ManualClock, at: Timestamp) -> TickReport {
+    clock.set(at);
+    ticker::tick(&app.puffin).await.unwrap()
+}
+
+/// Reconciles `zone` alone at `now`.
+async fn reconcile_at(app: &App, zone: &Zone, now: Timestamp) -> Report {
+    let zone = zone.clone();
+    db(app, move |c| {
+        reconcile::reconcile(c, &zone, &zones::rules(&zone, oslo()), now)
+    })
+    .await
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Row {
+    id: i64,
+    start: Timestamp,
+    end: Option<Timestamp>,
+    source: String,
+    status: String,
+    reason: Option<String>,
+    locked: bool,
+    project_id: Option<i64>,
+    zone_id: Option<i64>,
+}
+
+/// The person's entries, oldest first.
+async fn rows(app: &App, user: i64) -> Vec<Row> {
+    db(app, move |c| {
+        let mut stmt = c.prepare(
+            "SELECT id, start_at, end_at, source, status, review_reason, locked, project_id,
+                    zone_id
+               FROM time_entries WHERE user_id = ?1 ORDER BY start_at, id",
+        )?;
+        stmt.query_map([user], |r| {
+            Ok(Row {
+                id: r.get(0)?,
+                start: r.get::<_, String>(1)?.parse().unwrap(),
+                end: r.get::<_, Option<String>>(2)?.map(|s| s.parse().unwrap()),
+                source: r.get(3)?,
+                status: r.get(4)?,
+                reason: r.get(5)?,
+                locked: r.get(6)?,
+                project_id: r.get(7)?,
+                zone_id: r.get(8)?,
+            })
+        })?
+        .collect()
+    })
+    .await
+}
+
+/// `(start, end, status, reason)` of each of the person's entries.
+async fn spans(
+    app: &App,
+    user: i64,
+) -> Vec<(Timestamp, Option<Timestamp>, String, Option<String>)> {
+    rows(app, user)
+        .await
+        .into_iter()
+        .map(|r| (r.start, r.end, r.status, r.reason))
+        .collect()
+}
+
+fn ok(
+    start: Timestamp,
+    end: Option<Timestamp>,
+) -> (Timestamp, Option<Timestamp>, String, Option<String>) {
+    (start, end, "ok".into(), None)
+}
+
+fn review(
+    start: Timestamp,
+    end: Option<Timestamp>,
+    reason: &str,
+) -> (Timestamp, Option<Timestamp>, String, Option<String>) {
+    (start, end, "needs_review".into(), Some(reason.into()))
+}
+
+/// The person approves entry `id` at `at` (what the review page will do).
+async fn approve(app: &App, id: i64, at: Timestamp) {
+    app.exec(format!(
+        "UPDATE time_entries SET status = 'ok', review_reason = NULL, updated_at = '{}'
+          WHERE id = {id}",
+        at.strftime("%Y-%m-%dT%H:%M:%SZ")
+    ))
+    .await;
+}
+
+const NOTHING: Report = Report {
+    created: 0,
+    updated: 0,
+    flagged: 0,
+};
+
+#[tokio::test]
+async fn zone_without_project_never_starts_work() {
+    let (app, clock) = app().await;
+    let alice = add_user(&app, "alice", "editor").await;
+    let zone = zone_with(&app, alice, ZoneInput::new("Hjemme")).await;
+    ev(&app, &zone, Kind::Enter, thu("08:00")).await;
+    let report = tick(&app, &clock, thu("12:00")).await;
+    assert_eq!(report.entries, NOTHING);
+    assert!(rows(&app, alice).await.is_empty());
+    assert_eq!(app.count("SELECT COUNT(*) FROM zone_events").await, 1);
+    // Reconciling it directly does nothing either.
+    assert_eq!(reconcile_at(&app, &zone, thu("12:00")).await, NOTHING);
+}
+
+#[tokio::test]
+async fn zone_named_home_works_only_when_linked() {
+    let (app, clock) = app().await;
+    let alice = add_user(&app, "alice", "editor").await;
+    let hjemmearbeid = project(&app, "Hjemmearbeid").await;
+    let t = tag(&app, "remote").await;
+    let zone = zone_with(
+        &app,
+        alice,
+        ZoneInput {
+            project_id: Some(hjemmearbeid),
+            tag_ids: vec![t],
+            ..ZoneInput::new("Hjemme")
+        },
+    )
+    .await;
+    ev(&app, &zone, Kind::Enter, thu("08:00")).await;
+    let report = tick(&app, &clock, thu("12:00")).await;
+    assert_eq!(report.zones, 1);
+    assert_eq!(report.entries.created, 1);
+    let got = rows(&app, alice).await;
+    assert_eq!(got.len(), 1);
+    let e = &got[0];
+    assert_eq!((e.start, e.end), (thu("08:00"), None));
+    assert_eq!((e.source.as_str(), e.status.as_str()), ("zone", "ok"));
+    assert_eq!(e.project_id, Some(hjemmearbeid));
+    assert_eq!(e.zone_id, Some(zone.id));
+    assert!(!e.locked);
+    let id = e.id;
+    let tags = db(&app, move |c| entries::tag_ids(c, id)).await;
+    assert_eq!(tags, vec![t]);
+    let log = db(&app, move |c| for_subject(c, Subject::Entry(id))).await;
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0].action, "create");
+    assert_eq!(log[0].actor_user_id, None);
+    assert_eq!(log[0].at, thu("12:00"));
+}
+
+#[tokio::test]
+async fn zone_start_stops_running_timer() {
+    let (app, clock) = app().await;
+    let alice = add_user(&app, "alice", "editor").await;
+    let praksis = project(&app, "Praksis").await;
+    let kurs = project(&app, "Kurs").await;
+    let timer = db(&app, move |c| {
+        Ok(start_timer(
+            c,
+            thu("07:00"),
+            Actor::User(alice),
+            1,
+            alice,
+            Some(kurs),
+            "",
+        )
+        .unwrap())
+    })
+    .await
+    .entry_id;
+    let zone = work_zone(&app, alice, praksis).await;
+    ev(&app, &zone, Kind::Enter, thu("08:00")).await;
+    let report = tick(&app, &clock, thu("08:03")).await;
+    assert_eq!(
+        report.entries,
+        Report {
+            created: 1,
+            updated: 1,
+            flagged: 0
+        }
+    );
+    let got = rows(&app, alice).await;
+    assert_eq!(got.len(), 2);
+    assert_eq!(got[0].id, timer);
+    assert_eq!(
+        (got[0].start, got[0].end),
+        (thu("07:00"), Some(thu("08:00")))
+    );
+    assert_eq!(got[0].status, "needs_review");
+    assert_eq!(got[0].reason.as_deref(), Some("stopped_by_other"));
+    assert!(got[0].locked);
+    assert_eq!(got[1].source, "zone");
+    assert_eq!((got[1].start, got[1].end), (thu("08:00"), None));
+    // The stop is written at the tick's time, by the system.
+    let log = db(&app, move |c| for_subject(c, Subject::Entry(timer))).await;
+    let stop = log.last().unwrap();
+    assert_eq!(stop.action, "stop");
+    assert_eq!((stop.at, stop.actor_user_id), (thu("08:03"), None));
+    assert_eq!(tick(&app, &clock, thu("08:04")).await.entries, NOTHING);
+}
+
+#[tokio::test]
+async fn zone_start_in_the_same_second_as_a_timer_never_gives_zero_length() {
+    let (app, clock) = app().await;
+    let alice = add_user(&app, "alice", "editor").await;
+    let praksis = project(&app, "Praksis").await;
+    let timer = db(&app, move |c| {
+        Ok(start_timer(
+            c,
+            thu("08:00"),
+            Actor::User(alice),
+            1,
+            alice,
+            Some(praksis),
+            "",
+        )
+        .unwrap())
+    })
+    .await
+    .entry_id;
+    let zone = work_zone(&app, alice, praksis).await;
+    // The enter is from the same second; it comes in half a minute later.
+    late(&app, &zone, Kind::Enter, thu("08:00"), thu("08:00:30")).await;
+    let report = tick(&app, &clock, thu("08:03")).await;
+    assert_eq!(
+        report.entries,
+        Report {
+            created: 0,
+            updated: 0,
+            flagged: 1
+        }
+    );
+    // The timer runs on (not stopped at its own start, not dropped), and
+    // the zone made nothing over it: the timer is marked instead.
+    assert_eq!(
+        spans(&app, alice).await,
+        vec![review(thu("08:00"), None, "possible_duplicate")]
+    );
+    assert_eq!(rows(&app, alice).await[0].id, timer);
+    assert_eq!(
+        app.count("SELECT COUNT(*) FROM time_entries WHERE end_at <= start_at")
+            .await,
+        0
+    );
+    assert_eq!(tick(&app, &clock, thu("08:04")).await.entries, NOTHING);
+    // Approved, it stays approved while nothing new comes in.
+    approve(&app, timer, thu("08:10")).await;
+    assert_eq!(tick(&app, &clock, thu("08:20")).await.entries, NOTHING);
+    assert_eq!(spans(&app, alice).await, vec![ok(thu("08:00"), None)]);
+}
+
+#[tokio::test]
+async fn ticker_starts_after_dwell() {
+    let (app, clock) = app().await;
+    let alice = add_user(&app, "alice", "editor").await;
+    let praksis = project(&app, "Praksis").await;
+    let zone = work_zone(&app, alice, praksis).await;
+    ev(&app, &zone, Kind::Enter, thu("08:00")).await;
+    let report = tick(&app, &clock, thu("08:02")).await;
+    assert_eq!(report.entries, NOTHING);
+    assert!(rows(&app, alice).await.is_empty());
+    let report = tick(&app, &clock, thu("08:03")).await;
+    assert_eq!(report.entries.created, 1);
+    assert_eq!(spans(&app, alice).await, vec![ok(thu("08:00"), None)]);
+    // Out at 16:00: open during the grace, closed at the leave after it.
+    ev(&app, &zone, Kind::Leave, thu("16:00")).await;
+    assert_eq!(tick(&app, &clock, thu("16:05")).await.entries, NOTHING);
+    assert_eq!(tick(&app, &clock, thu("16:10")).await.entries.updated, 1);
+    assert_eq!(
+        spans(&app, alice).await,
+        vec![ok(thu("08:00"), Some(thu("16:00")))]
+    );
+}
+
+#[tokio::test]
+async fn late_leave_after_auto_close_corrects_end() {
+    let (app, clock) = app().await;
+    let alice = add_user(&app, "alice", "editor").await;
+    let praksis = project(&app, "Praksis").await;
+    let zone = work_zone(&app, alice, praksis).await;
+    ev(&app, &zone, Kind::Enter, thu("08:00")).await;
+    tick(&app, &clock, thu("08:03")).await;
+    tick(&app, &clock, thu("21:00")).await;
+    assert_eq!(
+        spans(&app, alice).await,
+        vec![review(thu("08:00"), Some(thu("20:00")), "auto_closed")]
+    );
+    late(&app, &zone, Kind::Leave, thu("16:00"), thu("21:05")).await;
+    let report = tick(&app, &clock, thu("21:05")).await;
+    assert_eq!(report.entries.updated, 1);
+    assert_eq!(
+        spans(&app, alice).await,
+        vec![review(thu("08:00"), Some(thu("16:00")), "late_event")]
+    );
+    assert!(!rows(&app, alice).await[0].locked);
+    assert_eq!(tick(&app, &clock, thu("21:06")).await.entries, NOTHING);
+}
+
+#[tokio::test]
+async fn late_leave_shows_a_drive_by() {
+    let (app, clock) = app().await;
+    let alice = add_user(&app, "alice", "editor").await;
+    let praksis = project(&app, "Praksis").await;
+    let zone = work_zone(&app, alice, praksis).await;
+    ev(&app, &zone, Kind::Enter, thu("08:00")).await;
+    tick(&app, &clock, thu("08:03")).await;
+    // The leave at 08:02 comes in late: it was a drive-by. The entry is
+    // kept (never deleted), closed at the leave and marked.
+    late(&app, &zone, Kind::Leave, thu("08:02"), thu("08:05")).await;
+    assert_eq!(tick(&app, &clock, thu("08:05")).await.entries.updated, 1);
+    assert_eq!(
+        spans(&app, alice).await,
+        vec![review(thu("08:00"), Some(thu("08:02")), "late_event")]
+    );
+    assert_eq!(tick(&app, &clock, thu("09:00")).await.entries, NOTHING);
+    // Approved: not flagged again.
+    let id = rows(&app, alice).await[0].id;
+    approve(&app, id, thu("09:10")).await;
+    assert_eq!(tick(&app, &clock, thu("09:20")).await.entries, NOTHING);
+}
+
+#[tokio::test]
+async fn late_drive_by_then_a_new_stay() {
+    let (app, clock) = app().await;
+    let alice = add_user(&app, "alice", "editor").await;
+    let praksis = project(&app, "Praksis").await;
+    let zone = work_zone(&app, alice, praksis).await;
+    ev(&app, &zone, Kind::Enter, thu("08:00")).await;
+    tick(&app, &clock, thu("08:03")).await;
+    // The phone was offline: the leave at 08:02 and a new enter at 09:00
+    // come in together, after a real stay has started.
+    late(&app, &zone, Kind::Leave, thu("08:02"), thu("09:05")).await;
+    late(&app, &zone, Kind::Enter, thu("09:00"), thu("09:05")).await;
+    let report = tick(&app, &clock, thu("09:05")).await;
+    assert_eq!(
+        report.entries,
+        Report {
+            created: 1,
+            updated: 1,
+            flagged: 0
+        }
+    );
+    assert_eq!(
+        spans(&app, alice).await,
+        vec![
+            review(thu("08:00"), Some(thu("08:02")), "late_event"),
+            ok(thu("09:00"), None),
+        ]
+    );
+    // Much later, a late leave of a drive-by past the deadline still ends
+    // the entry at the leave.
+    ev(&app, &zone, Kind::Leave, thu("16:00")).await;
+    tick(&app, &clock, thu("16:15")).await;
+    ev(&app, &zone, Kind::Enter, thu("17:00")).await;
+    tick(&app, &clock, thu("17:03")).await;
+    late(
+        &app,
+        &zone,
+        Kind::Leave,
+        thu("17:01"),
+        local("2026-12-11T01:00"),
+    )
+    .await;
+    tick(&app, &clock, local("2026-12-11T01:00")).await;
+    assert_eq!(
+        spans(&app, alice).await[2],
+        review(thu("17:00"), Some(thu("17:01")), "late_event")
+    );
+}
+
+#[tokio::test]
+async fn locked_entry_never_changed() {
+    let (app, clock) = app().await;
+    let alice = add_user(&app, "alice", "editor").await;
+    let praksis = project(&app, "Praksis").await;
+    let zone = work_zone(&app, alice, praksis).await;
+    ev(&app, &zone, Kind::Enter, thu("08:00")).await;
+    tick(&app, &clock, thu("21:00")).await;
+    let id = rows(&app, alice).await[0].id;
+    // The person corrects the auto-closed entry: it is theirs now.
+    db(&app, move |c| {
+        let input = EntryInput {
+            project_id: Some(praksis),
+            description: String::new(),
+            start: thu("08:00"),
+            end: Some(thu("16:30")),
+            tag_ids: Vec::new(),
+        };
+        entries::update(c, thu("21:10"), Actor::User(alice), 1, id, &input).unwrap();
+        Ok(())
+    })
+    .await;
+    late(&app, &zone, Kind::Leave, thu("16:00"), thu("21:20")).await;
+    assert_eq!(tick(&app, &clock, thu("21:20")).await.entries, NOTHING);
+    let got = rows(&app, alice).await;
+    assert_eq!(got.len(), 1);
+    assert_eq!(
+        (got[0].start, got[0].end),
+        (thu("08:00"), Some(thu("16:30")))
+    );
+    assert!(got[0].locked);
+    // It already needed a look: the first reason stays.
+    assert_eq!(got[0].reason.as_deref(), Some("auto_closed"));
+
+    // Approved, it stays approved while nothing new comes in.
+    approve(&app, id, thu("21:30")).await;
+    assert_eq!(tick(&app, &clock, thu("21:35")).await.entries, NOTHING);
+    // A later event that has the person inside for longer leaves their
+    // shorter entry alone.
+    late(&app, &zone, Kind::Enter, thu("16:05"), thu("21:36")).await;
+    assert_eq!(tick(&app, &clock, thu("21:36")).await.entries, NOTHING);
+    // One that has them out earlier flags it, once; the times stay theirs.
+    late(&app, &zone, Kind::Leave, thu("12:00"), thu("21:40")).await;
+    late(&app, &zone, Kind::Enter, thu("12:30"), thu("21:40")).await;
+    let report = tick(&app, &clock, thu("21:40")).await;
+    assert_eq!(report.entries.flagged, 1);
+    assert_eq!(
+        spans(&app, alice).await,
+        vec![review(thu("08:00"), Some(thu("16:30")), "late_event")]
+    );
+    assert!(rows(&app, alice).await[0].locked);
+    assert_eq!(tick(&app, &clock, thu("21:45")).await.entries, NOTHING);
+}
+
+#[tokio::test]
+async fn person_who_stops_a_zone_entry_is_not_asked_about_the_leave() {
+    let (app, clock) = app().await;
+    let alice = add_user(&app, "alice", "editor").await;
+    let praksis = project(&app, "Praksis").await;
+    let kurs = project(&app, "Kurs").await;
+    let zone = work_zone(&app, alice, praksis).await;
+    ev(&app, &zone, Kind::Enter, thu("08:00")).await;
+    tick(&app, &clock, thu("08:03")).await;
+    // At 14:00 she switches to another project, still in the zone.
+    db(&app, move |c| {
+        start_timer(
+            c,
+            thu("14:00"),
+            Actor::User(alice),
+            1,
+            alice,
+            Some(kurs),
+            "",
+        )
+        .unwrap();
+        Ok(())
+    })
+    .await;
+    ev(&app, &zone, Kind::Leave, thu("16:00")).await;
+    for now in ["14:05", "16:15", "21:00"] {
+        assert_eq!(
+            tick(&app, &clock, thu(now)).await.entries,
+            NOTHING,
+            "at {now}"
+        );
+    }
+    let got = rows(&app, alice).await;
+    assert_eq!(
+        (
+            got[0].start,
+            got[0].end,
+            got[0].status.as_str(),
+            got[0].locked
+        ),
+        (thu("08:00"), Some(thu("14:00")), "ok", true)
+    );
+    assert_eq!((got[1].start, got[1].end), (thu("14:00"), None));
+}
+
+#[tokio::test]
+async fn reconcile_is_idempotent() {
+    let (app, _) = app().await;
+    let alice = add_user(&app, "alice", "editor").await;
+    let praksis = project(&app, "Praksis").await;
+    let zone = work_zone(&app, alice, praksis).await;
+    for (kind, at) in [
+        (Kind::Enter, "08:00"),
+        (Kind::Leave, "08:20"),
+        (Kind::Enter, "08:24"),
+        (Kind::Leave, "12:00"),
+        (Kind::Enter, "12:30"),
+    ] {
+        ev(&app, &zone, kind, thu(at)).await;
+    }
+    let mut seen = Vec::new();
+    // The last one is past midnight, where the open entry is closed.
+    for now in [
+        thu("08:30"),
+        thu("12:05"),
+        thu("12:40"),
+        local("2026-12-11T01:00"),
+    ] {
+        let first = reconcile_at(&app, &zone, now).await;
+        seen.push(first);
+        assert_eq!(reconcile_at(&app, &zone, now).await, NOTHING, "at {now}");
+    }
+    assert_eq!(
+        seen,
+        vec![
+            Report {
+                created: 1,
+                ..NOTHING
+            },
+            NOTHING,
+            Report {
+                updated: 1,
+                created: 1,
+                ..NOTHING
+            },
+            Report {
+                updated: 1,
+                ..NOTHING
+            },
+        ]
+    );
+    assert_eq!(
+        spans(&app, alice).await,
+        vec![
+            ok(thu("08:00"), Some(thu("12:00"))),
+            review(thu("12:30"), Some(local("2026-12-11T00:00")), "auto_closed"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn reconcile_never_overlaps_an_existing_entry() {
+    let (app, clock) = app().await;
+    let alice = add_user(&app, "alice", "editor").await;
+    let praksis = project(&app, "Praksis").await;
+    // The person typed the day in the morning.
+    let manual = db(&app, move |c| {
+        let input = EntryInput {
+            project_id: Some(praksis),
+            description: String::new(),
+            start: thu("08:00"),
+            end: Some(thu("16:00")),
+            tag_ids: Vec::new(),
+        };
+        Ok(entries::insert(
+            c,
+            thu("07:30"),
+            Actor::User(alice),
+            1,
+            alice,
+            &input,
+            Source::Manual,
+        )
+        .unwrap())
+    })
+    .await;
+    let zone = work_zone(&app, alice, praksis).await;
+    ev(&app, &zone, Kind::Enter, thu("08:05")).await;
+    let report = tick(&app, &clock, thu("08:10")).await;
+    assert_eq!(
+        report.entries,
+        Report {
+            flagged: 1,
+            ..NOTHING
+        }
+    );
+    assert_eq!(
+        spans(&app, alice).await,
+        vec![review(
+            thu("08:00"),
+            Some(thu("16:00")),
+            "possible_duplicate"
+        )]
+    );
+    approve(&app, manual, thu("09:00")).await;
+    ev(&app, &zone, Kind::Leave, thu("15:50")).await;
+    for now in ["10:00", "16:10", "17:00"] {
+        assert_eq!(
+            tick(&app, &clock, thu(now)).await.entries,
+            NOTHING,
+            "at {now}"
+        );
+    }
+    assert_eq!(
+        spans(&app, alice).await,
+        vec![ok(thu("08:00"), Some(thu("16:00")))]
+    );
+}
+
+#[tokio::test]
+async fn deleted_zone_entry_is_not_made_again() {
+    let (app, clock) = app().await;
+    let alice = add_user(&app, "alice", "editor").await;
+    let praksis = project(&app, "Praksis").await;
+    let zone = work_zone(&app, alice, praksis).await;
+    ev(&app, &zone, Kind::Enter, thu("08:00")).await;
+    tick(&app, &clock, thu("08:03")).await;
+    let id = rows(&app, alice).await[0].id;
+    db(&app, move |c| {
+        entries::delete(c, thu("08:10"), Actor::User(alice), 1, id).unwrap();
+        Ok(())
+    })
+    .await;
+    assert_eq!(tick(&app, &clock, thu("08:15")).await.entries, NOTHING);
+    ev(&app, &zone, Kind::Leave, thu("16:00")).await;
+    assert_eq!(tick(&app, &clock, thu("16:15")).await.entries, NOTHING);
+    assert!(rows(&app, alice).await.is_empty());
+    // A new stay is a new entry.
+    ev(&app, &zone, Kind::Enter, thu("17:00")).await;
+    assert_eq!(tick(&app, &clock, thu("17:05")).await.entries.created, 1);
+}
+
+#[tokio::test]
+async fn entry_closed_at_midnight_and_the_next_one_touch() {
+    let (app, clock) = app().await;
+    let alice = add_user(&app, "alice", "editor").await;
+    let praksis = project(&app, "Praksis").await;
+    let zone = work_zone(&app, alice, praksis).await;
+    ev(&app, &zone, Kind::Enter, thu("16:00")).await;
+    tick(&app, &clock, thu("16:05")).await;
+    let midnight = local("2026-12-11T00:00");
+    ev(&app, &zone, Kind::Enter, midnight).await;
+    let report = tick(&app, &clock, local("2026-12-11T00:05")).await;
+    assert_eq!(
+        report.entries,
+        Report {
+            created: 1,
+            updated: 1,
+            flagged: 0
+        }
+    );
+    assert_eq!(
+        spans(&app, alice).await,
+        vec![
+            review(thu("16:00"), Some(midnight), "auto_closed"),
+            ok(midnight, None),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn rule_change_rederives_only_inside_the_act_window() {
+    let (app, clock) = app().await;
+    let alice = add_user(&app, "alice", "editor").await;
+    let praksis = project(&app, "Praksis").await;
+    let zone = work_zone(&app, alice, praksis).await;
+    // A five-minute stay eight days ago and one today.
+    let old = |hm: &str| local(&format!("2026-12-02T{hm}"));
+    ev(&app, &zone, Kind::Enter, old("08:00")).await;
+    ev(&app, &zone, Kind::Leave, old("08:05")).await;
+    tick(&app, &clock, old("08:20")).await;
+    ev(&app, &zone, Kind::Enter, thu("08:00")).await;
+    ev(&app, &zone, Kind::Leave, thu("08:05")).await;
+    tick(&app, &clock, thu("08:20")).await;
+    assert_eq!(
+        spans(&app, alice).await,
+        vec![
+            ok(old("08:00"), Some(old("08:05"))),
+            ok(thu("08:00"), Some(thu("08:05"))),
+        ]
+    );
+    // Ten minutes' delay: under the new rules today's stay was a drive-by.
+    let id = zone.id;
+    db(&app, move |c| {
+        let input = ZoneInput {
+            project_id: Some(praksis),
+            enter_delay_s: 600,
+            ..ZoneInput::new("Workplace")
+        };
+        zones::update(c, thu("08:30"), Actor::User(alice), id, &input).unwrap();
+        Ok(())
+    })
+    .await;
+    let report = tick(&app, &clock, thu("08:35")).await;
+    assert_eq!(
+        report.entries,
+        Report {
+            flagged: 1,
+            ..NOTHING
+        }
+    );
+    // Today's entry is kept and marked; the one before the window is as it was.
+    assert_eq!(
+        spans(&app, alice).await,
+        vec![
+            ok(old("08:00"), Some(old("08:05"))),
+            review(thu("08:00"), Some(thu("08:05")), "late_event"),
+        ]
+    );
+    assert_eq!(tick(&app, &clock, thu("08:40")).await.entries, NOTHING);
+    // A change that is not a rule (the name) is not news.
+    let today = rows(&app, alice).await[1].id;
+    approve(&app, today, thu("09:00")).await;
+    db(&app, move |c| {
+        let input = ZoneInput {
+            project_id: Some(praksis),
+            enter_delay_s: 600,
+            ..ZoneInput::new("Workplace 2")
+        };
+        zones::update(c, thu("09:10"), Actor::User(alice), id, &input).unwrap();
+        Ok(())
+    })
+    .await;
+    assert_eq!(tick(&app, &clock, thu("09:15")).await.entries, NOTHING);
+}
+
+#[tokio::test]
+async fn deactivated_zone_closes_its_open_entry() {
+    let (app, clock) = app().await;
+    let alice = add_user(&app, "alice", "editor").await;
+    let praksis = project(&app, "Praksis").await;
+    let zone = work_zone(&app, alice, praksis).await;
+    ev(&app, &zone, Kind::Enter, thu("08:00")).await;
+    tick(&app, &clock, thu("08:03")).await;
+    let id = zone.id;
+    let done = db(&app, move |c| {
+        Ok(zones::delete(c, thu("10:00"), Actor::User(alice), id).unwrap())
+    })
+    .await;
+    assert_eq!(done, Deleted::Deactivated);
+    assert_eq!(
+        spans(&app, alice).await,
+        vec![review(thu("08:00"), Some(thu("10:00")), "auto_closed")]
+    );
+    let report = tick(&app, &clock, thu("10:05")).await;
+    assert_eq!((report.zones, report.entries), (0, NOTHING));
+    // Deleting it again changes nothing and writes no second row.
+    let rows_before = for_subject_zone(&app, id).await;
+    let again = db(&app, move |c| {
+        Ok(zones::delete(c, thu("11:00"), Actor::User(alice), id).unwrap())
+    })
+    .await;
+    assert_eq!(again, Deleted::Deactivated);
+    assert_eq!(for_subject_zone(&app, id).await, rows_before);
+}
+
+async fn for_subject_zone(app: &App, id: i64) -> usize {
+    db(app, move |c| for_subject(c, Subject::Zone(id)))
+        .await
+        .len()
+}
+
+#[tokio::test]
+async fn unlinking_the_project_closes_the_open_entry() {
+    let (app, clock) = app().await;
+    let alice = add_user(&app, "alice", "editor").await;
+    let praksis = project(&app, "Praksis").await;
+    let zone = work_zone(&app, alice, praksis).await;
+    ev(&app, &zone, Kind::Enter, thu("08:00")).await;
+    tick(&app, &clock, thu("08:03")).await;
+    let id = zone.id;
+    db(&app, move |c| {
+        zones::update(
+            c,
+            thu("09:00"),
+            Actor::User(alice),
+            id,
+            &ZoneInput::new("Workplace"),
+        )
+        .unwrap();
+        Ok(())
+    })
+    .await;
+    assert_eq!(
+        spans(&app, alice).await,
+        vec![review(thu("08:00"), Some(thu("09:00")), "auto_closed")]
+    );
+    assert_eq!(tick(&app, &clock, thu("09:05")).await.entries, NOTHING);
+}
+
+#[tokio::test]
+async fn stop_by_another_person_is_always_a_stop_by_other() {
+    let (app, _) = app().await;
+    let alice = add_user(&app, "alice", "editor").await;
+    let bob = add_user(&app, "bob", "admin").await;
+    db(&app, move |c| {
+        start_timer(c, thu("08:00"), Actor::User(alice), 1, alice, None, "").unwrap();
+        // Bob asks for a normal stop of alice's entry: it is still his stop.
+        stop_timer(
+            c,
+            thu("09:00"),
+            Actor::User(bob),
+            1,
+            alice,
+            StopReason::Person,
+        )
+        .unwrap();
+        Ok(())
+    })
+    .await;
+    let got = rows(&app, alice).await;
+    assert_eq!(got[0].end, Some(thu("09:00")));
+    assert_eq!(got[0].reason.as_deref(), Some("stopped_by_other"));
+    assert!(got[0].locked);
+    // Her own stop is a normal one.
+    db(&app, move |c| {
+        start_timer(c, thu("10:00"), Actor::User(alice), 1, alice, None, "").unwrap();
+        stop_timer(
+            c,
+            thu("11:00"),
+            Actor::User(alice),
+            1,
+            alice,
+            StopReason::Person,
+        )
+        .unwrap();
+        Ok(())
+    })
+    .await;
+    let got = rows(&app, alice).await;
+    assert_eq!((got[1].status.as_str(), got[1].locked), ("ok", false));
+}
+
+#[tokio::test]
+async fn ticker_closes_forgotten_timers() {
+    let (app, clock) = app().await;
+    let alice = add_user(&app, "alice", "editor").await;
+    db(&app, move |c| {
+        start_timer(c, thu("08:00"), Actor::User(alice), 1, alice, None, "").unwrap();
+        Ok(())
+    })
+    .await;
+    assert_eq!(tick(&app, &clock, thu("19:59")).await.timers_closed, 0);
+    assert_eq!(tick(&app, &clock, thu("21:00")).await.timers_closed, 1);
+    assert_eq!(
+        spans(&app, alice).await,
+        vec![review(thu("08:00"), Some(thu("20:00")), "auto_closed")]
+    );
+}
+
+#[tokio::test]
+async fn multi_day_stay_without_midnight_rule_never_duplicates_or_churns() {
+    // A zone without the midnight rule and a person who stays four days,
+    // with a one-minute GPS jump every half hour. Nine days later the
+    // window's edge runs through the stay, and the machine's 12-hour entries
+    // in the window change phase as `now` moves (`machine::LOOKBACK`). The
+    // ticker runs every 17 minutes from the start of the stay to 13 days
+    // after it.
+    let (app, clock) = app().await;
+    let alice = add_user(&app, "alice", "editor").await;
+    let praksis = project(&app, "Praksis").await;
+    let zone = zone_with(
+        &app,
+        alice,
+        ZoneInput {
+            project_id: Some(praksis),
+            close_at_midnight: false,
+            ..ZoneInput::new("Workplace")
+        },
+    )
+    .await;
+    let rules = zones::rules(&zone, oslo());
+    let start = utc("2026-11-20T06:00:00Z");
+    let half_hour = SignedDuration::from_mins(30);
+    let mut log = vec![(start, Kind::Enter)];
+    for k in 1..(4 * 48) {
+        let at = start + half_hour * k;
+        log.push((at, Kind::Leave));
+        log.push((at + SignedDuration::from_mins(1), Kind::Enter));
+    }
+    log.push((start + SignedDuration::from_hours(96), Kind::Leave));
+
+    let step = SignedDuration::from_mins(17);
+    let last = start + SignedDuration::from_hours(13 * 24);
+    let mut next_event = 0;
+    let mut now = start;
+    let mut ends: std::collections::HashMap<i64, Timestamp> = std::collections::HashMap::new();
+    let mut drifted = 0;
+    let mut stable_count = None;
+    while now <= last {
+        while next_event < log.len() && log[next_event].0 <= now {
+            let (at, kind) = log[next_event];
+            ev(&app, &zone, kind, at).await;
+            next_event += 1;
+        }
+        tick(&app, &clock, now).await;
+        let got = rows(&app, alice).await;
+        for pair in got.windows(2) {
+            let end = pair[0].end.expect("only the last entry runs");
+            assert!(end <= pair[1].start, "overlap at {now}: {got:?}");
+        }
+        for r in &got {
+            if let Some(end) = r.end {
+                // A closed entry keeps its end.
+                assert_eq!(*ends.entry(r.id).or_insert(end), end, "at {now}");
+            }
+        }
+        if now > start + SignedDuration::from_hours(97) {
+            // After the stay, no entry comes or goes.
+            assert_eq!(
+                *stable_count.get_or_insert(got.len()),
+                got.len(),
+                "at {now}"
+            );
+        }
+        // Does the machine's answer in the window differ from the entries?
+        let id = zone.id;
+        let events = db(&app, move |c| zones::recorded_events(c, id, now - LOOKBACK)).await;
+        let starts: Vec<Timestamp> = got.iter().map(|r| r.start).collect();
+        if derive_window(&events, &rules, now)
+            .iter()
+            .any(|d| !starts.contains(&d.start))
+        {
+            drifted += 1;
+        }
+        now += step;
+    }
+    assert!(drifted > 10, "the window never drifted ({drifted})");
+    // Each entry was marked at most once, and nothing is left to do.
+    let flags = app
+        .count(
+            "SELECT COALESCE(MAX(n), 0) FROM (SELECT COUNT(*) AS n FROM audit_log
+              WHERE subject_kind = 'entry' AND action = 'flag' GROUP BY subject_id)",
+        )
+        .await;
+    assert!(flags <= 1, "an entry was flagged {flags} times");
+    assert_eq!(reconcile_at(&app, &zone, last).await, NOTHING);
 }

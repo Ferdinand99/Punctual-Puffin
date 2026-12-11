@@ -15,6 +15,7 @@ pub mod db;
 pub mod entries;
 pub mod org;
 pub mod period;
+pub mod privacy;
 pub mod product;
 pub mod projects;
 pub mod server;

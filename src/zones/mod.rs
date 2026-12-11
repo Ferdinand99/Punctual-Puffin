@@ -3,9 +3,13 @@
 //! A zone belongs to one person and may be linked to a project. Home Assistant
 //! (or later the phone) reports "went in" and "went out" with a time; the raw
 //! events are kept in `zone_events`, rejected ones too, so a person can see
-//! what came in. [`machine`] turns the recorded events into entries.
+//! what came in. [`machine`] turns the recorded events into entries,
+//! [`reconcile`] keeps the entries in step with them, and [`ticker`] runs
+//! that on the app's clock.
 
 pub mod machine;
+pub mod reconcile;
+pub mod ticker;
 
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
@@ -15,7 +19,7 @@ use serde_json::{Value, json};
 use crate::audit::{self, Actor, Subject};
 use crate::db::{parse_ts_at, ts, whole_seconds};
 use crate::org::ORG_ID;
-use machine::{ACT_WINDOW, Ev, Kind, LOOKBACK, Rules};
+use machine::{ACT_WINDOW, Ev, Kind, Rules};
 
 /// The longest zone name, in characters.
 pub const NAME_MAX_CHARS: usize = 100;
@@ -26,10 +30,8 @@ pub const PUBLIC_ID_LEN: usize = 16;
 /// Events older than this (against the time they were received) are
 /// rejected: the window in which entries are still created and changed
 /// ([`ACT_WINDOW`]). Every accepted event is inside the log the machine reads
-/// ([`LOOKBACK`]).
+/// ([`machine::LOOKBACK`], which is longer: see the check there).
 pub const MAX_AGE: SignedDuration = ACT_WINDOW;
-
-const _: () = assert!(MAX_AGE.as_secs() < LOOKBACK.as_secs());
 /// Events this far ahead of the time they were received are still accepted
 /// (clocks that are a little apart); later ones are rejected.
 pub const MAX_AHEAD: SignedDuration = SignedDuration::from_secs(60);
@@ -300,7 +302,11 @@ pub fn insert(
     })
 }
 
-/// Saves the settings of zone `id` (its person and public id stay).
+/// Saves the settings of zone `id` (its person and public id stay). A zone
+/// that is switched off or loses its project stops making entries: its open
+/// entry is closed at `at` and marked for review (see
+/// [`reconcile::close_open`]). New rules apply to the entries that start in
+/// the act window from the next reconcile on.
 pub fn update(
     conn: &Connection,
     at: Timestamp,
@@ -329,6 +335,10 @@ pub fn update(
         )?;
         set_tags(conn, id, &tags)?;
         let after = get(conn, id)?.ok_or(ZoneError::NotFound)?;
+        let makes_entries = |z: &Zone| z.active && z.project_id.is_some();
+        if makes_entries(&before) && !makes_entries(&after) {
+            reconcile::close_open(conn, id, at)?;
+        }
         audit::record_at(
             conn,
             at,
@@ -355,7 +365,9 @@ pub enum Deleted {
 }
 
 /// Deletes zone `id` if nothing refers to it; otherwise switches it off
-/// (it then takes no events and starts no entries).
+/// (it then takes no events and starts no entries, and its open entry is
+/// closed at `at` for review). Deleting a zone that is already off changes
+/// nothing.
 pub fn delete(
     conn: &Connection,
     at: Timestamp,
@@ -370,8 +382,12 @@ pub fn delete(
             params![id],
             |r| r.get(0),
         )?;
+        if used && !before.active {
+            return Ok(Deleted::Deactivated);
+        }
         let (done, action, after) = if used {
             conn.execute("UPDATE zones SET active = 0 WHERE id = ?1", params![id])?;
+            reconcile::close_open(conn, id, at)?;
             let after = get(conn, id)?.ok_or(ZoneError::NotFound)?;
             (Deleted::Deactivated, "deactivate", Some(zone_json(&after)))
         } else {

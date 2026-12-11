@@ -53,20 +53,22 @@ fn flagged(e: &Entry, reason: Option<ReviewReason>) -> (Status, Option<ReviewRea
     }
 }
 
-/// Closes the running entry `e` at `now`. Returns its id, or `None` when it
-/// is a timer entry that started this same second (or later) and was
-/// dropped. An entry that would pass 24 hours ends 24 hours after its start
-/// and is marked for review (`auto_closed`); its breaks are made to fit.
+/// Closes the running entry `e` at `at` (written at `now`, the app clock).
+/// Returns its id, or `None` when it is a timer entry that started in the
+/// second of `at` (or later) and was dropped. An entry that would pass 24
+/// hours ends 24 hours after its start and is marked for review
+/// (`auto_closed`); its breaks are made to fit.
 fn close_running(
     conn: &Connection,
     now: Timestamp,
+    at: Timestamp,
     actor: Actor,
     e: &Entry,
     why: StopReason,
 ) -> Result<Option<i64>, EntryError> {
     let tags = tag_ids(conn, e.id)?;
     let before = snapshot(e, &tags);
-    if now <= e.start {
+    if at <= e.start {
         if e.source != Source::Timer {
             return Err(EntryError::JustStarted);
         }
@@ -74,16 +76,16 @@ fn close_running(
         audit(conn, now, actor, e, "discard", Some(&before), None)?;
         return Ok(None);
     }
-    let mut end = now;
+    let mut end = at;
     let mut reason = match why {
         StopReason::Person => None,
         StopReason::Other => Some(ReviewReason::StoppedByOther),
     };
-    if now.as_second() - e.start.as_second() > MAX_ENTRY_SECONDS {
+    if at.as_second() - e.start.as_second() > MAX_ENTRY_SECONDS {
         end = e
             .start
             .checked_add(SignedDuration::from_secs(MAX_ENTRY_SECONDS))
-            .unwrap_or(now);
+            .unwrap_or(at);
         reason = Some(ReviewReason::AutoClosed);
     }
     fit_breaks(conn, now, actor, e, end)?;
@@ -150,7 +152,7 @@ pub fn start_timer(
     };
     write(conn, || {
         let stopped = match running(conn, org_id, user_id)? {
-            Some(old) => close_running(conn, now, actor, &old, why)?,
+            Some(old) => close_running(conn, now, now, actor, &old, why)?,
             None => None,
         };
         let input = EntryInput {
@@ -168,6 +170,10 @@ pub fn start_timer(
 /// Stops the person's running entry now (whatever started it) and ends its
 /// open break. Returns the stopped entry, or `None` when nothing was running
 /// or the entry had run less than a second and was dropped.
+///
+/// `why` only counts for the system: a person who stops someone else's entry
+/// is always a stop by another ([`StopReason::Other`]), so the entry is
+/// marked for its person to look at.
 pub fn stop_timer(
     conn: &Connection,
     now: Timestamp,
@@ -176,9 +182,33 @@ pub fn stop_timer(
     user_id: i64,
     why: StopReason,
 ) -> Result<Option<i64>, EntryError> {
+    stop_timer_at(conn, now, now, actor, org_id, user_id, why)
+}
+
+/// [`stop_timer`] with the end at `at` instead of now (a zone entry that
+/// started before the ticker saw it stops the running entry at its own
+/// start). `at` is held to `now` at the latest; the change is written at
+/// `now`. An entry that started in the second of `at` or later is not given
+/// an end: a timer entry is dropped, any other is refused with
+/// [`EntryError::JustStarted`] (callers that must never drop one check the
+/// start first).
+pub fn stop_timer_at(
+    conn: &Connection,
+    now: Timestamp,
+    at: Timestamp,
+    actor: Actor,
+    org_id: i64,
+    user_id: i64,
+    why: StopReason,
+) -> Result<Option<i64>, EntryError> {
     let now = whole_second(now);
+    let at = whole_second(at).min(now);
+    let why = match actor.user_id() {
+        Some(id) if id != user_id => StopReason::Other,
+        _ => why,
+    };
     write(conn, || match running(conn, org_id, user_id)? {
-        Some(e) => close_running(conn, now, actor, &e, why),
+        Some(e) => close_running(conn, now, at, actor, &e, why),
         None => Ok(None),
     })
 }

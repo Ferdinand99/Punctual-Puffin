@@ -10,6 +10,8 @@ pub async fn run(config: Config) -> Result<(), crate::StartError> {
     let puffin = crate::start(&config.data_dir, config.public_url.as_deref()).await?;
     // Notifications and other work outside a request use the site language.
     vole_kit::i18n::site_language(&puffin.core).await;
+    // Zones, forgotten timers and the nightly clean-up run on the app clock.
+    crate::zones::ticker::spawn(puffin.clone());
 
     let addr = config.bind_addr();
     let listener = tokio::net::TcpListener::bind(addr)
