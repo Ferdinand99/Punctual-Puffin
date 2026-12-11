@@ -3,7 +3,11 @@
 
 {% block content %}
 <link rel="stylesheet" href="/static/puffin.css">
+{%- if other_name.is_empty() %}
 {% call m::page_header(tr("review.title"), tr("review.sub")) %}{% endcall %}
+{%- else %}
+{% call m::page_header(tr("review.title"), tr1("review.sub_other", "name", other_name)) %}{% endcall %}
+{%- endif %}
 
 {%- if let Some(p) = picker %}
 <form class="toolbar pf-picker" method="get" action="/review">
@@ -31,7 +35,7 @@
     {%- if can_act %}
     <form method="post" action="/review/approve-week" class="toolbar">
       <input type="hidden" name="week" value="{{ w.week }}">
-      {{ m::button(tr("review.approve_week"), "secondary", "check", "submit", "sm") }}
+      <button type="submit" class="btn btn-secondary btn-sm" aria-label="{{ tr1("review.approve_week_of", "week", w.title) }}">{{ m::icon("check") }}<span>{{ tr("review.approve_week") }}</span></button>
     </form>
     {%- endif %}
   </div>
@@ -44,6 +48,9 @@
         <span class="list-sub"><span class="num">{{ r.when }}</span> · <span class="num">{{ r.hours }}</span></span>
         <span class="pf-badges">
           <span class="badge pf-badge-review">{{ r.reason }}</span>
+          {%- if !r.first_reason.is_empty() %}
+          <span class="badge pf-badge-review">{{ r.first_reason }}</span>
+          {%- endif %}
           {%- if !r.changed_by.is_empty() %}
           {%- if r.added_by_other %}
           <span class="badge">{{ tr1("review.added_by", "name", r.changed_by) }}</span>
@@ -61,16 +68,16 @@
         <form method="post" action="/review/approve">
           <input type="hidden" name="kind" value="{{ r.kind }}">
           <input type="hidden" name="id" value="{{ r.id }}">
-          {{ m::button(tr("review.approve"), "primary", "check", "submit", "sm") }}
+          <button type="submit" class="btn btn-primary btn-sm" aria-label="{{ tr1("review.approve_one", "item", r.label) }}">{{ m::icon("check") }}<span>{{ tr("review.approve") }}</span></button>
         </form>
         {%- if r.can_revert %}
         <form method="post" action="/review/revert" data-confirm="{% if r.added_by_other %}{{ tr("review.revert_added_q") }}{% else %}{{ tr("review.revert_q") }}{% endif %}">
           <input type="hidden" name="kind" value="{{ r.kind }}">
           <input type="hidden" name="id" value="{{ r.id }}">
-          {{ m::button(tr("review.revert"), "secondary", "refresh", "submit", "sm") }}
+          <button type="submit" class="btn btn-secondary btn-sm" aria-label="{{ tr1("review.revert_one", "item", r.label) }}">{{ m::icon("refresh") }}<span>{{ tr("review.revert") }}</span></button>
         </form>
         {%- endif %}
-        {{ m::link_button(r.href.as_str(), tr("review.fix"), "plain", "pencil", "sm") }}
+        <a class="btn btn-plain btn-sm" href="{{ r.href }}" aria-label="{{ tr1("review.fix_one", "item", r.label) }}">{{ m::icon("pencil") }}<span>{{ tr("review.fix") }}</span></a>
       </span>
       {%- endif %}
     </li>

@@ -163,6 +163,7 @@ pub struct OrgForm {
     pub max_timer_hours: String,
     pub max_hours_error: String,
     pub holiday_calendar: String,
+    pub calendar_error: String,
 }
 
 impl OrgForm {
@@ -176,6 +177,7 @@ impl OrgForm {
             max_timer_hours: o.max_timer_hours.to_string(),
             max_hours_error: String::new(),
             holiday_calendar: o.holiday_calendar.as_str().to_string(),
+            calendar_error: String::new(),
         }
     }
 }
@@ -344,7 +346,7 @@ fn read_org_form(body: &[u8], stored: &Org) -> (OrgForm, Result<OrgInput, ()>) {
         Some(v) => match HolidayCalendar::parse(v.trim()) {
             Some(cal) => cal,
             None => {
-                form.holiday_calendar = v.trim().to_string();
+                form.calendar_error = i18n::t("org.err_calendar").to_string();
                 ok = false;
                 stored.holiday_calendar
             }
@@ -374,8 +376,9 @@ async fn org_submit(
     let org = load_org(&core).await?;
     let (mut form, input) = read_org_form(&body, &org);
     let Ok(input) = input else {
-        // Only a picker value that is not one gets here.
-        return Err(ApiError::bad_request(i18n::t("org.err_calendar")));
+        // A picker value that is not one.
+        let page = render_org(&core, &user, &jar, today_in(&org, now), form).await?;
+        return Ok((StatusCode::UNPROCESSABLE_ENTITY, page).into_response());
     };
     let actor = Actor::User(user.id);
     let saved = core
@@ -546,8 +549,13 @@ async fn person_submit(
     }
     if ok {
         let actor = Actor::User(user.id);
+        let (target, days) = (wanted.weekly_target_min, wanted.vacation_days);
         let saved = core
-            .with_conn(move |c| Ok(me::save(c, now, actor, ORG_ID, id, today, &wanted)))
+            .with_conn(move |c| {
+                Ok(me::save_target_and_days(
+                    c, now, actor, ORG_ID, id, today, target, days,
+                ))
+            })
             .await?;
         match saved {
             Ok(()) => {
@@ -566,8 +574,7 @@ async fn person_submit(
                 let day = i18n::fmt_date_in(i18n::current(), day);
                 form.target_error = i18n::tf("me.err_target_full_days", &[("day", &day)]);
             }
-            // The workout project and pins are the person's own and not on
-            // this form: they are saved as they are.
+            // Only the target and the days are saved here.
             Err(MeError::UnknownProject) => {
                 form.target_error = i18n::t("me.err_project").to_string()
             }

@@ -28,6 +28,9 @@
         {%- endfor %}
       </select>
       <p class="help" id="f-holiday_calendar-help">{{ tr("org.calendar_help") }}</p>
+      {%- if !form.calendar_error.is_empty() %}
+      <p class="field-error">{{ m::icon("alert-circle") }}{{ form.calendar_error }}</p>
+      {%- endif %}
     </div>
     {{ m::field_text("max_timer_hours", tr("org.max_hours"), form.max_timer_hours, "text", "12", tr("org.max_hours_help"), true, "off", form.max_hours_error) }}
     <input type="hidden" name="admin_sees_all" value="false">

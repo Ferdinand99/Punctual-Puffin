@@ -1122,7 +1122,7 @@ async fn create(
     let now = puffin.clock.now();
     let org = load_org(&core).await?;
     let shown = shown_person(&core, &user, &org, form_value(&body, "user")).await?;
-    access::check(&user, &org, shown.user_id, Want::Edit)?;
+    access::require_write(&user)?;
     let user_q = shown.query('&');
     let today = period::local_date(now, &period::tz_of(&org));
     let mut form = read_form(&body, AbsenceForm::new(today));
@@ -1194,15 +1194,14 @@ async fn load_absence(
     id: i64,
     want: Want,
 ) -> ApiResult<(Absence, Mode)> {
-    let absence = core
-        .with_conn({
-            let org_id = org.id;
-            move |c| get(c, org_id, id)
+    let (viewer, org) = (user.clone(), org.clone());
+    core.with_conn(move |c| {
+        Ok(match get(c, org.id, id)? {
+            Some(a) => access::check(c, &viewer, &org, a.user_id, want).map(|m| (a, m)),
+            None => Err(ApiError::NotFound),
         })
-        .await?
-        .ok_or(ApiError::NotFound)?;
-    let mode = access::check(user, org, absence.user_id, want)?;
-    Ok((absence, mode))
+    })
+    .await?
 }
 
 async fn render_edit(

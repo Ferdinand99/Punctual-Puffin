@@ -1,7 +1,8 @@
 //! Who may see and change whose data.
 //!
 //! - A person sees and changes their own time ([`Mode::Own`]).
-//! - An administrator sees and changes everyone's time in the organisation
+//! - An administrator of the organisation (the kit's admin role, and a
+//!   member of it) sees and changes everyone's time in the organisation
 //!   ([`Mode::Other`]) when the organisation allows it (`admin_sees_all`);
 //!   otherwise an administrator is a member like any other. What an
 //!   administrator changes in another person's time is marked for that
@@ -37,6 +38,7 @@ pub enum Mode {
 /// Data the viewer may not see is [`ApiError::NotFound`]; a change by a
 /// viewer who may only read is [`ApiError::Forbidden`].
 pub fn check(
+    conn: &Connection,
     viewer: &CurrentUser,
     org: &Org,
     subject_user: i64,
@@ -44,7 +46,7 @@ pub fn check(
 ) -> Result<Mode, ApiError> {
     let mode = if viewer.id == subject_user {
         Mode::Own
-    } else if sees_others(viewer, org) {
+    } else if sees_others(conn, viewer, org).map_err(ApiError::internal)? {
         Mode::Other
     } else {
         return Err(ApiError::NotFound);
@@ -55,10 +57,13 @@ pub fn check(
     Ok(mode)
 }
 
-/// Whether `viewer` sees other people's time: an administrator, when the
-/// organisation allows it.
-pub fn sees_others(viewer: &CurrentUser, org: &Org) -> bool {
-    viewer.is_admin() && org.admin_sees_all
+/// Whether `viewer` sees other people's time: an administrator who is a
+/// member of `org`, when the organisation allows it.
+pub fn sees_others(conn: &Connection, viewer: &CurrentUser, org: &Org) -> rusqlite::Result<bool> {
+    if !(viewer.is_admin() && org.admin_sees_all) {
+        return Ok(false);
+    }
+    Ok(org::ensure_member(conn, viewer.id)?.org_id == org.id)
 }
 
 /// [`ApiError::Forbidden`] for a viewer, who may only read.
@@ -128,7 +133,11 @@ pub fn shown(
             Err(_) => return Ok(None),
         },
     };
-    let Ok(mode) = check(viewer, org, user_id, Want::View) else {
+    let mode = if user_id == viewer.id {
+        Mode::Own
+    } else if sees_others(conn, viewer, org)? {
+        Mode::Other
+    } else {
         return Ok(None);
     };
     let exists: Option<i64> = conn
@@ -145,7 +154,7 @@ pub fn shown(
     if member.org_id != org.id {
         return Ok(None);
     }
-    let picker = if sees_others(viewer, org) {
+    let picker = if sees_others(conn, viewer, org)? {
         org::ensure_members(conn)?;
         let mut members = org::members(conn, org.id)?;
         // A person whose user is no longer active stays pickable while shown.

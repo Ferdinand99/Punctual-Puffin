@@ -556,12 +556,14 @@ async fn load_entry(
     id: i64,
     want: Want,
 ) -> ApiResult<(Entry, Mode)> {
-    let entry = core
-        .with_conn(move |c| super::get(c, ORG_ID, id))
-        .await?
-        .ok_or(ApiError::NotFound)?;
-    let mode = access::check(user, org, entry.user_id, want)?;
-    Ok((entry, mode))
+    let (viewer, org) = (user.clone(), org.clone());
+    core.with_conn(move |c| {
+        Ok(match super::get(c, ORG_ID, id)? {
+            Some(entry) => access::check(c, &viewer, &org, entry.user_id, want).map(|m| (entry, m)),
+            None => Err(ApiError::NotFound),
+        })
+    })
+    .await?
 }
 
 /// The person whose time is shown: `asked` (`?user=` or the form's `user`)
@@ -979,9 +981,9 @@ async fn new_for(
     asked: Option<String>,
 ) -> ApiResult<Whose> {
     let shown = shown_person(core, user, org, asked).await?;
-    let mode = access::check(user, org, shown.user_id, Want::Edit)?;
+    access::require_write(user)?;
     Ok(Whose {
-        mode,
+        mode: shown.mode,
         person: shown.user_id,
     })
 }
@@ -1444,14 +1446,26 @@ async fn timer_stop(
     let now = puffin.clock.now();
     let org = load_org(&core).await?;
     let shown = shown_person(&core, &user, &org, form_value(&body, "user")).await?;
-    let mode = access::check(&user, &org, shown.user_id, Want::Edit)?;
-    let why = match mode {
-        Mode::Own => timer::StopReason::Person,
-        Mode::Other => timer::StopReason::Other,
-    };
-    let (actor, person) = (Actor::User(user.id), shown.user_id);
+    access::require_write(&user)?;
+    let (actor, person, mode) = (Actor::User(user.id), shown.user_id, shown.mode);
     let stopped = core
-        .with_conn(move |c| Ok(timer::stop_timer(c, now, actor, ORG_ID, person, why)))
+        .with_conn(move |c| {
+            Ok(match mode {
+                Mode::Own => {
+                    timer::stop_timer(c, now, actor, ORG_ID, person, timer::StopReason::Person)
+                }
+                // A stop by another never drops the person's entry: one that
+                // started this very second is left running ("just started").
+                Mode::Other => write(c, || {
+                    if running(c, ORG_ID, person)?
+                        .is_some_and(|e| e.start >= super::whole_second(now))
+                    {
+                        return Err(EntryError::JustStarted);
+                    }
+                    timer::stop_timer(c, now, actor, ORG_ID, person, timer::StopReason::Other)
+                }),
+            })
+        })
         .await?;
     let home = format!("/{}", shown.query('?'));
     match stopped {
@@ -1461,7 +1475,12 @@ async fn timer_stop(
         )
             .into_response()),
         Ok(None) => Ok(Redirect::to(&home).into_response()),
-        Err(e) => timer_failed(jar, e),
+        Err(e) => match error_key(&e) {
+            Some(key) => {
+                Ok((flash(jar, "error", i18n::t(key)), Redirect::to(&home)).into_response())
+            }
+            None => Err(fatal(e)),
+        },
     }
 }
 

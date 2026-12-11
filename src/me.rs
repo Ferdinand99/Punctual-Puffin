@@ -9,6 +9,8 @@
 //! week; earlier weeks keep the target they had. The vacation days are those
 //! of the current calendar year; other years keep theirs.
 
+use std::collections::HashMap;
+
 use askama::Template;
 use axum::body::Bytes;
 use axum::extract::State;
@@ -236,20 +238,7 @@ pub fn save(
     today: civil::Date,
     settings: &MySettings,
 ) -> Result<(), MeError> {
-    if let Some(t) = settings.weekly_target_min {
-        if !(0..=MAX_WEEKLY_TARGET_MIN).contains(&t) {
-            return Err(MeError::Target(TargetError::TooHigh));
-        }
-        if t % 5 != 0 {
-            return Err(MeError::Target(TargetError::Uneven));
-        }
-    }
-    if settings
-        .vacation_days
-        .is_some_and(|d| !(0..=MAX_VACATION_DAYS).contains(&d))
-    {
-        return Err(MeError::VacationDays);
-    }
+    check_values(settings.weekly_target_min, settings.vacation_days)?;
     write(conn, || {
         let before = load(conn, org_id, user_id, today)?;
         if let Some(p) = settings.workout_project_id
@@ -262,19 +251,14 @@ pub fn save(
                 return Err(MeError::UnknownProject);
             }
         }
-        let target = settings.weekly_target_min.filter(|t| *t > 0);
-        if target != before.weekly_target_min {
-            let monday = period::iso_week(today).monday();
-            org::set_weekly_target(conn, user_id, monday, target)?;
-            // A full day is a fifth of the target on its day: it follows a
-            // new target by itself, but it cannot be left without one.
-            if let Some(day) = absences::first_full_day_without_target(conn, user_id, monday)? {
-                return Err(MeError::FullDayNeedsTarget(day));
-            }
-        }
-        if settings.vacation_days != before.vacation_days {
-            org::set_vacation_days(conn, user_id, today.year(), settings.vacation_days)?;
-        }
+        apply_target_and_days(
+            conn,
+            user_id,
+            today,
+            &before,
+            settings.weekly_target_min,
+            settings.vacation_days,
+        )?;
         org::set_workout_project(conn, user_id, settings.workout_project_id)?;
         for p in &before.pinned {
             if !settings.pinned.contains(p) {
@@ -286,21 +270,211 @@ pub fn save(
                 projects::pin(conn, org_id, user_id, *p, true)?;
             }
         }
-        let after = load(conn, org_id, user_id, today)?;
-        if after != before {
-            record_at(
-                conn,
-                now,
-                actor,
-                Some(user_id),
-                Subject::Member(user_id),
-                "update",
-                Some(&snapshot(&before, today)),
-                Some(&snapshot(&after, today)),
-            )?;
-        }
-        Ok(())
+        audit_change(conn, now, actor, org_id, user_id, today, &before)
     })
+}
+
+/// Saves only the weekly target (from this week's Monday) and this year's
+/// vacation days of `user_id`, with the same checks and audit row as
+/// [`save`]: what an administrator sets for someone. The person's pins and
+/// workout project are not read or written, so nothing the person changes
+/// meanwhile is put back.
+#[allow(clippy::too_many_arguments)]
+pub fn save_target_and_days(
+    conn: &Connection,
+    now: Timestamp,
+    actor: Actor,
+    org_id: i64,
+    user_id: i64,
+    today: civil::Date,
+    weekly_target_min: Option<i64>,
+    vacation_days: Option<i64>,
+) -> Result<(), MeError> {
+    check_values(weekly_target_min, vacation_days)?;
+    write(conn, || {
+        let before = load(conn, org_id, user_id, today)?;
+        apply_target_and_days(
+            conn,
+            user_id,
+            today,
+            &before,
+            weekly_target_min,
+            vacation_days,
+        )?;
+        audit_change(conn, now, actor, org_id, user_id, today, &before)
+    })
+}
+
+/// The ranges of a weekly target and of vacation days.
+fn check_values(target: Option<i64>, days: Option<i64>) -> Result<(), MeError> {
+    if let Some(t) = target {
+        if !(0..=MAX_WEEKLY_TARGET_MIN).contains(&t) {
+            return Err(MeError::Target(TargetError::TooHigh));
+        }
+        if t % 5 != 0 {
+            return Err(MeError::Target(TargetError::Uneven));
+        }
+    }
+    if days.is_some_and(|d| !(0..=MAX_VACATION_DAYS).contains(&d)) {
+        return Err(MeError::VacationDays);
+    }
+    Ok(())
+}
+
+/// Writes a new weekly target (from this week's Monday) and this year's
+/// vacation days where they differ from `before`; the caller holds the write.
+fn apply_target_and_days(
+    conn: &Connection,
+    user_id: i64,
+    today: civil::Date,
+    before: &MySettings,
+    target: Option<i64>,
+    days: Option<i64>,
+) -> Result<(), MeError> {
+    let target = target.filter(|t| *t > 0);
+    if target != before.weekly_target_min {
+        let monday = period::iso_week(today).monday();
+        org::set_weekly_target(conn, user_id, monday, target)?;
+        // A full day is a fifth of the target on its day: it follows a new
+        // target by itself, but it cannot be left without one.
+        if let Some(day) = absences::first_full_day_without_target(conn, user_id, monday)? {
+            return Err(MeError::FullDayNeedsTarget(day));
+        }
+    }
+    if days != before.vacation_days {
+        org::set_vacation_days(conn, user_id, today.year(), days)?;
+    }
+    Ok(())
+}
+
+/// Writes the audit row (subject: the member) when the settings differ from
+/// `before`; the caller holds the write.
+fn audit_change(
+    conn: &Connection,
+    now: Timestamp,
+    actor: Actor,
+    org_id: i64,
+    user_id: i64,
+    today: civil::Date,
+    before: &MySettings,
+) -> Result<(), MeError> {
+    let after = load(conn, org_id, user_id, today)?;
+    if after != *before {
+        record_at(
+            conn,
+            now,
+            actor,
+            Some(user_id),
+            Subject::Member(user_id),
+            "update",
+            Some(&snapshot(before, today)),
+            Some(&snapshot(&after, today)),
+        )?;
+    }
+    Ok(())
+}
+
+/// One weekly target in a person's history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetStep {
+    /// The Monday it applies from.
+    pub from: civil::Date,
+    /// `None`: no target from then on.
+    pub minutes: Option<i64>,
+    /// Who set it and when, from the audit log (`None` when the log has no
+    /// row for it).
+    pub changed: Option<(String, Timestamp)>,
+}
+
+/// The vacation days of one year in a person's history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VacationYear {
+    pub year: i16,
+    pub days: i64,
+    pub changed: Option<(String, Timestamp)>,
+}
+
+/// The person's weekly targets over time and vacation days per year, newest
+/// first, each with who set it and when.
+pub fn history(
+    conn: &Connection,
+    user_id: i64,
+) -> rusqlite::Result<(Vec<TargetStep>, Vec<VacationYear>)> {
+    // Who last set each Monday's target and each year's days.
+    let mut target_by: HashMap<String, (Option<i64>, Timestamp)> = HashMap::new();
+    let mut days_by: HashMap<i64, (Option<i64>, Timestamp)> = HashMap::new();
+    for row in crate::audit::for_subject(conn, Subject::Member(user_id))? {
+        let (Some(before), Some(after)) = (&row.before, &row.after) else {
+            continue;
+        };
+        if before.get("weekly_target_min") != after.get("weekly_target_min")
+            && let Some(from) = after.get("target_from").and_then(Value::as_str)
+        {
+            target_by.insert(from.to_string(), (row.actor_user_id, row.at));
+        }
+        if before.get("vacation_days") != after.get("vacation_days")
+            && let Some(year) = after.get("vacation_year").and_then(Value::as_i64)
+        {
+            days_by.insert(year, (row.actor_user_id, row.at));
+        }
+    }
+    let name = |id: Option<i64>| -> rusqlite::Result<String> {
+        Ok(match id {
+            Some(id) => conn
+                .query_row(
+                    "SELECT CASE WHEN TRIM(display_name) = '' THEN username ELSE display_name END
+                       FROM users WHERE id = ?1",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .unwrap_or_default(),
+            None => String::new(),
+        })
+    };
+    let mut steps = Vec::new();
+    let mut stmt = conn.prepare(
+        "SELECT valid_from, weekly_target_min FROM member_targets
+          WHERE user_id = ?1 ORDER BY valid_from DESC",
+    )?;
+    let rows = stmt
+        .query_map(params![user_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (from, minutes) in rows {
+        let Ok(date) = from.parse::<civil::Date>() else {
+            continue;
+        };
+        let changed = match target_by.get(&from) {
+            Some((by, at)) => Some((name(*by)?, *at)),
+            None => None,
+        };
+        steps.push(TargetStep {
+            from: date,
+            minutes,
+            changed,
+        });
+    }
+    let mut years = Vec::new();
+    let mut stmt = conn
+        .prepare("SELECT year, days FROM member_vacation WHERE user_id = ?1 ORDER BY year DESC")?;
+    let rows = stmt
+        .query_map(params![user_id], |r| {
+            Ok((r.get::<_, i16>(0)?, r.get::<_, i64>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (year, days) in rows {
+        let changed = match days_by.get(&i64::from(year)) {
+            Some((by, at)) => Some((name(*by)?, *at)),
+            None => None,
+        };
+        years.push(VacationYear {
+            year,
+            days,
+            changed,
+        });
+    }
+    Ok((steps, years))
 }
 
 // ---------------------------------------------------------------------------
@@ -361,6 +535,34 @@ struct MePage {
     /// The ISO week a new target applies from, and the year of the days.
     week: i8,
     year: i16,
+    /// Not a viewer (who only reads).
+    can_edit: bool,
+    targets: Vec<HistoryRow>,
+    vacation_years: Vec<HistoryRow>,
+}
+
+/// One line of the history on the page.
+pub struct HistoryRow {
+    /// `From Mon, Dec 14: 30 h` or `2026: 20 days`.
+    pub what: String,
+    /// `Changed by root on Dec 20, 2026`; empty when the log does not say.
+    pub by: String,
+}
+
+fn changed_text(changed: &Option<(String, Timestamp)>, tz: &jiff::tz::TimeZone) -> String {
+    match changed {
+        Some((name, at)) => i18n::tf(
+            "me.changed_by",
+            &[
+                ("name", name),
+                (
+                    "date",
+                    &i18n::fmt_date_in(i18n::current(), period::local_date(*at, tz)),
+                ),
+            ],
+        ),
+        None => String::new(),
+    }
 }
 
 fn form_values(body: &[u8], key: &str) -> Vec<String> {
@@ -448,11 +650,13 @@ async fn render(
     core: &Core,
     user: &CurrentUser,
     jar: &SignedCookieJar,
+    org: &Org,
     today: civil::Date,
     form: MeForm,
 ) -> ApiResult<(SignedCookieJar, HtmlTemplate<MePage>)> {
     let workout = form.workout_project_id;
-    let all = core
+    let uid = user.id;
+    let (all, (steps, years)) = core
         .with_conn(move |c| {
             let mut all = projects::list(c, ORG_ID, false)?;
             // An archived workout project stays in its picker.
@@ -462,9 +666,39 @@ async fn render(
             {
                 all.push(p);
             }
-            Ok(all)
+            Ok((all, history(c, uid)?))
         })
         .await?;
+    let tz = period::tz_of(org);
+    let targets = steps
+        .iter()
+        .map(|s| HistoryRow {
+            what: i18n::tf(
+                "me.target_from",
+                &[
+                    ("day", &i18n::fmt_date_in(i18n::current(), s.from)),
+                    (
+                        "hours",
+                        &match s.minutes {
+                            Some(m) => fmt_weekly_target(m),
+                            None => i18n::t("common.none").to_string(),
+                        },
+                    ),
+                ],
+            ),
+            by: changed_text(&s.changed, &tz),
+        })
+        .collect();
+    let vacation_years = years
+        .iter()
+        .map(|y| HistoryRow {
+            what: i18n::tf(
+                "me.days_in_year",
+                &[("year", &y.year.to_string()), ("days", &y.days.to_string())],
+            ),
+            by: changed_text(&y.changed, &tz),
+        })
+        .collect();
     let pin_choices = all
         .iter()
         .filter(|p| !p.archived)
@@ -486,6 +720,9 @@ async fn render(
             default_days: DEFAULT_VACATION_DAYS,
             week: period::iso_week(today).week(),
             year: today.year(),
+            can_edit: user.can_edit(),
+            targets,
+            vacation_years,
         }),
     ))
 }
@@ -507,7 +744,7 @@ async fn page(
     let (org, today) = today_of(&core, &puffin).await?;
     let org_id = org.id;
     let stored = core.with_conn(move |c| load(c, org_id, uid, today)).await?;
-    render(&core, &user, &jar, today, MeForm::of(&stored)).await
+    render(&core, &user, &jar, &org, today, MeForm::of(&stored)).await
 }
 
 async fn submit(
@@ -545,7 +782,7 @@ async fn submit(
             Err(MeError::Db(e)) => return Err(ApiError::internal(e)),
         }
     }
-    let page = render(&core, &user, &jar, today, form).await?;
+    let page = render(&core, &user, &jar, &org, today, form).await?;
     Ok((StatusCode::UNPROCESSABLE_ENTITY, page).into_response())
 }
 

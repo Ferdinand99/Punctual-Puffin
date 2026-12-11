@@ -5,15 +5,21 @@
 //! another person (an administrator) changed in someone's time, has
 //! `status = needs_review` with a `review_reason` until the person approves
 //! it. Only the person may approve; an administrator sees the list but
-//! cannot approve for them.
+//! cannot approve for them. Approving or undoing is the person's own
+//! decision about their time, so a viewer (who otherwise only reads) may do
+//! it too.
 //!
 //! A change by another person ([`by_other`], [`created_by_other`]) is saved
 //! and marked `edited_by_other`. The first such change writes an audit row
 //! `flag` whose `before` is the subject as it was before (with its tags and
 //! breaks), or nothing when the other person made it. The person can then
 //! approve it, or revert it ([`revert`]): back to that `before`, or deleted
-//! when the other person made it. Later changes while it is still marked keep
-//! that first `before`, so a revert undoes all of them.
+//! when the other person made it. Later changes by others while it is still
+//! marked keep that first `before`, so a revert undoes all of them. A revert
+//! never undoes the person's own edits: once the person has changed the
+//! item after the mark, it is refused ([`ReviewError::EditedSince`]).
+//! An earlier reason the app gave (say `auto_closed`) is kept in the flag
+//! and shown next to the change ([`ReviewItem::first_reason`]).
 //!
 //! An approval sets `updated_at`: the zone reconciler treats an entry as
 //! settled by what it knew when the entry was last written, so an approved
@@ -67,6 +73,14 @@ pub struct ReviewItem {
     pub before: Option<Value>,
     /// For `edited_by_other`: the subject now.
     pub after: Option<Value>,
+    /// For `edited_by_other`: the reason it already needed a look for before
+    /// the other person's change (for example `auto_closed`).
+    pub first_reason: Option<ReviewReason>,
+    /// The other person made it (a revert deletes it).
+    pub added_by_other: bool,
+    /// The person can undo it: a change by another that the person has not
+    /// changed since.
+    pub revertible: bool,
 }
 
 /// Why an approval or a revert was refused.
@@ -80,6 +94,12 @@ pub enum ReviewError {
     /// The old state no longer fits: another entry runs now, or the day has
     /// other absence.
     Conflict,
+    /// The old state is a full day of absence, and its day has no weekly
+    /// target now.
+    NeedsTarget,
+    /// The person has changed it since the other person did: undoing would
+    /// undo the person's own edits.
+    EditedSince,
     Db(rusqlite::Error),
 }
 
@@ -101,6 +121,8 @@ impl std::fmt::Display for ReviewError {
             ReviewError::Forbidden => f.write_str("only the person may do this"),
             ReviewError::NotRevertible => f.write_str("only a change by another can be reverted"),
             ReviewError::Conflict => f.write_str("the earlier state no longer fits"),
+            ReviewError::NeedsTarget => f.write_str("a full day needs a weekly target"),
+            ReviewError::EditedSince => f.write_str("the person has changed it since"),
             ReviewError::Db(e) => write!(f, "database error: {e}"),
         }
     }
@@ -275,6 +297,27 @@ fn last_flag(
         .find(|r| r.action == FLAG))
 }
 
+/// Whether `person` has changed `subject` after the audit row `since` (a
+/// `flag`): a change of the subject itself (an approval aside), or for an
+/// entry, of one of its breaks.
+fn edited_since(
+    conn: &Connection,
+    subject: Subject,
+    person: i64,
+    since: i64,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM audit_log
+                         WHERE id > ?1 AND actor_user_id = ?2
+                           AND ((subject_kind = ?3 AND subject_id = ?4 AND action != 'approve')
+                             OR (?3 = 'entry' AND subject_kind = 'break'
+                                 AND (json_extract(before_json, '$.entry_id') = ?4
+                                   OR json_extract(after_json, '$.entry_id') = ?4))))",
+        params![since, person, subject.kind(), subject.id()],
+        |r| r.get(0),
+    )
+}
+
 /// What needs a look in `user_id`'s time: entries by start, then absences by
 /// day.
 pub fn pending(conn: &Connection, org_id: i64, user_id: i64) -> rusqlite::Result<Vec<ReviewItem>> {
@@ -308,18 +351,30 @@ pub fn pending(conn: &Connection, org_id: i64, user_id: i64) -> rusqlite::Result
         let Some(reason) = ReviewReason::parse(&reason) else {
             continue;
         };
-        let (by, before, after) = if reason == ReviewReason::EditedByOther {
-            match last_flag(conn, subject)? {
-                Some(flag) => (
-                    flag.actor_user_id,
-                    flag.before,
-                    state(conn, org_id, subject)?,
-                ),
-                None => (updated_by, None, None),
-            }
-        } else {
-            (updated_by, None, None)
+        let flag = match reason {
+            ReviewReason::EditedByOther => last_flag(conn, subject)?,
+            _ => None,
         };
+        let (by, before, after, added_by_other, revertible) = match flag {
+            Some(flag) => {
+                let revertible = !edited_since(conn, subject, user_id, flag.id)?;
+                (
+                    flag.actor_user_id,
+                    flag.before.clone(),
+                    state(conn, org_id, subject)?,
+                    flag.before.is_none(),
+                    revertible,
+                )
+            }
+            None => (updated_by, None, None, false, false),
+        };
+        // The reason it needed a look for before the other person's change.
+        let first_reason = before
+            .as_ref()
+            .filter(|b| b.get("status").and_then(Value::as_str) == Some("needs_review"))
+            .and_then(|b| b.get("review_reason").and_then(Value::as_str))
+            .and_then(ReviewReason::parse)
+            .filter(|r| *r != ReviewReason::EditedByOther);
         let changed_by = match by.filter(|id| *id != user_id) {
             Some(id) => user_name(conn, id)?,
             None => None,
@@ -330,6 +385,9 @@ pub fn pending(conn: &Connection, org_id: i64, user_id: i64) -> rusqlite::Result
             changed_by,
             before,
             after,
+            first_reason,
+            added_by_other,
+            revertible,
         });
     }
     Ok(items)
@@ -460,6 +518,9 @@ pub fn revert(
             return Err(ReviewError::NotRevertible);
         }
         let flag = last_flag(conn, subject)?.ok_or(ReviewError::NotRevertible)?;
+        if edited_since(conn, subject, person, flag.id)? {
+            return Err(ReviewError::EditedSince);
+        }
         let current = state(conn, org.id, subject)?;
         match (&flag.before, subject) {
             (None, Subject::Entry(id)) => {
@@ -481,6 +542,7 @@ pub fn revert(
                 absences::restore(conn, now, person, org, id, before).map_err(|e| match e {
                     absences::AbsenceError::Db(e) => ReviewError::from(e),
                     absences::AbsenceError::NotFound => ReviewError::NotFound,
+                    absences::AbsenceError::NeedsHours => ReviewError::NeedsTarget,
                     _ => ReviewError::Conflict,
                 })?;
             }
@@ -626,6 +688,9 @@ pub struct ReviewRow {
     /// Net hours of an entry, the length of an absence.
     pub hours: String,
     pub reason: String,
+    /// The reason it needed a look for before another person's change;
+    /// empty when there was none.
+    pub first_reason: String,
     /// Empty when the app did it.
     pub changed_by: String,
     /// What it was before another person's change; empty when they made it
@@ -633,6 +698,8 @@ pub struct ReviewRow {
     pub before: String,
     pub added_by_other: bool,
     pub can_revert: bool,
+    /// `{title}, {when}`: names the row for the buttons' accessible names.
+    pub label: String,
 }
 
 /// The items of one week.
@@ -650,7 +717,8 @@ struct ReviewPage {
     weeks: Vec<ReviewWeek>,
     picker: Option<Picker>,
     other_name: String,
-    /// The person themself, who may approve (not a viewer).
+    /// The person themself, who may approve (a viewer too: it is their
+    /// decision about their own time).
     can_act: bool,
     count: usize,
 }
@@ -798,12 +866,16 @@ async fn page(
         })
         .await?
         .ok_or(ApiError::NotFound)?;
-    let can_act = !loaded.shown.is_other() && user.can_edit();
+    let can_act = !loaded.shown.is_other();
     let mut by_week: Vec<(IsoWeek, civil::Date, ReviewRow)> = Vec::new();
     for item in &loaded.items {
         let changed_by = item.changed_by.clone().unwrap_or_default();
         let before = item.before.as_ref();
-        let added_by_other = item.reason == ReviewReason::EditedByOther && before.is_none();
+        let added_by_other = item.added_by_other;
+        let first_reason = item
+            .first_reason
+            .map(|r| reason_label(r).to_string())
+            .unwrap_or_default();
         let row = match item.subject {
             Subject::Entry(id) => {
                 let Some(e) = loaded.entries.get(&id) else {
@@ -833,12 +905,14 @@ async fn page(
                         ),
                         hours: period::fmt_hours(loaded.nets.get(&id).copied().unwrap_or(0)),
                         reason: reason_label(item.reason).to_string(),
+                        first_reason: first_reason.clone(),
                         changed_by,
                         before: before
                             .map(|b| describe_entry(b, &tz, &loaded.names))
                             .unwrap_or_default(),
                         added_by_other,
-                        can_revert: item.reason == ReviewReason::EditedByOther,
+                        can_revert: item.revertible,
+                        label: String::new(),
                     },
                 )
             }
@@ -858,16 +932,20 @@ async fn page(
                         when: row.day,
                         hours: row.length,
                         reason: reason_label(item.reason).to_string(),
+                        first_reason: first_reason.clone(),
                         changed_by,
                         before: before.map(describe_absence).unwrap_or_default(),
                         added_by_other,
-                        can_revert: item.reason == ReviewReason::EditedByOther,
+                        can_revert: item.revertible,
+                        label: String::new(),
                     },
                 )
             }
             _ => continue,
         };
-        by_week.push((period::iso_week(row.0), row.0, row.1));
+        let (day, mut row) = row;
+        row.label = format!("{}, {}", row.title, row.when);
+        by_week.push((period::iso_week(day), day, row));
     }
     by_week.sort_by_key(|(w, d, _)| (w.monday(), *d));
     let count = by_week.len();
@@ -921,9 +999,8 @@ fn subject_of(body: &[u8]) -> Option<Subject> {
     }
 }
 
-/// Checks that the user may act on `subject`: someone they may not see is
-/// "not found"; a viewer is "forbidden" (the model refuses anyone but the
-/// person).
+/// Checks that the user may see `subject` (else "not found"); the model then
+/// refuses anyone but its person ("forbidden").
 async fn checked_subject(
     core: &Core,
     user: &CurrentUser,
@@ -937,7 +1014,11 @@ async fn checked_subject(
         .await?
         .ok_or(ApiError::NotFound)?
         .0;
-    access::check(user, org, person, Want::Edit)?;
+    // Approving or undoing is the person's decision about their own time:
+    // seeing it is enough here, and the model lets only the person do it.
+    let (viewer, org) = (user.clone(), org.clone());
+    core.with_conn(move |c| Ok(access::check(c, &viewer, &org, person, Want::View)))
+        .await??;
     Ok(subject)
 }
 
@@ -949,6 +1030,8 @@ fn refusal(e: ReviewError) -> Result<&'static str, ApiError> {
         ReviewError::Forbidden => Err(ApiError::Forbidden),
         ReviewError::NotRevertible => Ok("review.err_not_revertible"),
         ReviewError::Conflict => Ok("review.err_conflict"),
+        ReviewError::NeedsTarget => Ok("review.err_needs_target"),
+        ReviewError::EditedSince => Ok("review.err_edited_since"),
         ReviewError::Db(e) => Err(ApiError::internal(e)),
     }
 }
@@ -1005,7 +1088,6 @@ async fn approve_whole_week(
     body: Bytes,
 ) -> ApiResult<Response> {
     let now = puffin.clock.now();
-    access::require_write(&user)?;
     let week = form_value(&body, "week")
         .and_then(|w| IsoWeek::parse(w.trim()))
         .ok_or_else(|| ApiError::bad_request(i18n::t("review.err_week")))?;
