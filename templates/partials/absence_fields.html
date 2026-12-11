@@ -1,0 +1,19 @@
+{#- The fields of an absence (add and edit). Expects `form`: absences::AbsenceForm and `has_target`. -#}
+{%- import "kit/macros.html" as m %}
+<div class="field">
+  <label class="label" for="f-kind">{{ tr("absences.kind") }}</label>
+  <select id="f-kind" name="kind">
+    {%- for k in form.kinds() %}
+    <option value="{{ k.value }}"{% if k.checked %} selected{% endif %}>{{ k.label }}</option>
+    {%- endfor %}
+  </select>
+</div>
+{{ m::field_text("day", tr("absences.day"), form.day, "date", "", "", true) }}
+<input type="hidden" name="full_day" value="false">
+{%- if has_target %}
+{{ m::switch("full_day", tr("absences.full_day"), form.full_day, tr("absences.full_day_help")) }}
+{%- else %}
+{{ m::switch("full_day", tr("absences.full_day"), form.full_day, tr("absences.full_day_no_target")) }}
+{%- endif %}
+{{ m::field_text("hours", tr("absences.hours_label"), form.hours, "text", "3,75", tr("absences.hours_help")) }}
+{{ m::field_text("note", tr("absences.note"), form.note, "text", "", tr("absences.note_help")) }}

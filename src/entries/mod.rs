@@ -306,18 +306,20 @@ fn end_of_today(conn: &Connection, org_id: i64, now: Timestamp) -> rusqlite::Res
 
 /// The input as it will be stored: times in whole seconds, the description
 /// trimmed, and every field checked. The project must be the organisation's
-/// and not archived, except the one the entry already has (`current_project`),
-/// which stays allowed. What a person types may end at the latest at the end
-/// of today (a typo in the year must not add hours to a future week);
-/// automation is not held to that.
+/// and not archived, except the one the entry already has (`current.0`),
+/// which stays allowed. An end a person types may be at the latest at the end
+/// of today (a typo in the year must not add hours to a future week); an end
+/// the entry already has (`current.1`) is not checked again, so an automatic
+/// or imported entry stays editable, and automation is not held to it.
 fn checked(
     conn: &Connection,
     org_id: i64,
     input: &EntryInput,
-    current_project: Option<i64>,
+    current: (Option<i64>, Option<Timestamp>),
     now: Timestamp,
     by_person: bool,
 ) -> Result<EntryInput, EntryError> {
+    let (current_project, current_end) = current;
     let description = input.description.trim().to_string();
     if description.chars().count() > MAX_DESCRIPTION_CHARS {
         return Err(EntryError::DescriptionTooLong);
@@ -334,6 +336,7 @@ fn checked(
     }
     if by_person
         && let Some(end) = end
+        && Some(end) != current_end
         && end > end_of_today(conn, org_id, now)?
     {
         return Err(EntryError::EndInFuture);
@@ -423,7 +426,14 @@ pub fn insert(
 ) -> Result<i64, EntryError> {
     let now = whole_second(now);
     write(conn, || {
-        let input = checked(conn, org_id, input, None, now, actor.user_id().is_some())?;
+        let input = checked(
+            conn,
+            org_id,
+            input,
+            (None, None),
+            now,
+            actor.user_id().is_some(),
+        )?;
         if input.end.is_none() && running(conn, org_id, user_id)?.is_some() {
             return Err(EntryError::AlreadyRunning);
         }
@@ -481,7 +491,7 @@ pub fn update(
             conn,
             org_id,
             input,
-            before.project_id,
+            (before.project_id, before.end),
             now,
             actor.user_id().is_some(),
         )?;
@@ -499,10 +509,11 @@ pub fn update(
         {
             return Err(EntryError::AlreadyRunning);
         }
-        // A running entry that gets its end: its open break ends there too
-        // (or goes, when it starts at or after the end).
+        // A running entry that gets its end: its open break ends there too,
+        // or now when the end is later today (a break never runs into the
+        // future), and goes when it starts at or after that.
         if let (None, Some(end)) = (before.end, input.end) {
-            breaks::end_open_break(conn, now, actor, &before, end)?;
+            breaks::end_open_break(conn, now, actor, &before, end.min(now))?;
         }
         check_breaks(
             input.start,

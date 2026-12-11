@@ -7,12 +7,14 @@
 
 #![forbid(unsafe_code)]
 
+pub mod absences;
 pub mod access;
 pub mod audit;
 pub mod clock;
 pub mod config;
 pub mod db;
 pub mod entries;
+pub mod me;
 pub mod org;
 pub mod period;
 pub mod privacy;
@@ -116,6 +118,8 @@ pub fn router(puffin: Puffin) -> Router {
     let protected = Router::new()
         .route("/settings", get(settings_home))
         .merge(entries::pages::router())
+        .merge(absences::router())
+        .merge(me::router())
         .merge(projects::router())
         .merge(kit_pages::router())
         .route_layer(from_fn_with_state(core.clone(), guard::require_auth));
@@ -156,12 +160,12 @@ where
 }
 
 /// The Settings nav item: the first tab the user may open (General for
-/// admins, Security for everyone else).
+/// admins, the person's own settings for everyone else).
 async fn settings_home(user: CurrentUser) -> Redirect {
     Redirect::to(if user.is_admin() {
         "/settings/general"
     } else {
-        "/settings/security"
+        "/settings/me"
     })
 }
 
