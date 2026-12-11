@@ -1963,14 +1963,15 @@ async fn locked_running_zone_entry_is_closed_at_its_deadline() {
     ev(&app, &zone, Kind::Enter, thu("08:00")).await;
     tick(&app, &clock, thu("08:03")).await;
     let id = rows(&app, alice).await[0].id;
-    // A pause taken by the person hands the running entry over to them.
-    db(&app, move |c| {
-        breaks::start_break(c, thu("09:00"), Actor::User(alice), 1, id).unwrap();
-        breaks::end_break(c, thu("09:15"), Actor::User(alice), 1, id).unwrap();
-        Ok(())
+    // The person gives it an end, then takes the end away again: it runs,
+    // and it is theirs.
+    edit(&app, alice, id, thu("09:00"), |i| {
+        i.end = Some(thu("15:00"))
     })
     .await;
-    assert!(rows(&app, alice).await[0].locked);
+    edit(&app, alice, id, thu("09:05"), |i| i.end = None).await;
+    let got = rows(&app, alice).await;
+    assert_eq!((got[0].end, got[0].locked), (None, true));
     ev(&app, &zone, Kind::Leave, thu("16:00")).await;
     tick(&app, &clock, thu("16:15")).await;
     // The leave contradicts the running entry: asked, not changed.
@@ -1995,6 +1996,40 @@ async fn locked_running_zone_entry_is_closed_at_its_deadline() {
         review(fri("08:00"), Some(fri("20:00")), "auto_closed")
     );
     assert_eq!(got.len(), 2);
+}
+
+#[tokio::test]
+async fn a_break_in_a_zone_entry_leaves_the_end_to_the_zone() {
+    let (app, clock) = app().await;
+    let alice = add_user(&app, "alice", "editor").await;
+    let praksis = project(&app, "Praksis").await;
+    let zone = work_zone(&app, alice, praksis).await;
+    ev(&app, &zone, Kind::Enter, thu("08:00")).await;
+    tick(&app, &clock, thu("08:03")).await;
+    let id = rows(&app, alice).await[0].id;
+    // Lunch, taken with Pause on the Today page.
+    db(&app, move |c| {
+        breaks::start_break(c, thu("12:00"), Actor::User(alice), 1, id).unwrap();
+        breaks::end_break(c, thu("12:30"), Actor::User(alice), 1, id).unwrap();
+        Ok(())
+    })
+    .await;
+    assert!(!rows(&app, alice).await[0].locked);
+    ev(&app, &zone, Kind::Leave, thu("16:00")).await;
+    for now in ["16:05", "16:15", "21:00"] {
+        tick(&app, &clock, thu(now)).await;
+    }
+    assert_eq!(
+        spans(&app, alice).await,
+        vec![ok(thu("08:00"), Some(thu("16:00")))]
+    );
+    assert!(!rows(&app, alice).await[0].locked);
+    let kept = db(&app, move |c| breaks::breaks_for(c, 1, id)).await;
+    assert_eq!(kept.len(), 1);
+    assert_eq!(
+        (kept[0].start, kept[0].end),
+        (Some(thu("12:00")), Some(thu("12:30")))
+    );
 }
 
 #[tokio::test]

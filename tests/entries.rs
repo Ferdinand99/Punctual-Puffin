@@ -523,12 +523,12 @@ async fn human_edit_locks_automatic_entry() {
     })
     .await;
     assert!(!entry(&app, other).await.unwrap().locked);
-    // Adding a break is a change too.
+    // A break leaves the times to automation: no takeover.
     let res = alice
         .post(&format!("/entries/{other}/breaks"), &[("minutes", "15")])
         .await;
     assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
-    assert!(entry(&app, other).await.unwrap().locked);
+    assert!(!entry(&app, other).await.unwrap().locked);
 }
 
 #[tokio::test]

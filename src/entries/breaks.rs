@@ -108,13 +108,13 @@ fn audit(
     )
 }
 
-/// Marks the entry as changed by `actor`. A person who changes the breaks of
-/// an automatic entry takes it over (locked), as with any other change.
+/// Marks the entry as changed by `actor`. Breaks never hand an automatic
+/// entry over to the person: a lunch break inside a zone leaves the end to
+/// the zone (only a new end, or new times on a closed entry, lock it).
 fn touch(conn: &Connection, now: Timestamp, actor: Actor, e: &Entry) -> rusqlite::Result<()> {
-    let locked = e.locked || (actor.user_id().is_some() && e.is_automatic());
     conn.execute(
-        "UPDATE time_entries SET locked = ?2, updated_by = ?3, updated_at = ?4 WHERE id = ?1",
-        params![e.id, locked, actor.user_id(), ts(now)],
+        "UPDATE time_entries SET updated_by = ?2, updated_at = ?3 WHERE id = ?1",
+        params![e.id, actor.user_id(), ts(now)],
     )?;
     Ok(())
 }
