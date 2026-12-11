@@ -10,9 +10,10 @@ use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
 use punctual_puffin::audit::{Actor, Subject, for_subject};
 use punctual_puffin::clock::{Clock, ManualClock};
-use punctual_puffin::zones::machine::{Derived, Kind, derive};
+use punctual_puffin::zones::machine::{ACT_WINDOW, Derived, Kind, LOOKBACK, derive_window};
 use punctual_puffin::zones::{
-    self, MAX_AGE, MAX_AHEAD, Outcome, PUBLIC_ID_LEN, PUBLIC_ID_PREFIX, Zone, ZoneError, ZoneInput,
+    self, Deleted, MAX_AGE, MAX_AHEAD, Outcome, PUBLIC_ID_LEN, PUBLIC_ID_PREFIX, Zone, ZoneError,
+    ZoneInput,
 };
 use rusqlite::{Connection, params};
 
@@ -342,25 +343,129 @@ async fn update_and_delete_of_a_missing_zone_are_not_found() {
 }
 
 #[tokio::test]
-async fn delete_removes_the_zone_and_its_log_and_audits_it() {
+async fn delete_of_an_unused_zone_removes_it_and_audits_it() {
     let (app, _) = app().await;
     let alice = add_user(&app, "alice", "editor").await;
     let zone = zone_for(&app, alice).await;
     let id = zone.id;
-    db(&app, move |c| {
-        zones::record_event(c, &zone, None, Kind::Enter, noon(), noon(), None)?;
-        zones::delete(c, noon(), Actor::System, id).unwrap();
-        Ok(())
+    let done = db(&app, move |c| {
+        Ok(zones::delete(c, noon(), Actor::System, id).unwrap())
     })
     .await;
+    assert_eq!(done, Deleted::Removed);
     assert_eq!(get(&app, id).await, None);
-    assert_eq!(app.count("SELECT COUNT(*) FROM zone_events").await, 0);
     let log = db(&app, move |c| for_subject(c, Subject::Zone(id))).await;
     let last = log.last().unwrap();
     assert_eq!(last.action, "delete");
     assert_eq!(last.actor_user_id, None);
     assert_eq!(last.before.as_ref().unwrap()["name"], "Office");
     assert!(last.after.is_none());
+}
+
+#[tokio::test]
+async fn delete_of_a_zone_with_events_switches_it_off_and_keeps_the_log() {
+    let (app, _) = app().await;
+    let alice = add_user(&app, "alice", "editor").await;
+    let zone = zone_for(&app, alice).await;
+    let id = zone.id;
+    let pid = zone.public_id.clone();
+    let (done, by_pid) = db(&app, move |c| {
+        // A rejected event counts too: the log is the record.
+        zones::record_event(
+            c,
+            &zone,
+            None,
+            Kind::Enter,
+            noon() + SignedDuration::from_hours(5),
+            noon(),
+            None,
+        )?;
+        let done = zones::delete(c, noon(), Actor::User(alice), id).unwrap();
+        Ok((done, zones::get_by_public_id(c, alice, &pid)?))
+    })
+    .await;
+    assert_eq!(done, Deleted::Deactivated);
+    let kept = get(&app, id).await.unwrap();
+    assert!(!kept.active);
+    assert_eq!(by_pid, None, "a switched-off zone takes no events");
+    assert_eq!(app.count("SELECT COUNT(*) FROM zone_events").await, 1);
+    let log = db(&app, move |c| for_subject(c, Subject::Zone(id))).await;
+    let last = log.last().unwrap();
+    assert_eq!(last.action, "deactivate");
+    assert_eq!(last.before.as_ref().unwrap()["active"], true);
+    assert_eq!(last.after.as_ref().unwrap()["active"], false);
+}
+
+#[tokio::test]
+async fn delete_of_a_zone_with_entries_switches_it_off() {
+    let (app, _) = app().await;
+    let alice = add_user(&app, "alice", "editor").await;
+    let zone = zone_for(&app, alice).await;
+    let id = zone.id;
+    app.exec(format!(
+        "INSERT INTO time_entries (org_id, user_id, start_at, end_at, source, zone_id)
+         VALUES (1, {alice}, '2026-12-10T07:00:00Z', '2026-12-10T15:00:00Z', 'zone', {id})"
+    ))
+    .await;
+    let done = db(&app, move |c| {
+        Ok(zones::delete(c, noon(), Actor::User(alice), id).unwrap())
+    })
+    .await;
+    assert_eq!(done, Deleted::Deactivated);
+    assert!(!get(&app, id).await.unwrap().active);
+    assert_eq!(
+        app.count("SELECT COUNT(*) FROM time_entries WHERE zone_id IS NOT NULL")
+            .await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn zone_writes_are_one_unit_inside_the_callers_transaction() {
+    let (app, _) = app().await;
+    let alice = add_user(&app, "alice", "editor").await;
+    let (refused, autocommit) = db(&app, move |c| {
+        // A refused insert leaves no savepoint open behind it.
+        let refused = zones::insert(c, noon(), Actor::User(alice), alice, &ZoneInput::new(""));
+        let autocommit = c.is_autocommit();
+        // Inside a transaction the caller rolls back, nothing stays.
+        let tx = c.transaction()?;
+        zones::insert(
+            &tx,
+            noon(),
+            Actor::User(alice),
+            alice,
+            &ZoneInput::new("Office"),
+        )
+        .unwrap();
+        drop(tx);
+        Ok((refused.is_err(), autocommit))
+    })
+    .await;
+    assert!(refused);
+    assert!(autocommit);
+    assert_eq!(app.count("SELECT COUNT(*) FROM zones").await, 0);
+    assert_eq!(app.count("SELECT COUNT(*) FROM audit_log").await, 0);
+    // A refused write inside the caller's transaction keeps what the caller
+    // wrote before it.
+    let kept = db(&app, move |c| {
+        let tx = c.transaction()?;
+        let first = zones::insert(
+            &tx,
+            noon(),
+            Actor::User(alice),
+            alice,
+            &ZoneInput::new("Office"),
+        )
+        .unwrap();
+        let second = zones::insert(&tx, noon(), Actor::User(alice), alice, &ZoneInput::new(" "));
+        tx.commit()?;
+        Ok((first, second.is_err()))
+    })
+    .await;
+    assert!(kept.1);
+    assert!(get(&app, kept.0).await.is_some());
+    assert_eq!(app.count("SELECT COUNT(*) FROM zones").await, 1);
 }
 
 #[tokio::test]
@@ -459,11 +564,13 @@ async fn record_event_logs_every_event_with_its_outcome() {
         record(&app, &zone, Kind::Enter, at, noon(), Some("ev-1")).await,
         // The same delivery again.
         record(&app, &zone, Kind::Enter, at, noon(), Some("ev-1")).await,
-        // Same event id, other content: still the same delivery.
+        // Same event id, other kind: the id was reused, kept out and logged.
+        record(&app, &zone, Kind::Leave, at, noon(), Some("ev-1")).await,
+        // Same event id, same kind, other time: also a reused id.
         record(
             &app,
             &zone,
-            Kind::Leave,
+            Kind::Enter,
             at + SignedDuration::from_secs(5),
             noon(),
             Some("ev-1"),
@@ -480,14 +587,15 @@ async fn record_event_logs_every_event_with_its_outcome() {
         [
             Outcome::Recorded,
             Outcome::Duplicate,
-            Outcome::Duplicate,
+            Outcome::Conflict,
+            Outcome::Conflict,
             Outcome::Duplicate,
             Outcome::Duplicate,
             Outcome::Recorded,
         ]
     );
     let log = outcomes(&app).await;
-    assert_eq!(log.len(), 6, "rejected events are logged too");
+    assert_eq!(log.len(), 7, "rejected events are logged too");
     assert_eq!(
         log[0],
         (
@@ -497,7 +605,15 @@ async fn record_event_logs_every_event_with_its_outcome() {
             "recorded".into()
         )
     );
-    assert_eq!(log[2].3, "duplicate");
+    assert_eq!(
+        log[2],
+        (
+            "leave".into(),
+            "2026-12-10T07:00:00Z".into(),
+            Some("ev-1".into()),
+            "conflict".into()
+        )
+    );
 }
 
 #[tokio::test]
@@ -522,12 +638,32 @@ async fn record_event_rejects_too_old_and_future_events() {
         );
     }
     assert_eq!(MAX_AGE, SignedDuration::from_hours(7 * 24));
+    assert_eq!(MAX_AGE, ACT_WINDOW);
     let log = outcomes(&app).await;
     let stored: Vec<&str> = log.iter().map(|r| r.3.as_str()).collect();
     assert_eq!(
         stored,
         ["too_old", "recorded", "recorded", "in_future", "in_future"]
     );
+}
+
+#[tokio::test]
+async fn an_event_accepted_at_the_age_limit_is_in_the_loaded_log() {
+    let (app, clock) = app().await;
+    let alice = add_user(&app, "alice", "editor").await;
+    let zone = zone_for(&app, alice).await;
+    let at = noon() - MAX_AGE;
+    assert_eq!(
+        record(&app, &zone, Kind::Enter, at, noon(), None).await,
+        Outcome::Recorded
+    );
+    // A day later the machine still reads it (the lookback is longer than
+    // the age limit).
+    clock.advance(SignedDuration::from_hours(24));
+    let since = clock.now() - LOOKBACK;
+    let id = zone.id;
+    let events = db(&app, move |c| zones::recorded_events(c, id, since)).await;
+    assert_eq!(events.len(), 1);
 }
 
 #[tokio::test]
@@ -615,14 +751,14 @@ async fn recorded_events_feed_the_machine_in_any_arrival_order() {
     )
     .await;
     let id = zone.id;
-    let since = now - MAX_AGE;
+    let since = now - LOOKBACK;
     let events = db(&app, move |c| zones::recorded_events(c, id, since)).await;
     assert_eq!(events.len(), 2);
     assert_eq!(events[0].at, enter);
     assert_eq!(events[0].kind, Kind::Enter);
     let rules = zones::rules(&zone, oslo());
     assert_eq!(
-        derive(&events, &rules, now),
+        derive_window(&events, &rules, now),
         vec![Derived {
             start: enter,
             end: Some(leave),

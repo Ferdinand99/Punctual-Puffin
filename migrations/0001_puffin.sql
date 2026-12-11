@@ -184,7 +184,7 @@ CREATE TABLE zone_events (
     occurred_at TEXT NOT NULL,
     received_at TEXT NOT NULL,
     event_id TEXT,
-    outcome TEXT NOT NULL CHECK (outcome IN ('recorded', 'duplicate', 'too_old', 'in_future'))
+    outcome TEXT NOT NULL CHECK (outcome IN ('recorded', 'duplicate', 'conflict', 'too_old', 'in_future'))
 );
 CREATE UNIQUE INDEX zone_events_dedupe_id ON zone_events(zone_id, event_id)
     WHERE outcome = 'recorded' AND event_id IS NOT NULL;

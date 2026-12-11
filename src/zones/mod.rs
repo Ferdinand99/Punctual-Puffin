@@ -13,9 +13,9 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::{Value, json};
 
 use crate::audit::{self, Actor, Subject};
-use crate::db::{parse_ts_at, ts};
+use crate::db::{parse_ts_at, ts, whole_seconds};
 use crate::org::ORG_ID;
-use machine::{Ev, Kind, Rules, whole_seconds};
+use machine::{ACT_WINDOW, Ev, Kind, LOOKBACK, Rules};
 
 /// The longest zone name, in characters.
 pub const NAME_MAX_CHARS: usize = 100;
@@ -23,8 +23,13 @@ pub const NAME_MAX_CHARS: usize = 100;
 pub const PUBLIC_ID_PREFIX: &str = "pz_";
 /// The number of base62 characters after the prefix.
 pub const PUBLIC_ID_LEN: usize = 16;
-/// Events older than this (against the time they were received) are rejected.
-pub const MAX_AGE: SignedDuration = SignedDuration::from_hours(7 * 24);
+/// Events older than this (against the time they were received) are
+/// rejected: the window in which entries are still created and changed
+/// ([`ACT_WINDOW`]). Every accepted event is inside the log the machine reads
+/// ([`LOOKBACK`]).
+pub const MAX_AGE: SignedDuration = ACT_WINDOW;
+
+const _: () = assert!(MAX_AGE.as_secs() < LOOKBACK.as_secs());
 /// Events this far ahead of the time they were received are still accepted
 /// (clocks that are a little apart); later ones are rejected.
 pub const MAX_AHEAD: SignedDuration = SignedDuration::from_secs(60);
@@ -189,27 +194,44 @@ fn validate(conn: &Connection, input: &ZoneInput) -> Result<(String, Vec<i64>), 
 }
 
 /// Runs `f` as one unit: a savepoint, so it also works inside the caller's
-/// transaction.
+/// transaction. On any error (from `f` or from the release) everything `f`
+/// wrote is undone, the savepoint is closed and the first error is returned.
 fn in_savepoint<T>(
     conn: &Connection,
     f: impl FnOnce() -> Result<T, ZoneError>,
 ) -> Result<T, ZoneError> {
     conn.execute_batch("SAVEPOINT puffin_zone")?;
-    let done = f();
+    let done = f().and_then(|value| {
+        conn.execute_batch("RELEASE puffin_zone")?;
+        Ok(value)
+    });
     if done.is_err() {
-        conn.execute_batch("ROLLBACK TO puffin_zone")?;
+        // Best effort: the error the caller needs is the first one.
+        let _ = conn.execute_batch("ROLLBACK TO puffin_zone");
+        let _ = conn.execute_batch("RELEASE puffin_zone");
     }
-    conn.execute_batch("RELEASE puffin_zone")?;
     done
 }
 
+const BASE62: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
 /// A new public id: `pz_` + 16 base62 characters from the OS-seeded random
-/// source (the body of a kit token).
+/// source (about 95 bits).
 fn new_public_id() -> String {
-    crate::install();
-    let token = vole_kit::auth::tokens::generate();
-    let body = &token[token.len() - vole_kit::auth::tokens::TOKEN_BODY_LEN..];
-    format!("{PUBLIC_ID_PREFIX}{}", &body[..PUBLIC_ID_LEN])
+    let mut id = String::with_capacity(PUBLIC_ID_PREFIX.len() + PUBLIC_ID_LEN);
+    id.push_str(PUBLIC_ID_PREFIX);
+    let mut buf = [0u8; 32];
+    while id.len() < PUBLIC_ID_PREFIX.len() + PUBLIC_ID_LEN {
+        rand::fill(&mut buf);
+        // Rejection sampling: 248 = 4 × 62, so `b % 62` is uniform for b < 248.
+        for b in buf.into_iter().filter(|b| *b < 248) {
+            if id.len() == PUBLIC_ID_PREFIX.len() + PUBLIC_ID_LEN {
+                break;
+            }
+            id.push(char::from(BASE62[usize::from(b % 62)]));
+        }
+    }
+    id
 }
 
 fn set_tags(conn: &Connection, zone_id: i64, tags: &[i64]) -> rusqlite::Result<()> {
@@ -341,22 +363,52 @@ pub fn update(
     })
 }
 
-/// Deletes zone `id` with its event log. Its entries stay (without the zone).
-pub fn delete(conn: &Connection, at: Timestamp, actor: Actor, id: i64) -> Result<(), ZoneError> {
+/// What [`delete`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Deleted {
+    /// The zone had no events and no entries: it is gone.
+    Removed,
+    /// The zone has events or entries, which are the record behind a
+    /// timesheet: it was switched off instead and keeps its log until the
+    /// privacy clean-up removes it.
+    Deactivated,
+}
+
+/// Deletes zone `id` if nothing refers to it; otherwise switches it off
+/// (it then takes no events and starts no entries).
+pub fn delete(
+    conn: &Connection,
+    at: Timestamp,
+    actor: Actor,
+    id: i64,
+) -> Result<Deleted, ZoneError> {
     in_savepoint(conn, || {
         let before = get(conn, id)?.ok_or(ZoneError::NotFound)?;
-        conn.execute("DELETE FROM zones WHERE id = ?1", params![id])?;
+        let used: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM zone_events WHERE zone_id = ?1)
+                 OR EXISTS (SELECT 1 FROM time_entries WHERE zone_id = ?1)",
+            params![id],
+            |r| r.get(0),
+        )?;
+        let (done, action, after) = if used {
+            conn.execute("UPDATE zones SET active = 0 WHERE id = ?1", params![id])?;
+            let after = get(conn, id)?.ok_or(ZoneError::NotFound)?;
+            (Deleted::Deactivated, "deactivate", Some(zone_json(&after)))
+        } else {
+            conn.execute("DELETE FROM zones WHERE id = ?1", params![id])?;
+            (Deleted::Removed, "delete", None)
+        };
         audit::record_at(
             conn,
             at,
             actor,
             Some(before.user_id),
             Subject::Zone(id),
-            "delete",
+            action,
             Some(&zone_json(&before)),
-            None,
+            after.as_ref(),
         )?;
-        Ok(())
+        Ok(done)
     })
 }
 
@@ -446,9 +498,13 @@ pub fn rules(zone: &Zone, tz: TimeZone) -> Rules {
 pub enum Outcome {
     /// Kept; the machine uses it.
     Recorded,
-    /// The same event was recorded before (same event id, or same kind and
-    /// time).
+    /// The same event was recorded before (same event id with the same kind
+    /// and time, or the same kind and time).
     Duplicate,
+    /// An event with this id was recorded before with another kind or time:
+    /// the sender reused an id. Kept out, so that neither is silently lost
+    /// in favour of the other without a trace.
+    Conflict,
     /// Older than [`MAX_AGE`] when it came in.
     TooOld,
     /// More than [`MAX_AHEAD`] ahead of the time it came in.
@@ -461,6 +517,7 @@ impl Outcome {
         match self {
             Outcome::Recorded => "recorded",
             Outcome::Duplicate => "duplicate",
+            Outcome::Conflict => "conflict",
             Outcome::TooOld => "too_old",
             Outcome::InFuture => "in_future",
         }
@@ -471,6 +528,7 @@ impl Outcome {
         match s {
             "recorded" => Some(Outcome::Recorded),
             "duplicate" => Some(Outcome::Duplicate),
+            "conflict" => Some(Outcome::Conflict),
             "too_old" => Some(Outcome::TooOld),
             "in_future" => Some(Outcome::InFuture),
             _ => None,
@@ -532,15 +590,31 @@ pub fn record_event(
     match log(Outcome::Recorded) {
         Ok(_) => Ok(Outcome::Recorded),
         Err(e) if is_unique_violation(&e) => {
-            log(Outcome::Duplicate)?;
-            Ok(Outcome::Duplicate)
+            let same_id: Option<(String, String)> = match event_id {
+                Some(id) => conn
+                    .query_row(
+                        "SELECT kind, occurred_at FROM zone_events
+                          WHERE zone_id = ?1 AND event_id = ?2 AND outcome = 'recorded'",
+                        params![zone.id, id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?,
+                None => None,
+            };
+            let outcome = match same_id {
+                Some((k, t)) if k != kind.as_str() || t != ts(at) => Outcome::Conflict,
+                _ => Outcome::Duplicate,
+            };
+            log(outcome)?;
+            Ok(outcome)
         }
         Err(e) => Err(e),
     }
 }
 
-/// The recorded events of zone `zone_id` from `since` on, oldest first (what
-/// [`machine::derive`] reads).
+/// The recorded events of zone `zone_id` from `since` on, oldest first. For
+/// [`machine::derive_window`], load from `now - LOOKBACK` (not from the act
+/// window, see there).
 pub fn recorded_events(
     conn: &Connection,
     zone_id: i64,
@@ -577,6 +651,7 @@ mod tests {
         for o in [
             Outcome::Recorded,
             Outcome::Duplicate,
+            Outcome::Conflict,
             Outcome::TooOld,
             Outcome::InFuture,
         ] {
@@ -592,6 +667,13 @@ mod tests {
         assert_eq!(body.len(), PUBLIC_ID_LEN);
         assert!(body.bytes().all(|b| b.is_ascii_alphanumeric()), "{id}");
         assert_ne!(new_public_id(), id);
+        // Every base62 character turns up (the sampling is not biased to a
+        // part of the alphabet).
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..200 {
+            seen.extend(new_public_id().bytes().skip(PUBLIC_ID_PREFIX.len()));
+        }
+        assert_eq!(seen.len(), 62);
     }
 
     #[test]

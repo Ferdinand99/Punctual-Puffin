@@ -20,6 +20,8 @@
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
 
+use crate::db::whole_seconds;
+
 /// How a zone turns events into entries.
 #[derive(Debug, Clone)]
 pub struct Rules {
@@ -156,16 +158,17 @@ impl Machine<'_> {
                 }
                 State::Leaving(s, l) => {
                     let deadline = self.rules.deadline(s);
-                    if deadline <= l {
-                        self.emit(s, deadline, true);
-                    } else if deadline <= t || plus(l, self.rules.leave_grace) <= t {
-                        // Out before the deadline, and either the grace is over
-                        // or the deadline has passed (the entry could not go on
-                        // past it anyway): it ended when the person went out.
-                        self.emit(s, l, false);
-                    } else {
+                    // `Leaving` only comes from `Inside(s)` at `l`, after
+                    // `advance(l)` has closed any entry whose deadline was at
+                    // or before `l`.
+                    debug_assert!(deadline > l, "leaving after the deadline");
+                    if deadline > t && plus(l, self.rules.leave_grace) > t {
                         return;
                     }
+                    // Out before the deadline, and either the grace is over or
+                    // the deadline has passed (the entry could not go on past
+                    // it anyway): it ended when the person went out.
+                    self.emit(s, l, false);
                     State::Outside
                 }
                 State::Outside | State::Arriving(_) => return,
@@ -187,13 +190,28 @@ impl Machine<'_> {
     }
 }
 
+/// How far back a caller loads events for [`derive_window`]: [`ACT_WINDOW`]
+/// plus two days. Every entry ends by its deadline (at most 24 hours after it
+/// starts, which is at most an hour after the enter), so two days before the
+/// window the machine has, for any real day, reached the state the full log
+/// gives.
+pub const LOOKBACK: SignedDuration = SignedDuration::from_hours(9 * 24);
+/// The entries a caller may create or change: those that start at most this
+/// long before now.
+pub const ACT_WINDOW: SignedDuration = SignedDuration::from_hours(7 * 24);
+
+const _: () = assert!(ACT_WINDOW.as_secs() < LOOKBACK.as_secs());
+
 /// The entries `events` stand for at `now`, oldest first. At most the last
 /// one is open.
 ///
 /// The order of `events` does not matter, and neither do exact copies. Times
 /// count in whole seconds (the stored form), and events after `now` are left
-/// out until their time has come. An entry never has zero length: the end of
-/// a closed entry is always after its start.
+/// out until their time has come. At the same second, an enter and a leave
+/// from outside cancel each other (a blip into the zone and out again); in
+/// any other state the leave counts first (out and straight back in continues
+/// the entry). An entry never has zero length: the end of a closed entry is
+/// always after its start.
 pub fn derive(events: &[Ev], rules: &Rules, now: Timestamp) -> Vec<Derived> {
     let now = whole_seconds(now);
     let mut events: Vec<Ev> = events
@@ -204,8 +222,6 @@ pub fn derive(events: &[Ev], rules: &Rules, now: Timestamp) -> Vec<Derived> {
         })
         .filter(|ev| ev.at <= now)
         .collect();
-    // By time; at the same second a leave comes first (out and straight back
-    // in continues the entry).
     events.sort_by_key(|ev| (ev.at, ev.kind == Kind::Enter));
 
     let mut machine = Machine {
@@ -213,9 +229,35 @@ pub fn derive(events: &[Ev], rules: &Rules, now: Timestamp) -> Vec<Derived> {
         state: State::Outside,
         out: Vec::new(),
     };
-    for ev in events {
-        machine.advance(ev.at);
-        machine.apply(ev);
+    let mut i = 0;
+    while i < events.len() {
+        let at = events[i].at;
+        let (mut enter, mut leave) = (false, false);
+        while let Some(ev) = events.get(i).filter(|ev| ev.at == at) {
+            match ev.kind {
+                Kind::Enter => enter = true,
+                Kind::Leave => leave = true,
+            }
+            i += 1;
+        }
+        machine.advance(at);
+        if enter && leave && matches!(machine.state, State::Outside) {
+            // In and out within one second: nothing happened.
+            continue;
+        }
+        if leave {
+            machine.apply(Ev {
+                at,
+                kind: Kind::Leave,
+            });
+        }
+        if enter {
+            machine.advance(at);
+            machine.apply(Ev {
+                at,
+                kind: Kind::Enter,
+            });
+        }
     }
     machine.advance(now);
     if let State::Inside(start) | State::Leaving(start, _) = machine.state {
@@ -225,18 +267,34 @@ pub fn derive(events: &[Ev], rules: &Rules, now: Timestamp) -> Vec<Derived> {
             auto_closed: false,
         });
     }
-    // Whole seconds and leave-before-enter rule out a zero-length entry; this
-    // keeps it so even for rules no zone can have (a zero `max_open`).
+    // Whole seconds and the same-second rules already rule out a zero-length
+    // entry; this keeps it so even for rules no zone can have (a zero
+    // `max_open`).
     machine
         .out
         .retain(|d| d.end.is_none_or(|end| end > d.start));
     machine.out
 }
 
-/// `t` rounded down to the whole second, as [`crate::db::ts`] stores it.
-pub(crate) fn whole_seconds(t: Timestamp) -> Timestamp {
-    let floor = t.as_second() - i64::from(t.subsec_nanosecond() < 0);
-    Timestamp::from_second(floor).unwrap_or(t)
+/// [`derive`] for a caller that keeps entries in step with the log. `events`
+/// should hold the log from `now - LOOKBACK` on (older events are left out
+/// here, so the answer does not depend on how much more the caller loaded);
+/// only the entries that start at or after `now - ACT_WINDOW` are returned.
+/// The days before the window let a day at its edge come out as it does with
+/// the full log: a cut through a day of flapping would otherwise turn a
+/// re-enter into the start of a second entry.
+pub fn derive_window(events: &[Ev], rules: &Rules, now: Timestamp) -> Vec<Derived> {
+    let now = whole_seconds(now);
+    let from = plus(now, -LOOKBACK);
+    let act_from = plus(now, -ACT_WINDOW);
+    let recent: Vec<Ev> = events
+        .iter()
+        .copied()
+        .filter(|ev| whole_seconds(ev.at) >= from)
+        .collect();
+    let mut out = derive(&recent, rules, now);
+    out.retain(|d| d.start >= act_from);
+    out
 }
 
 /// `t + d`, clamped to the range of [`Timestamp`].
@@ -739,7 +797,7 @@ mod tests {
     fn sub_second_events_never_give_zero_length_entry() {
         // Ledger rule: a closed entry ends strictly after it starts. Times
         // count in whole seconds, so an enter and a leave within one second
-        // can never become a zero-length entry.
+        // fall on the same second, where they cancel: no entry at all.
         let mut rules = Rules::standard(oslo());
         rules.enter_delay = SignedDuration::ZERO;
         rules.leave_grace = SignedDuration::ZERO;
@@ -754,13 +812,112 @@ mod tests {
                 kind: Kind::Leave,
             },
         ];
-        let got = derive(&evs, &rules, base + SignedDuration::from_secs(60));
-        for entry in &got {
-            if let Some(end) = entry.end {
-                assert!(end > entry.start, "{entry:?}");
-            }
-            assert_eq!(entry.start.subsec_nanosecond(), 0);
+        for now in [base, base + SignedDuration::from_secs(60)] {
+            assert_eq!(derive(&evs, &rules, now), vec![]);
         }
+    }
+
+    #[test]
+    fn blip_in_and_out_in_one_second_gives_nothing() {
+        // A blip into the zone: enter and leave in the same second, in either
+        // order, must not start a day-long entry.
+        let blip = [e(&d("08:00")), l(&d("08:00"))];
+        let reversed = [l(&d("08:00")), e(&d("08:00"))];
+        for now in [d("08:30"), d("21:00"), n("09:00")] {
+            assert_eq!(run(&blip, &now), vec![], "at {now}");
+            assert_eq!(run(&reversed, &now), vec![], "at {now}");
+        }
+        let mut rules = Rules::standard(oslo());
+        rules.enter_delay = SignedDuration::ZERO;
+        assert_eq!(run_with(&blip, &rules, &d("21:00")), vec![]);
+        // Later events are read as usual after the blip.
+        let got = run(
+            &[
+                e(&d("08:00")),
+                l(&d("08:00")),
+                e(&d("09:00")),
+                l(&d("12:00")),
+            ],
+            &d("13:00"),
+        );
+        assert_eq!(got, vec![closed(&d("09:00"), &d("12:00"))]);
+    }
+
+    #[test]
+    fn derive_window_returns_only_entries_in_the_act_window() {
+        let now = t(&d("12:00"));
+        let old = now - ACT_WINDOW - SignedDuration::from_hours(4);
+        let evs = [
+            Ev {
+                at: old,
+                kind: Kind::Enter,
+            },
+            Ev {
+                at: old + SignedDuration::from_hours(1),
+                kind: Kind::Leave,
+            },
+            e(&d("08:00")),
+            l(&d("10:00")),
+        ];
+        let rules = Rules::standard(oslo());
+        assert_eq!(derive(&evs, &rules, now).len(), 2);
+        assert_eq!(
+            derive_window(&evs, &rules, now),
+            vec![closed(&d("08:00"), &d("10:00"))]
+        );
+        // Events before the lookback do not count, however many are loaded:
+        // a lone enter there would otherwise turn the first leave inside
+        // the lookback into an end.
+        let ancient = Ev {
+            at: now - LOOKBACK - SignedDuration::from_secs(1),
+            kind: Kind::Enter,
+        };
+        let mut more = evs.to_vec();
+        more.push(ancient);
+        assert_eq!(
+            derive_window(&more, &rules, now),
+            derive_window(&evs, &rules, now)
+        );
+    }
+
+    #[test]
+    fn window_edge_never_moves_a_flapping_day() {
+        // A day of flapping at the edge of the zone, seen while the window
+        // edge (now - ACT_WINDOW) slides through it a minute at a time.
+        let day = [
+            e(&d("08:00")),
+            l(&d("08:20")),
+            e(&d("08:24")),
+            l(&d("08:30")),
+            e(&d("08:33")),
+            l(&d("16:00")),
+        ];
+        let whole_day = closed(&d("08:00"), &d("16:00"));
+        let rules = Rules::standard(oslo());
+        let mut now = t(&d("07:50")) + ACT_WINDOW;
+        let last = t(&d("16:30")) + ACT_WINDOW;
+        let mut plain_cut_was_wrong = false;
+        while now <= last {
+            let got = derive_window(&day, &rules, now);
+            let edge = now - ACT_WINDOW;
+            let want = if whole_day.start >= edge {
+                vec![whole_day]
+            } else {
+                vec![]
+            };
+            assert_eq!(got, want, "now {now}");
+            // Cutting the log at the window edge, as a first draft of the
+            // plan did, starts a second entry at a re-enter.
+            let cut: Vec<Ev> = day.iter().copied().filter(|ev| ev.at >= edge).collect();
+            if derive(&cut, &rules, now)
+                .iter()
+                .any(|entry| entry.start != whole_day.start)
+            {
+                plain_cut_was_wrong = true;
+            }
+            now += SignedDuration::from_mins(1);
+        }
+        assert!(plain_cut_was_wrong, "the test covers the cut");
     }
 
     #[test]
@@ -830,8 +987,20 @@ mod tests {
         let mut evs = Vec::new();
         for _ in 0..rng.below(30) {
             at += SignedDuration::from_secs(rng.pick(GAPS_S));
-            let kind = rng.pick(&[Kind::Enter, Kind::Leave]);
-            evs.push(Ev { at, kind });
+            if rng.below(6) == 0 {
+                // An enter and a leave in the same second.
+                evs.push(Ev {
+                    at,
+                    kind: Kind::Enter,
+                });
+                evs.push(Ev {
+                    at,
+                    kind: Kind::Leave,
+                });
+            } else {
+                let kind = rng.pick(&[Kind::Enter, Kind::Leave]);
+                evs.push(Ev { at, kind });
+            }
         }
         let now = at + SignedDuration::from_secs(rng.pick(&[0, 300, 600, 3600, 86_400]));
         (evs, rules, now)
@@ -855,6 +1024,17 @@ mod tests {
                     assert!(end <= now, "{}", ctx());
                     if entry.auto_closed {
                         assert_eq!(end, deadline, "{}", ctx());
+                    } else {
+                        assert!(
+                            evs.iter().any(|ev| ev.kind == Kind::Leave && ev.at == end),
+                            "ends at a leave: {}",
+                            ctx()
+                        );
+                        assert!(
+                            end.duration_since(entry.start) >= rules.enter_delay,
+                            "lasts at least the delay: {}",
+                            ctx()
+                        );
                     }
                 }
                 None => {
@@ -915,5 +1095,166 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The rules applied second by second, as the spec states them, without
+    /// the event-driven machine: what was true at each second of the log.
+    fn reference(evs: &[Ev], rules: &Rules, now: Timestamp) -> Vec<Derived> {
+        struct Ref<'r> {
+            rules: &'r Rules,
+            /// In the zone since, waiting for the delay (no entry yet).
+            came_in: Option<i64>,
+            /// The running entry's start and deadline.
+            entry: Option<(i64, i64)>,
+            /// Out since, while the entry runs.
+            went_out: Option<i64>,
+            out: Vec<Derived>,
+        }
+        let at = |sec: i64| Timestamp::from_second(sec).unwrap();
+        impl Ref<'_> {
+            fn rules_at(&mut self, sec: i64) {
+                let at = |sec: i64| Timestamp::from_second(sec).unwrap();
+                if let Some(a) = self.came_in
+                    && sec - a >= self.rules.enter_delay.as_secs()
+                {
+                    self.came_in = None;
+                    self.entry = Some((a, self.rules.deadline(at(a)).as_second()));
+                }
+                if let Some((s, deadline)) = self.entry {
+                    let close = match self.went_out {
+                        None if sec >= deadline => Some((deadline, true)),
+                        Some(o)
+                            if sec >= deadline || sec - o >= self.rules.leave_grace.as_secs() =>
+                        {
+                            Some((o, false))
+                        }
+                        _ => None,
+                    };
+                    if let Some((end, auto_closed)) = close {
+                        self.out.push(Derived {
+                            start: at(s),
+                            end: Some(at(end)),
+                            auto_closed,
+                        });
+                        self.entry = None;
+                        self.went_out = None;
+                    }
+                }
+            }
+
+            fn idle(&self) -> bool {
+                self.came_in.is_none() && self.entry.is_none()
+            }
+        }
+
+        let now_s = now.as_second();
+        let mut secs: Vec<(i64, bool, bool)> = Vec::new();
+        let mut sorted: Vec<Ev> = evs.iter().copied().filter(|ev| ev.at <= now).collect();
+        sorted.sort_by_key(|ev| ev.at);
+        for ev in sorted {
+            let sec = ev.at.as_second();
+            if secs.last().is_none_or(|last| last.0 != sec) {
+                secs.push((sec, false, false));
+            }
+            let last = secs.last_mut().unwrap();
+            match ev.kind {
+                Kind::Enter => last.1 = true,
+                Kind::Leave => last.2 = true,
+            }
+        }
+        let mut r = Ref {
+            rules,
+            came_in: None,
+            entry: None,
+            went_out: None,
+            out: Vec::new(),
+        };
+        let Some(first) = secs.first().map(|s| s.0) else {
+            return Vec::new();
+        };
+        let mut next = secs.iter().peekable();
+        for sec in first..=now_s {
+            r.rules_at(sec);
+            let Some(&(_, enter, leave)) = next.next_if(|s| s.0 == sec) else {
+                continue;
+            };
+            if enter && leave && r.idle() {
+                continue;
+            }
+            if leave {
+                if r.came_in.is_some() {
+                    r.came_in = None;
+                } else if r.entry.is_some() && r.went_out.is_none() {
+                    r.went_out = Some(sec);
+                }
+            }
+            if enter {
+                r.rules_at(sec);
+                if r.idle() {
+                    r.came_in = Some(sec);
+                } else if r.entry.is_some() {
+                    r.went_out = None;
+                }
+            }
+        }
+        r.rules_at(now_s);
+        if let Some((s, _)) = r.entry {
+            r.out.push(Derived {
+                start: at(s),
+                end: None,
+                auto_closed: false,
+            });
+        }
+        r.out
+    }
+
+    /// Smaller logs than [`case`], so that walking every second stays quick.
+    fn small_case(rng: &mut Rng) -> (Vec<Ev>, Rules, Timestamp) {
+        let mut rules = Rules::standard(oslo());
+        rules.enter_delay = SignedDuration::from_secs(rng.pick(&[0, 2, 180]));
+        rules.leave_grace = SignedDuration::from_secs(rng.pick(&[0, 3, 600]));
+        rules.max_open = SignedDuration::from_hours(rng.pick(&[1, 12]));
+        rules.close_at_midnight = rng.pick(&[true, false]);
+        // Close to an Oslo midnight, so the midnight rule comes into play.
+        let mut at = utc("2026-12-10T21:30:00Z");
+        let mut evs = Vec::new();
+        for _ in 0..rng.below(14) {
+            at += SignedDuration::from_secs(rng.pick(&[
+                0, 1, 2, 3, 4, 179, 180, 181, 599, 600, 601, 1800, 3600, 7200,
+            ]));
+            if rng.below(6) == 0 {
+                evs.push(Ev {
+                    at,
+                    kind: Kind::Enter,
+                });
+                evs.push(Ev {
+                    at,
+                    kind: Kind::Leave,
+                });
+            } else {
+                let kind = rng.pick(&[Kind::Enter, Kind::Leave]);
+                evs.push(Ev { at, kind });
+            }
+        }
+        let now = at + SignedDuration::from_secs(rng.pick(&[0, 1, 3, 600, 3600]));
+        (evs, rules, now)
+    }
+
+    #[test]
+    fn property_machine_matches_second_by_second_reference() {
+        let mut rng = Rng(0xA076_1D64_78BD_642F);
+        let mut with_entries = 0;
+        for _ in 0..600 {
+            let (evs, rules, now) = small_case(&mut rng);
+            let got = derive(&evs, &rules, now);
+            with_entries += usize::from(!got.is_empty());
+            assert_eq!(
+                got,
+                reference(&evs, &rules, now),
+                "events {evs:?}\nrules {rules:?}\nnow {now}"
+            );
+            check_invariants(&evs, &rules, now, &got);
+        }
+        assert!(with_entries > 150, "only {with_entries} cases had entries");
     }
 }
