@@ -244,7 +244,7 @@ async fn public_ids_are_unique() {
 }
 
 #[tokio::test]
-async fn update_changes_settings_and_tags_but_not_owner_or_public_id() {
+async fn update_changes_settings_and_tags_but_not_person_or_public_id() {
     let (app, clock) = app().await;
     let alice = add_user(&app, "alice", "editor").await;
     let admin = add_user(&app, "root", "admin").await;
