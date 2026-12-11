@@ -1,24 +1,19 @@
 {% extends "kit/layout.html" %}
 {% import "kit/macros.html" as m %}
+{% import "partials/pf.html" as pf %}
 
 {% block content %}
 <link rel="stylesheet" href="/static/puffin.css">
 {%- if other_name.is_empty() %}
-{% call m::page_header(tr("review.title"), tr("review.sub")) %}{% endcall %}
+{{ pf::head("alert-circle", tr("review.title"), tr("review.sub")) }}
 {%- else %}
-{% call m::page_header(tr("review.title"), tr1("review.sub_other", "name", other_name)) %}{% endcall %}
+{{ pf::head("alert-circle", tr("review.title"), tr1("review.sub_other", "name", other_name)) }}
 {%- endif %}
 
 {%- if let Some(p) = picker %}
-<form class="toolbar pf-picker" method="get" action="/review">
-  <label class="label" for="f-user">{{ tr("people.show") }}</label>
-  <select id="f-user" name="user">
-    {%- for c in p.people %}
-    <option value="{{ c.id }}"{% if c.selected %} selected{% endif %}>{{ c.name }}</option>
-    {%- endfor %}
-  </select>
-  {{ m::button(tr("people.go"), "secondary", "", "submit", "sm") }}
-</form>
+<div class="pf-bar">
+  {{ pf::picker(p, "/review") }}
+</div>
 {%- endif %}
 {%- if !other_name.is_empty() %}
 {{ m::callout("info", tr1("review.other_note", "name", other_name)) }}
@@ -27,22 +22,25 @@
 {%- if weeks.is_empty() %}
 {{ m::empty_state("check-circle", tr("review.empty_title"), tr("review.empty_text")) }}
 {%- else %}
-<p class="section-foot">{{ tr1("review.count", "count", count) }}</p>
+<div class="pf-listcard">
+  <div class="pf-listcard-head">
+    <p class="pf-listcard-title">{{ tr1("review.count", "count", count) }}</p>
+  </div>
 {%- for w in weeks %}
-<section class="section" aria-label="{{ w.title }}">
-  <div class="section-head">
-    <div><h2 class="section-title">{{ w.title }}</h2></div>
+<section class="pf-day" aria-labelledby="week-{{ loop.index }}">
+  <div class="pf-day-head">
+    <h2 class="pf-day-title" id="week-{{ loop.index }}">{{ w.title }}</h2>
     {%- if can_act %}
-    <form method="post" action="/review/approve-week" class="toolbar">
+    <form method="post" action="/review/approve-week">
       <input type="hidden" name="week" value="{{ w.week }}">
       <button type="submit" class="btn btn-secondary btn-sm" aria-label="{{ tr1("review.approve_week_of", "week", w.title) }}">{{ m::icon("check") }}<span>{{ tr("review.approve_week") }}</span></button>
     </form>
     {%- endif %}
   </div>
-  <ul class="list" role="list">
+  <ul class="list pf-rows" role="list">
     {%- for r in w.rows %}
     <li class="list-row pf-review" id="review-{{ r.kind }}-{{ r.id }}">
-      <span class="pf-dot{% if !r.color.is_empty() %} pf-dot-{{ r.color }}{% else %} pf-dot-none{% endif %}" aria-hidden="true"></span>
+      <span class="pf-tile{% if !r.color.is_empty() %} pf-dot-{{ r.color }}{% else %} pf-tile-none{% endif %}" aria-hidden="true"><svg class="icon"><use href="/static/icons.svg#{% if r.kind == "absence" %}sun{% else %}clock{% endif %}"></use></svg></span>
       <span class="list-main">
         <a class="list-title list-title-wrap" href="{{ r.href }}">{{ r.title }}</a>
         <span class="list-sub"><span class="num">{{ r.when }}</span> · <span class="num">{{ r.hours }}</span></span>
@@ -85,5 +83,6 @@
   </ul>
 </section>
 {%- endfor %}
+</div>
 {%- endif %}
 {% endblock %}

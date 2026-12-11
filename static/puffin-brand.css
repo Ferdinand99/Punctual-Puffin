@@ -1,0 +1,67 @@
+/* Punctual Puffin's brand colour on every page, the kit's included: added
+   after vole-kit's style.css and shell.css (see src/shell.rs). The puffin's
+   red-orange (#e8402a) is 3.9:1 on white, too light for links and text, so
+   the light theme uses a deeper tone and the dark theme a lighter one; both
+   pass 4.5:1 on the page and on the tinted fill of the current entry. */
+:root {
+  --brand: light-dark(#c4301b, #ff6a52);
+  --brand-fill: light-dark(rgba(232, 64, 42, 0.1), rgba(255, 106, 82, 0.16));
+  --brand-ring: light-dark(rgba(232, 64, 42, 0.24), rgba(255, 106, 82, 0.34));
+  --brand-text: light-dark(#ad2914, #ff8a75);
+}
+
+/* The kit's ticked box and chosen radio carry a white mark: right on the
+   deep red of the light theme, too faint on the light red of the dark one,
+   where the mark is the page's dark colour instead. */
+input[type="radio"]:checked {
+  background: radial-gradient(circle, var(--on-inverse) 0 3.5px, var(--brand) 4px);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) input[type="checkbox"]:not(.switch-input):checked {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%230b0b0d' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M5 12.5l4.5 4.5L19 7.5'/%3E%3C/svg%3E");
+  }
+}
+:root[data-theme="dark"] input[type="checkbox"]:not(.switch-input):checked {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%230b0b0d' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M5 12.5l4.5 4.5L19 7.5'/%3E%3C/svg%3E");
+}
+
+/* How many things need a look, beside the side-menu entry (puffin-shell.js
+   puts it there). */
+.side-count {
+  flex: none;
+  min-width: 1.5rem;
+  margin-inline-start: auto;
+  padding: 1px 7px;
+  border-radius: var(--r-full);
+  background: var(--brand-fill);
+  color: var(--brand-text);
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+  font-weight: 650;
+  line-height: 1.5;
+  text-align: center;
+}
+/* Folded to a rail, the menu has no room for the number: a dot on the
+   picture says there is something, the link's name keeps the number. */
+@media (min-width: 721px) {
+  html[data-side="collapsed"] .side-link:has(.side-count) {
+    position: relative;
+  }
+  html[data-side="collapsed"] .side-count {
+    position: absolute;
+    top: 6px;
+    inset-inline-end: 10px;
+    width: 8px;
+    min-width: 0;
+    height: 8px;
+    padding: 0;
+    overflow: hidden;
+    background: var(--brand);
+    color: transparent;
+  }
+}
+@media (forced-colors: active) {
+  .side-count {
+    border: 1px solid CanvasText;
+  }
+}
