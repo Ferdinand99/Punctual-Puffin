@@ -112,9 +112,6 @@ CREATE TABLE zones (
     max_open_h INTEGER NOT NULL DEFAULT 12 CHECK (max_open_h BETWEEN 1 AND 24),
     close_at_midnight INTEGER NOT NULL DEFAULT 1,
     active INTEGER NOT NULL DEFAULT 1,
-    -- When the zone last started making entries (created, switched on, or
-    -- linked to a project); no entry is made or extended from before it.
-    active_since TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
 );
 
@@ -140,9 +137,6 @@ CREATE TABLE time_entries (
     -- 1 = a person has taken over; automation never changes the entry.
     locked INTEGER NOT NULL DEFAULT 0,
     zone_id INTEGER REFERENCES zones(id) ON DELETE SET NULL,
-    -- A zone entry: the start of the stay it was made from (never edited).
-    -- A stay that other entries cut into has one entry per uncovered piece.
-    zone_start_at TEXT,
     billable INTEGER NOT NULL DEFAULT 0,
     billable_rate_cents INTEGER,
     external_source TEXT,
@@ -157,8 +151,6 @@ CREATE UNIQUE INDEX entries_one_running ON time_entries(user_id) WHERE end_at IS
 CREATE INDEX entries_user_start ON time_entries(user_id, start_at);
 CREATE INDEX entries_project ON time_entries(project_id);
 CREATE INDEX entries_zone ON time_entries(zone_id);
-CREATE INDEX entries_zone_start ON time_entries(zone_id, zone_start_at)
-    WHERE zone_start_at IS NOT NULL;
 CREATE UNIQUE INDEX entries_external ON time_entries(org_id, external_source, external_id)
     WHERE external_id IS NOT NULL;
 
@@ -234,31 +226,6 @@ CREATE UNIQUE INDEX zone_events_dedupe_at ON zone_events(zone_id, kind, occurred
 CREATE INDEX zone_events_zone_at ON zone_events(zone_id, occurred_at);
 CREATE INDEX zone_events_user ON zone_events(user_id);
 CREATE INDEX zone_events_occurred ON zone_events(occurred_at);
-
--- Stays of a zone that the person's other entries covered so fully that no
--- zone entry was made (the other entries were flagged once).
-CREATE TABLE zone_refusals (
-    zone_id INTEGER NOT NULL REFERENCES zones(id) ON DELETE CASCADE,
-    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    zone_start_at TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    PRIMARY KEY (zone_id, zone_start_at)
-);
-CREATE INDEX zone_refusals_user ON zone_refusals(user_id);
-
--- Hours of a zone stay whose entries the person deleted (from_at to
--- zone_end_at): never made into an entry again. zone_end_at NULL: a running
--- entry was deleted, so the rest of that stay is covered too.
-CREATE TABLE zone_tombstones (
-    zone_id INTEGER NOT NULL REFERENCES zones(id) ON DELETE CASCADE,
-    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    zone_start_at TEXT NOT NULL,
-    from_at TEXT NOT NULL,
-    zone_end_at TEXT,
-    created_at TEXT NOT NULL,
-    PRIMARY KEY (zone_id, zone_start_at)
-);
-CREATE INDEX zone_tombstones_user ON zone_tombstones(user_id);
 
 CREATE TABLE workouts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
