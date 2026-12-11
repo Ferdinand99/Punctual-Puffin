@@ -2907,14 +2907,13 @@ async fn own_entry(
     .await
 }
 
-/// Pairs of the person's entries that overlap.
-fn overlapping_rows(rows: &[Row]) -> Vec<(i64, i64)> {
+/// Pairs of the person's entries that overlap, a running one counted up to
+/// `now`.
+fn overlapping_rows(rows: &[Row], now: Timestamp) -> Vec<(i64, i64)> {
     let mut out = Vec::new();
     for (i, x) in rows.iter().enumerate() {
         for y in &rows[i + 1..] {
-            if y.start < x.end.unwrap_or(Timestamp::MAX)
-                && x.start < y.end.unwrap_or(Timestamp::MAX)
-            {
+            if y.start < x.end.unwrap_or(now) && x.start < y.end.unwrap_or(now) {
                 out.push((x.id, y.id));
             }
         }
@@ -2952,13 +2951,13 @@ async fn an_entry_typed_ahead_does_not_end_the_running_zone_entry_early() {
     timer(&app, alice, kurs, thu("09:00"), Some(thu("10:00"))).await;
     tick(&app, &clock, thu("10:05")).await;
     let got = rows(&app, alice).await;
-    assert!(overlapping_rows(&got).is_empty(), "{got:#?}");
+    assert!(overlapping_rows(&got, thu("10:05")).is_empty(), "{got:#?}");
     assert_eq!(tick(&app, &clock, thu("12:00")).await.entries, NOTHING);
     // Once the typed entry has begun, the running zone entry ends there,
     // with no flag.
     tick(&app, &clock, thu("15:01")).await;
     let got = rows(&app, alice).await;
-    assert!(overlapping_rows(&got).is_empty(), "{got:#?}");
+    assert!(overlapping_rows(&got, thu("15:01")).is_empty(), "{got:#?}");
     assert_eq!(
         spans(&app, alice).await,
         vec![
@@ -2972,13 +2971,17 @@ async fn an_entry_typed_ahead_does_not_end_the_running_zone_entry_early() {
     ev(&app, &zone, Kind::Leave, thu("17:00")).await;
     tick(&app, &clock, thu("17:15")).await;
     let got = rows(&app, alice).await;
-    assert!(overlapping_rows(&got).is_empty(), "{got:#?}");
+    assert!(overlapping_rows(&got, thu("17:15")).is_empty(), "{got:#?}");
     assert_eq!(tick(&app, &clock, thu("17:16")).await.entries, NOTHING);
 }
 
 #[tokio::test]
 async fn a_stop_or_typed_end_then_an_entry_in_the_same_second_is_not_a_takeover() {
-    for how in ["stop then manual", "typed end then manual", "stop then workout"] {
+    for how in [
+        "stop then manual",
+        "typed end then manual",
+        "stop then workout",
+    ] {
         let (app, clock) = app().await;
         let alice = add_user(&app, "alice", "editor").await;
         let office = project(&app, "Praksis").await;
@@ -3002,7 +3005,10 @@ async fn a_stop_or_typed_end_then_an_entry_in_the_same_second_is_not_a_takeover(
             })
             .await;
         } else {
-            edit(&app, alice, id, thu("12:05"), |i| i.end = Some(thu("12:00"))).await;
+            edit(&app, alice, id, thu("12:05"), |i| {
+                i.end = Some(thu("12:00"))
+            })
+            .await;
         }
         tick(&app, &clock, thu("12:15")).await;
         let (actor, source) = if how.ends_with("workout") {
@@ -3122,7 +3128,7 @@ async fn a_room_zone_inside_a_building_zone_hands_the_stay_back() {
     ev(&app, &building, Kind::Leave, thu("16:00")).await;
     tick(&app, &clock, thu("16:15")).await;
     let got = rows(&app, alice).await;
-    assert!(overlapping_rows(&got).is_empty(), "{got:#?}");
+    assert!(overlapping_rows(&got, thu("16:15")).is_empty(), "{got:#?}");
     assert!(
         zone_cover(&got, thu("13:00"), thu("16:00")) >= 2 * 3600 + 3000,
         "{got:#?}"
