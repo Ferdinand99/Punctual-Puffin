@@ -36,6 +36,9 @@ pub enum Subject {
     Tag(i64),
     Zone(i64),
     HookKey(i64),
+    /// A person's own settings (weekly target, vacation days, workout
+    /// project); the id is the user's.
+    Member(i64),
     Org,
 }
 
@@ -51,6 +54,7 @@ impl Subject {
             Subject::Tag(_) => "tag",
             Subject::Zone(_) => "zone",
             Subject::HookKey(_) => "hook_key",
+            Subject::Member(_) => "member",
             Subject::Org => "org",
         }
     }
@@ -65,7 +69,8 @@ impl Subject {
             | Subject::Client(id)
             | Subject::Tag(id)
             | Subject::Zone(id)
-            | Subject::HookKey(id) => *id,
+            | Subject::HookKey(id)
+            | Subject::Member(id) => *id,
             Subject::Org => ORG_ID,
         }
     }

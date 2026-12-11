@@ -664,6 +664,7 @@ mod tests {
             timezone: "Europe/Berlin".into(),
             admin_sees_all: true,
             max_timer_hours: 12,
+            holiday_calendar: HolidayCalendar::Norway,
         };
         assert_eq!(tz_of(&org).iana_name(), Some("Europe/Berlin"));
     }

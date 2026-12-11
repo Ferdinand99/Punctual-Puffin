@@ -30,17 +30,14 @@ use super::{
     tag_ids,
 };
 use crate::Puffin;
+use crate::absences::{self, Absence, AbsenceRow, VacationView};
 use crate::access::{self, Want};
 use crate::audit::Actor;
 use crate::db::{ReviewReason, Source, Status};
 use crate::org::{self, ORG_ID, Org};
-use crate::period::{self, BreakError, BreakSpan, HolidayCalendar, IsoWeek};
+use crate::period::{self, BreakError, BreakSpan, IsoWeek};
 use crate::projects::{self, Project};
-use crate::summary::{self, Totals, WorkLine};
-
-/// The public holidays that lower the target, until the organisation has a
-/// setting for it.
-const HOLIDAYS: HolidayCalendar = HolidayCalendar::Norway;
+use crate::summary::{self, AbsenceLine, Totals, WorkLine};
 
 /// The routes of the time pages and the timer buttons.
 pub fn router() -> Router<Core> {
@@ -111,8 +108,10 @@ pub struct RunningCard {
 /// One day of the week list.
 pub struct DayGroup {
     pub label: String,
+    /// Everything logged on the day: work and absence.
     pub total: String,
     pub rows: Vec<EntryRow>,
+    pub absences: Vec<AbsenceRow>,
     pub add_href: String,
     pub holiday: bool,
 }
@@ -184,9 +183,11 @@ struct TodayPage {
     pinned: Vec<Project>,
     projects: Vec<ProjectChoice>,
     rows: Vec<EntryRow>,
+    absences: Vec<AbsenceRow>,
     day_total: String,
     strip: WeekStrip,
     add_href: String,
+    vacation: VacationView,
 }
 
 #[derive(Template)]
@@ -300,6 +301,11 @@ fn worked_s(t: &Totals) -> i64 {
     t.counted_s + t.other_s
 }
 
+/// Everything logged: all work, holiday and sickness.
+fn logged_s(t: &Totals) -> i64 {
+    worked_s(t) + t.holiday_s + t.sickness_s
+}
+
 fn signed_hours(seconds: i64) -> String {
     let text = period::fmt_hours(seconds);
     if seconds > 0 && text != "0,00" {
@@ -335,7 +341,7 @@ fn strip_of(week: IsoWeek, t: &Totals) -> WeekStrip {
     WeekStrip {
         title: week_title(week),
         href: week_href(week),
-        total: period::fmt_hours(worked_s(t) + t.holiday_s + t.sickness_s),
+        total: period::fmt_hours(logged_s(t)),
         counted: period::fmt_hours(t.sum_s()),
         target,
         deviation,
@@ -394,9 +400,9 @@ fn project_field(body: &[u8]) -> Option<i64> {
     }
 }
 
-/// A duration: `7:30` (hours and minutes) or `7,5` / `7.5` / `7` (hours, at
-/// most two decimals). `None` for anything else.
-fn parse_duration(s: &str) -> Option<i64> {
+/// A duration in seconds: `7:30` (hours and minutes) or `7,5` / `7.5` / `7`
+/// (hours, at most two decimals). `None` for anything else.
+pub(crate) fn parse_duration(s: &str) -> Option<i64> {
     let s = s.trim();
     let digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
     if let Some((h, m)) = s.split_once(':') {
@@ -548,10 +554,13 @@ async fn today(
     let today = period::local_date(now, &tz);
     let week = period::iso_week(today);
     let (from, to) = week_bounds(week, &tz);
-    let (views, run, pinned, all, member) = core
+    let (monday, sunday) = (week.days()[0], week.days()[6]);
+    let (views, run, pinned, all, member, absent, vacation) = core
         .with_conn(move |c| {
             let member = org::ensure_member(c, uid)?;
             let views = list_range(c, ORG_ID, uid, from, to, now)?;
+            let absent = absences::list_range(c, ORG_ID, uid, monday, sunday)?;
+            let vacation = absences::load_vacation(c, ORG_ID, &member, today.year())?;
             let run = match running(c, ORG_ID, uid)? {
                 Some(e) => {
                     let breaks = breaks::breaks_for(c, ORG_ID, e.id)?;
@@ -565,23 +574,30 @@ async fn today(
             };
             let pinned = projects::pinned(c, ORG_ID, uid)?;
             let all = projects::list(c, ORG_ID, false)?;
-            Ok((views, run, pinned, all, member))
+            Ok((views, run, pinned, all, member, absent, vacation))
         })
         .await?;
     let lines = work_lines(&views, &tz);
+    let absence_lines: Vec<AbsenceLine> = absent.iter().map(Absence::line).collect();
+    let cal = org.holiday_calendar;
     let week_totals = summary::totals(
         &lines,
-        &[],
+        &absence_lines,
         member.weekly_target_min,
-        week.days()[0],
-        week.days()[6],
-        HOLIDAYS,
+        monday,
+        sunday,
+        cal,
     );
-    let day_totals = summary::totals(&lines, &[], None, today, today, HOLIDAYS);
+    let day_totals = summary::totals(&lines, &absence_lines, None, today, today, cal);
     let rows = views
         .iter()
         .filter(|v| period::local_date(v.entry.start, &tz) == today)
         .map(|v| row_of(v, &tz))
+        .collect();
+    let absence_rows = absent
+        .iter()
+        .filter(|a| a.day == today)
+        .map(absences::row_of)
         .collect();
     let running = run.map(|(e, breaks, project)| {
         let (project, color) = project_label(project.as_ref());
@@ -613,9 +629,11 @@ async fn today(
             pinned,
             projects: choices(&all, None),
             rows,
-            day_total: period::fmt_hours(worked_s(&day_totals)),
+            absences: absence_rows,
+            day_total: period::fmt_hours(logged_s(&day_totals)),
             strip: strip_of(week, &week_totals),
             add_href: format!("/entries/new?start={today}"),
+            vacation,
         }),
     ))
 }
@@ -640,21 +658,26 @@ async fn week_page(
         .and_then(|w| IsoWeek::parse(&w))
         .unwrap_or(this_week);
     let (from, to) = week_bounds(week, &tz);
-    let (views, member) = core
+    let days = week.days();
+    let (monday, sunday) = (days[0], days[6]);
+    let (views, member, absent) = core
         .with_conn(move |c| {
             let member = org::ensure_member(c, uid)?;
-            Ok((list_range(c, ORG_ID, uid, from, to, now)?, member))
+            let views = list_range(c, ORG_ID, uid, from, to, now)?;
+            let absent = absences::list_range(c, ORG_ID, uid, monday, sunday)?;
+            Ok((views, member, absent))
         })
         .await?;
     let lines = work_lines(&views, &tz);
-    let days = week.days();
+    let absence_lines: Vec<AbsenceLine> = absent.iter().map(Absence::line).collect();
+    let cal = org.holiday_calendar;
     let week_totals = summary::totals(
         &lines,
-        &[],
+        &absence_lines,
         member.weekly_target_min,
-        days[0],
-        days[6],
-        HOLIDAYS,
+        monday,
+        sunday,
+        cal,
     );
     let mut by_day: HashMap<civil::Date, Vec<EntryRow>> = HashMap::new();
     for v in &views {
@@ -667,17 +690,22 @@ async fn week_page(
         .iter()
         .map(|&d| DayGroup {
             label: day_label(d),
-            total: period::fmt_hours(worked_s(&summary::totals(
+            total: period::fmt_hours(logged_s(&summary::totals(
                 &lines,
-                &[],
+                &absence_lines,
                 None,
                 d,
                 d,
-                HOLIDAYS,
+                cal,
             ))),
             rows: by_day.remove(&d).unwrap_or_default(),
+            absences: absent
+                .iter()
+                .filter(|a| a.day == d)
+                .map(absences::row_of)
+                .collect(),
             add_href: format!("/entries/new?start={d}"),
-            holiday: period::is_holiday(HOLIDAYS, d),
+            holiday: period::is_holiday(cal, d),
         })
         .collect();
     let title = week_title(week);
@@ -962,6 +990,7 @@ async fn save(
     let tz = period::tz_of(&org);
     let entry = load_entry(&core, &user, &org, id, Want::Edit).await?;
     let mut form = read_form(&body, form_of(&entry, &tz));
+    move_end_date(&mut form, &form_of(&entry, &tz));
     let key = match form_times(&form, &tz).map(|times| keep_stored(&form, &entry, &tz, times)) {
         Err(key) => key,
         Ok((start, end)) => {
@@ -1000,6 +1029,27 @@ async fn save(
     )
     .await?;
     Ok((StatusCode::UNPROCESSABLE_ENTITY, page).into_response())
+}
+
+/// An entry across midnight that gets only a new date moves as a whole: when
+/// the date changes and the end date is the one the form showed, the end
+/// date moves by as many days as the date. Without this the end would stay
+/// behind, before the new start.
+fn move_end_date(form: &mut EntryForm, shown: &EntryForm) {
+    if shown.end_date.is_empty() || form.end_date != shown.end_date || form.date == shown.date {
+        return;
+    }
+    let parse = |s: &str| s.parse::<civil::Date>().ok();
+    let (Some(old), Some(new), Some(end)) = (
+        parse(&shown.date),
+        parse(&form.date),
+        parse(&shown.end_date),
+    ) else {
+        return;
+    };
+    if let Ok(moved) = end.checked_add(new - old) {
+        form.end_date = moved.to_string();
+    }
 }
 
 /// The times to save: a start or end the form shows unchanged keeps the
@@ -1243,20 +1293,7 @@ async fn timer_break(
     let now = puffin.clock.now();
     let uid = user.id;
     let toggled = core
-        .with_conn(move |c| {
-            let actor = Actor::User(uid);
-            let Some(e) = running(c, ORG_ID, uid)? else {
-                return Ok(Err(EntryError::NotRunning));
-            };
-            let open = breaks::breaks_for(c, ORG_ID, e.id)?
-                .iter()
-                .any(Break::is_open);
-            Ok(if open {
-                breaks::end_break(c, now, actor, ORG_ID, e.id).map(|_| ())
-            } else {
-                breaks::start_break(c, now, actor, ORG_ID, e.id).map(|_| ())
-            })
-        })
+        .with_conn(move |c| Ok(breaks::toggle_break(c, now, Actor::User(uid), ORG_ID, uid)))
         .await?;
     match toggled {
         Ok(()) => Ok(Redirect::to("/").into_response()),

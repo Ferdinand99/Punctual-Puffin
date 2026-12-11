@@ -42,37 +42,57 @@ pub static MIGRATIONS: MigrationSet = MigrationSet {
 /// turn its read into a write. Inside a caller's transaction it is a
 /// savepoint, so writes compose (for example a timer start that stops the
 /// running entry and inserts a new one).
+///
+/// When `f` fails, or panics, everything it wrote is undone, so the
+/// connection never goes back to the pool in the middle of a transaction.
 pub fn write<T, E>(conn: &Connection, f: impl FnOnce() -> Result<T, E>) -> Result<T, E>
 where
     E: From<rusqlite::Error>,
 {
-    if conn.is_autocommit() {
+    let nested = !conn.is_autocommit();
+    if nested {
+        conn.execute_batch("SAVEPOINT puffin_write")?;
+    } else {
         conn.execute_batch("BEGIN IMMEDIATE")?;
-        return match f() {
-            Ok(value) => match conn.execute_batch("COMMIT") {
-                Ok(()) => Ok(value),
-                Err(e) => {
-                    let _ = conn.execute_batch("ROLLBACK");
-                    Err(e.into())
-                }
-            },
-            Err(e) => {
-                // Best effort: the error the caller needs is `f`'s.
-                let _ = conn.execute_batch("ROLLBACK");
-                Err(e)
-            }
-        };
     }
-    conn.execute_batch("SAVEPOINT puffin_write")?;
-    let done = f().and_then(|value| {
-        conn.execute_batch("RELEASE puffin_write")?;
-        Ok(value)
-    });
-    if done.is_err() {
-        let _ = conn.execute_batch("ROLLBACK TO puffin_write");
-        let _ = conn.execute_batch("RELEASE puffin_write");
+    // Undoes the write unless it is defused: on an error from `f` or the
+    // commit, and while unwinding from a panic in `f`.
+    let mut guard = Undo {
+        conn,
+        nested,
+        armed: true,
+    };
+    let value = f()?;
+    let done = if nested {
+        conn.execute_batch("RELEASE puffin_write")
+    } else {
+        conn.execute_batch("COMMIT")
+    };
+    done?;
+    guard.armed = false;
+    Ok(value)
+}
+
+/// Undoes the write [`write`] started when it is dropped (an error or a
+/// panic). Best effort: the error the caller needs is the first one.
+struct Undo<'a> {
+    conn: &'a Connection,
+    nested: bool,
+    armed: bool,
+}
+
+impl Drop for Undo<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if self.nested {
+            let _ = self.conn.execute_batch("ROLLBACK TO puffin_write");
+            let _ = self.conn.execute_batch("RELEASE puffin_write");
+        } else if !self.conn.is_autocommit() {
+            let _ = self.conn.execute_batch("ROLLBACK");
+        }
     }
-    done
 }
 
 /// The stored form of a time: UTC, whole seconds, `YYYY-MM-DDTHH:MM:SSZ`.
@@ -169,5 +189,84 @@ text_enum! {
         EditedByOther => "edited_by_other",
         WorkoutChanged => "workout_changed",
         PossibleDuplicate => "possible_duplicate",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    use super::*;
+
+    fn table() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE t (v INTEGER NOT NULL)")
+            .unwrap();
+        conn
+    }
+
+    fn count(conn: &Connection) -> i64 {
+        conn.query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    fn add(conn: &Connection, v: i64) -> rusqlite::Result<()> {
+        conn.execute("INSERT INTO t (v) VALUES (?1)", [v])
+            .map(|_| ())
+    }
+
+    #[test]
+    fn write_keeps_all_or_nothing() {
+        let conn = table();
+        write(&conn, || add(&conn, 1)).unwrap();
+        let failed: rusqlite::Result<()> = write(&conn, || {
+            add(&conn, 2)?;
+            Err(rusqlite::Error::QueryReturnedNoRows)
+        });
+        assert!(failed.is_err());
+        assert_eq!(count(&conn), 1);
+        assert!(conn.is_autocommit());
+    }
+
+    #[test]
+    fn a_panic_inside_write_rolls_back() {
+        let conn = table();
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let _: rusqlite::Result<()> = write(&conn, || {
+                add(&conn, 1)?;
+                panic!("boom");
+            });
+        }));
+        assert!(result.is_err());
+        // No transaction left open, nothing kept, and the next write works.
+        assert!(conn.is_autocommit());
+        assert_eq!(count(&conn), 0);
+        write(&conn, || add(&conn, 2)).unwrap();
+        assert_eq!(count(&conn), 1);
+    }
+
+    #[test]
+    fn a_panic_inside_a_nested_write_undoes_only_its_part() {
+        let conn = table();
+        conn.execute_batch("BEGIN").unwrap();
+        add(&conn, 1).unwrap();
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let _: rusqlite::Result<()> = write(&conn, || {
+                add(&conn, 2)?;
+                panic!("boom");
+            });
+        }));
+        assert!(result.is_err());
+        // The caller's transaction is still open, without the savepoint.
+        assert!(!conn.is_autocommit());
+        conn.execute_batch("COMMIT").unwrap();
+        let kept: Vec<i64> = conn
+            .prepare("SELECT v FROM t")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(kept, [1]);
     }
 }

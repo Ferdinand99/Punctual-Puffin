@@ -1,10 +1,13 @@
 //! Weekly and period totals: counted work, other work, holiday, sickness,
-//! target and deviation, and the vacation balance for a calendar year. Pure
-//! logic over lines the callers have loaded; all sums are in seconds, and
-//! rounding happens only when formatting.
+//! target and deviation, and the vacation balance for a calendar year. The
+//! sums are pure logic over lines the callers have loaded ([`totals`],
+//! [`vacation_balance`]); [`load_range`] loads them from the database. All
+//! sums are in seconds, and rounding happens only when formatting.
 
 use jiff::civil;
+use rusqlite::Connection;
 
+use crate::org::{self, Org};
 use crate::period::{self, HolidayCalendar};
 
 /// What kind of absence a day is.
@@ -49,6 +52,8 @@ pub struct AbsenceLine {
     pub date: civil::Date,
     pub kind: AbsenceKind,
     pub minutes: i64,
+    /// A full day: one day of the vacation balance, whatever its minutes.
+    pub full_day: bool,
 }
 
 /// The sums for a period.
@@ -114,14 +119,18 @@ pub fn totals(
     t
 }
 
-/// How much of the year's vacation is used. Days are counted as minutes
+/// How much of the year's vacation is used. A full day counts as one day,
+/// whatever the weekly target was when it was saved (so changing the target
+/// later does not move the balance); a part of a day counts as its minutes
 /// divided by the length of a full day, so half a day counts as 0,5.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VacationBalance {
     /// The person's vacation days for the year.
     pub total_days: i64,
-    /// Holiday minutes in the year.
-    pub used_min: i64,
+    /// Full days of holiday in the year.
+    pub full_days: i64,
+    /// Holiday minutes in the year on absences that are not full days.
+    pub partial_min: i64,
     /// Minutes in a full day (weekly target / 5); always above zero.
     pub day_min: i64,
 }
@@ -129,7 +138,7 @@ pub struct VacationBalance {
 impl VacationBalance {
     /// Days used.
     pub fn used_days(&self) -> f64 {
-        self.used_min as f64 / self.day_min as f64
+        self.full_days as f64 + self.partial_min as f64 / self.day_min as f64
     }
 
     /// Days left; negative when more is taken than the year allows.
@@ -153,16 +162,79 @@ pub fn vacation_balance(
     if day_min <= 0 {
         return None;
     }
-    let used_min = absences
+    let (mut full_days, mut partial_min) = (0, 0);
+    for a in absences
         .iter()
         .filter(|a| a.kind == AbsenceKind::Holiday && a.date.year() == year)
-        .map(|a| a.minutes)
-        .sum();
+    {
+        if a.full_day {
+            full_days += 1;
+        } else {
+            partial_min += a.minutes;
+        }
+    }
     Some(VacationBalance {
         total_days,
-        used_min,
+        full_days,
+        partial_min,
         day_min,
     })
+}
+
+/// The person's absences on the days `from` to `to` as lines for [`totals`]
+/// and [`vacation_balance`].
+pub fn absence_lines(
+    conn: &Connection,
+    org_id: i64,
+    user_id: i64,
+    from: civil::Date,
+    to: civil::Date,
+) -> rusqlite::Result<Vec<AbsenceLine>> {
+    Ok(
+        crate::absences::list_range(conn, org_id, user_id, from, to)?
+            .iter()
+            .map(crate::absences::Absence::line)
+            .collect(),
+    )
+}
+
+/// The totals of `user_id` for the days `from` to `to` (both included), as
+/// they are stored: finished entries only (a running entry has no time yet),
+/// each on the local day it starts, counted when its project counts toward
+/// the target; the absences on those days; the person's weekly target and
+/// the organisation's public holidays.
+pub fn load_range(
+    conn: &Connection,
+    org: &Org,
+    user_id: i64,
+    from: civil::Date,
+    to: civil::Date,
+) -> rusqlite::Result<Totals> {
+    let tz = period::tz_of(org);
+    let target = org::member(conn, user_id)?.and_then(|m| m.weekly_target_min);
+    let (start, _) = period::day_bounds(from, &tz);
+    let (_, end) = period::day_bounds(to, &tz);
+    // `now` only matters for a running entry, and those are left out.
+    let views = crate::entries::list_range(conn, org.id, user_id, start, end, end)?;
+    let work: Vec<WorkLine> = views
+        .iter()
+        .filter(|v| v.entry.end.is_some())
+        .map(|v| WorkLine {
+            date: period::local_date(v.entry.start, &tz),
+            project_id: v.entry.project_id,
+            counts: v.project.as_ref().is_some_and(|p| p.counts_toward_target),
+            seconds: v.net_s,
+        })
+        .collect();
+    let absences = absence_lines(conn, org.id, user_id, from, to)?;
+    Ok(totals(
+        &work,
+        &absences,
+        target,
+        from,
+        to,
+        org.holiday_calendar,
+    ))
 }
 
 /// Days the Norwegian way: comma, at most two decimals, no trailing zeros
@@ -217,6 +289,7 @@ mod tests {
             date: date(2026, 12, 11),
             kind: AbsenceKind::Holiday,
             minutes: 450,
+            full_day: false,
         }];
         let t = totals(&w, &a, Some(2250), from, to, HolidayCalendar::None);
         assert_eq!(t.counted_s, 30 * H);
@@ -268,11 +341,13 @@ mod tests {
                 date: date(2026, 12, 8),
                 kind: AbsenceKind::Sickness,
                 minutes: 450,
+                full_day: false,
             },
             AbsenceLine {
                 date: date(2026, 12, 9),
                 kind: AbsenceKind::Sickness,
                 minutes: 60,
+                full_day: false,
             },
         ];
         let t = totals(&[], &a, Some(2250), from, to, HolidayCalendar::None);
@@ -374,16 +449,60 @@ mod tests {
     #[test]
     fn vacation_balance_counts_full_and_partial_days() {
         // 25 days, 3 full days (450 min each) plus 3,75 h = 225 min.
-        let mk = |d, minutes| AbsenceLine {
+        let mk = |d, minutes, full_day| AbsenceLine {
             date: date(2026, 6, d),
             kind: AbsenceKind::Holiday,
             minutes,
+            full_day,
         };
-        let lines = [mk(1, 450), mk(2, 450), mk(3, 450), mk(4, 225)];
+        let lines = [
+            mk(1, 450, true),
+            mk(2, 450, true),
+            mk(3, 450, true),
+            mk(4, 225, false),
+        ];
         let b = vacation_balance(25, Some(2250), 2026, &lines).unwrap();
         assert_eq!(b.used_days(), 3.5);
         assert_eq!(b.left_days(), 21.5);
         assert_eq!(b.total_days, 25);
+    }
+
+    #[test]
+    fn full_days_do_not_drift_when_the_target_changes() {
+        // Three full days saved at 37,5 h a week (450 min each) and half a
+        // day at the new target, 30 h a week (a day is 360 min).
+        let mk = |d, minutes, full_day| AbsenceLine {
+            date: date(2026, 6, d),
+            kind: AbsenceKind::Holiday,
+            minutes,
+            full_day,
+        };
+        let lines = [
+            mk(1, 450, true),
+            mk(2, 450, true),
+            mk(3, 450, true),
+            mk(4, 180, false),
+        ];
+        let b = vacation_balance(25, Some(1800), 2026, &lines).unwrap();
+        assert_eq!(b.used_days(), 3.5);
+        assert_eq!(b.left_days(), 21.5);
+    }
+
+    #[test]
+    fn a_week_of_full_holiday_days_has_no_deviation() {
+        // 37,5 h is 450 minutes a day, exactly: five days are the target.
+        let (from, to) = week();
+        let a: Vec<_> = (7..=11)
+            .map(|d| AbsenceLine {
+                date: date(2026, 12, d),
+                kind: AbsenceKind::Holiday,
+                minutes: period::day_target_minutes(2250),
+                full_day: true,
+            })
+            .collect();
+        let t = totals(&[], &a, Some(2250), from, to, HolidayCalendar::None);
+        assert_eq!(t.deviation_s, Some(0));
+        assert_eq!(period::fmt_hours(t.deviation_s.unwrap()), "0,00");
     }
 
     #[test]
@@ -393,26 +512,31 @@ mod tests {
                 date: date(2025, 12, 31),
                 kind: AbsenceKind::Holiday,
                 minutes: 450,
+                full_day: false,
             },
             AbsenceLine {
                 date: date(2026, 1, 1),
                 kind: AbsenceKind::Holiday,
                 minutes: 450,
+                full_day: false,
             },
             AbsenceLine {
                 date: date(2026, 12, 31),
                 kind: AbsenceKind::Holiday,
                 minutes: 450,
+                full_day: false,
             },
             AbsenceLine {
                 date: date(2027, 1, 1),
                 kind: AbsenceKind::Holiday,
                 minutes: 450,
+                full_day: false,
             },
             AbsenceLine {
                 date: date(2026, 3, 2),
                 kind: AbsenceKind::Sickness,
                 minutes: 450,
+                full_day: false,
             },
         ];
         let b = vacation_balance(25, Some(2250), 2026, &lines).unwrap();
@@ -426,6 +550,7 @@ mod tests {
             date: date(2026, 6, 1),
             kind: AbsenceKind::Holiday,
             minutes: 450,
+            full_day: false,
         }];
         assert_eq!(
             vacation_balance(0, Some(2250), 2026, &lines)

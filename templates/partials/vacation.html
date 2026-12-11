@@ -1,0 +1,9 @@
+{#- The vacation balance for a year. Expects `vacation`: absences::VacationView. -#}
+{%- if vacation.known() %}
+<span class="pf-strip-sums">
+  <span class="num">{{ tr2("absences.vacation_used", "used", vacation.used, "total", vacation.total) }}</span>
+  <span class="num {{ vacation.left_class }}">{{ tr1("absences.vacation_left", "left", vacation.left) }}</span>
+</span>
+{%- else %}
+<span class="pf-strip-sums"><span>{{ tr("absences.vacation_needs_target") }}</span></span>
+{%- endif %}

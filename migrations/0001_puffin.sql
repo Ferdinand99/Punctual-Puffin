@@ -13,6 +13,8 @@ CREATE TABLE organisations (
     timezone TEXT NOT NULL DEFAULT 'Europe/Oslo',
     admin_sees_all INTEGER NOT NULL DEFAULT 1,
     max_timer_hours INTEGER NOT NULL DEFAULT 12 CHECK (max_timer_hours BETWEEN 1 AND 24),
+    -- The public holidays that lower the weekly target: 'no' (Norway) or 'none'.
+    holiday_calendar TEXT NOT NULL DEFAULT 'no' CHECK (holiday_calendar IN ('no', 'none')),
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
 );
 
@@ -62,7 +64,8 @@ CREATE TABLE tags (
 CREATE TABLE members (
     user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
     org_id INTEGER NOT NULL REFERENCES organisations(id),
-    weekly_target_min INTEGER CHECK (weekly_target_min BETWEEN 0 AND 10080),   -- 37.5 h = 2250
+    -- 37.5 h = 2250. A multiple of five, so a full day (a fifth) is whole minutes.
+    weekly_target_min INTEGER CHECK (weekly_target_min BETWEEN 0 AND 10080 AND weekly_target_min % 5 = 0),
     workout_project_id INTEGER REFERENCES projects(id) ON DELETE SET NULL,
     vacation_days INTEGER CHECK (vacation_days BETWEEN 0 AND 366),            -- per calendar year
     joined_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
@@ -154,7 +157,9 @@ CREATE TABLE absences (
     day TEXT NOT NULL,
     kind TEXT NOT NULL CHECK (kind IN ('holiday', 'sickness')),
     minutes INTEGER NOT NULL CHECK (minutes BETWEEN 1 AND 1440),
-    full_day INTEGER NOT NULL DEFAULT 0,
+    -- A full day: counts as one day of the vacation balance, whatever the
+    -- weekly target is later.
+    full_day INTEGER NOT NULL DEFAULT 0 CHECK (full_day IN (0, 1)),
     note TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'ok' CHECK (status IN ('ok', 'needs_review')),
     review_reason TEXT CHECK (review_reason IN ('edited_by_other')),

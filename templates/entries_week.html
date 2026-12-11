@@ -31,8 +31,11 @@
       <a class="btn btn-plain btn-sm btn-icon" href="{{ day.add_href }}" aria-label="{{ tr1("entries.add_on", "day", day.label) }}" data-tip="{{ tr("entries.add") }}">{{ m::icon("plus") }}</a>
     </div>
   </div>
-  {%- if !day.rows.is_empty() %}
+  {%- if !day.rows.is_empty() || !day.absences.is_empty() %}
   <ul class="list" role="list">
+    {%- for a in day.absences %}
+    {% include "partials/absence_row.html" %}
+    {%- endfor %}
     {%- for r in day.rows %}
     {% include "partials/entry_row.html" %}
     {%- endfor %}

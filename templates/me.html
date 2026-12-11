@@ -1,0 +1,47 @@
+{% extends "kit/settings_layout.html" %}
+{% import "kit/macros.html" as m %}
+
+{% block settings_content %}
+<link rel="stylesheet" href="/static/puffin.css">
+{% call m::page_header(tr("me.title"), tr("me.sub")) %}{% endcall %}
+
+<form class="form form-narrow" method="post" action="/settings/me">
+  <div class="card">
+    {%- if !form.error.is_empty() %}
+    {{ m::callout("danger", form.error) }}
+    {%- endif %}
+    {{ m::field_text("target", tr("me.target"), form.target, "text", "37,5", tr("me.target_help"), false, "off", form.target_error) }}
+    {{ m::field_text("vacation_days", tr("me.vacation_days"), form.vacation_days, "text", default_days.to_string(), tr1("me.vacation_days_help", "days", default_days), false, "off", form.vacation_error) }}
+    <div class="field">
+      <label class="label" for="f-workout_project_id">{{ tr("me.workout_project") }}</label>
+      <select id="f-workout_project_id" name="workout_project_id" aria-describedby="f-workout_project_id-help">
+        <option value="">{{ tr("common.none") }}</option>
+        {%- for p in workout_choices %}
+        <option value="{{ p.id }}"{% if p.selected %} selected{% endif %}>{{ p.name }}</option>
+        {%- endfor %}
+      </select>
+      <p class="help" id="f-workout_project_id-help">{{ tr("me.workout_project_help") }}</p>
+    </div>
+  </div>
+
+  <div class="card">
+    <input type="hidden" name="pins" value="1">
+    <fieldset class="field">
+      <legend class="label">{{ tr("me.pinned") }}</legend>
+      <p class="help">{{ tr("me.pinned_help") }}</p>
+      {%- if pin_choices.is_empty() %}
+      <p class="help"><a href="/settings/projects">{{ tr("me.no_projects") }}</a></p>
+      {%- endif %}
+      {%- for p in pin_choices %}
+      <label class="check">
+        <input type="checkbox" name="pinned" value="{{ p.id }}"{% if p.selected %} checked{% endif %}>
+        <span class="check-text"><span class="check-label pf-project-name"><span class="pf-dot pf-dot-{{ p.color }}" aria-hidden="true"></span>{{ p.name }}</span></span>
+      </label>
+      {%- endfor %}
+    </fieldset>
+  </div>
+  <div class="form-actions">
+    {{ m::button(tr("common.save")) }}
+  </div>
+</form>
+{% endblock %}

@@ -131,6 +131,13 @@ pub static KIT: KitConfig = KitConfig {
                 icon: "calendar",
             },
             NavItem {
+                id: "absences",
+                href: "/absences",
+                label: "absences.title",
+                short_label: "absences.short",
+                icon: "sun",
+            },
+            NavItem {
                 id: "settings",
                 href: "/settings",
                 label: "nav.settings",
@@ -140,6 +147,7 @@ pub static KIT: KitConfig = KitConfig {
         ],
         settings_tabs: &[
             SettingsTab::GENERAL,
+            crate::me::TAB,
             crate::projects::TAB,
             SettingsTab::USERS,
             SettingsTab::SECURITY,
