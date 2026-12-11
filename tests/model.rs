@@ -357,9 +357,7 @@ async fn ensure_member_creates_once() {
     assert_eq!(a.org_id, ORG_ID);
     assert_eq!(a.display_name, "alice");
     assert!(a.is_admin);
-    assert_eq!(a.weekly_target_min, None);
     assert_eq!(a.workout_project_id, None);
-    assert_eq!(a.vacation_days, None);
     assert_eq!(app.count("SELECT COUNT(*) FROM members").await, 1);
 }
 
@@ -390,9 +388,9 @@ async fn member_settings_and_listing() {
         for u in [alice, bob, carol, dave] {
             org::ensure_member(c, u)?;
         }
-        org::set_weekly_target(c, bob, Some(2250))?;
+        org::set_weekly_target(c, bob, jiff::civil::date(2026, 1, 5), Some(2250))?;
         org::set_workout_project(c, bob, Some(1))?;
-        org::set_vacation_days(c, bob, Some(25))?;
+        org::set_vacation_days(c, bob, 2026, Some(27))?;
         // Not active: left out of the list, but still found by id.
         c.execute("UPDATE users SET active = 0 WHERE id = ?1", params![carol])?;
         Ok((org::members(c, ORG_ID)?, org::member(c, bob)?.unwrap()))
@@ -404,25 +402,46 @@ async fn member_settings_and_listing() {
     );
     assert_eq!(bob_row.display_name, "Bob B");
     assert!(!bob_row.is_admin);
-    assert_eq!(bob_row.weekly_target_min, Some(2250));
     assert_eq!(bob_row.workout_project_id, Some(1));
-    assert_eq!(bob_row.vacation_days, Some(25));
     assert_eq!(
         db(&app, move |c| org::member(c, carol))
             .await
             .map(|m| m.user_id),
         Some(carol)
     );
-    // The targets are checked, and can be removed.
+    // The target holds from its Monday; the vacation days are per year.
+    // Both are checked, and can be removed.
     db(&app, move |c| {
-        assert!(org::set_weekly_target(c, bob, Some(10081)).is_err());
-        assert!(org::set_weekly_target(c, bob, Some(-1)).is_err());
-        assert!(org::set_vacation_days(c, bob, Some(367)).is_err());
-        org::set_weekly_target(c, bob, None)?;
-        assert_eq!(org::member(c, bob)?.unwrap().weekly_target_min, None);
+        use jiff::civil::date;
+        let plan = org::target_plan(c, bob)?;
+        assert_eq!(plan.at(date(2026, 1, 4)), None);
+        assert_eq!(plan.at(date(2026, 1, 5)), Some(2250));
+        assert_eq!(org::vacation_days(c, bob, 2026)?, 27);
+        assert_eq!(
+            org::vacation_days(c, bob, 2027)?,
+            org::DEFAULT_VACATION_DAYS
+        );
+        let monday = date(2026, 6, 1);
+        assert!(org::set_weekly_target(c, bob, monday, Some(7205)).is_err());
+        assert!(org::set_weekly_target(c, bob, monday, Some(-5)).is_err());
+        assert!(org::set_weekly_target(c, bob, monday, Some(2251)).is_err());
+        // Not a Monday.
+        assert!(org::set_weekly_target(c, bob, date(2026, 6, 2), Some(2250)).is_err());
+        assert!(org::set_vacation_days(c, bob, 2026, Some(367)).is_err());
+        org::set_weekly_target(c, bob, monday, None)?;
+        let plan = org::target_plan(c, bob)?;
+        assert_eq!(plan.at(date(2026, 5, 31)), Some(2250));
+        assert_eq!(plan.at(date(2026, 6, 1)), None);
+        // 0 is stored as no target; the same Monday is replaced.
+        org::set_weekly_target(c, bob, monday, Some(0))?;
+        org::set_weekly_target(c, bob, monday, Some(1800))?;
+        assert_eq!(org::target_plan(c, bob)?.at(date(2026, 6, 1)), Some(1800));
+        org::set_vacation_days(c, bob, 2026, None)?;
+        assert_eq!(org::vacation_days(c, bob, 2026)?, 25);
         Ok(())
     })
     .await;
+    assert_eq!(app.count("SELECT COUNT(*) FROM member_targets").await, 2);
 }
 
 #[tokio::test]

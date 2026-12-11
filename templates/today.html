@@ -75,10 +75,13 @@
   {% call m::section_head(tr("today.entries_title"), "", "day-title") %}
     <span class="num pf-hours">{{ tr1("today.day_total", "hours", day_total) }}</span>
   {% endcall %}
-  {%- if rows.is_empty() %}
+  {%- if rows.is_empty() && absences.is_empty() %}
   <p class="list-empty">{{ tr("today.empty") }}</p>
   {%- else %}
   <ul class="list" role="list">
+    {%- for a in absences %}
+    {% include "partials/absence_row.html" %}
+    {%- endfor %}
     {%- for r in rows %}
     {% include "partials/entry_row.html" %}
     {%- endfor %}
@@ -89,5 +92,10 @@
 <a class="card pf-strip" href="{{ strip.href }}">
   <span class="pf-strip-title">{{ strip.title }}</span>
   {% include "partials/week_strip.html" %}
+</a>
+
+<a class="card pf-strip" href="{% if vacation.known() %}/absences{% else %}/settings/me{% endif %}">
+  <span class="pf-strip-title">{{ tr1("absences.vacation_title", "year", vacation.year) }}</span>
+  {% include "partials/vacation.html" %}
 </a>
 {% endblock %}

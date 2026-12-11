@@ -13,6 +13,8 @@ CREATE TABLE organisations (
     timezone TEXT NOT NULL DEFAULT 'Europe/Oslo',
     admin_sees_all INTEGER NOT NULL DEFAULT 1,
     max_timer_hours INTEGER NOT NULL DEFAULT 12 CHECK (max_timer_hours BETWEEN 1 AND 24),
+    -- The public holidays that lower the weekly target: 'no' (Norway) or 'none'.
+    holiday_calendar TEXT NOT NULL DEFAULT 'no' CHECK (holiday_calendar IN ('no', 'none')),
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
 );
 
@@ -62,10 +64,33 @@ CREATE TABLE tags (
 CREATE TABLE members (
     user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
     org_id INTEGER NOT NULL REFERENCES organisations(id),
-    weekly_target_min INTEGER CHECK (weekly_target_min BETWEEN 0 AND 10080),   -- 37.5 h = 2250
     workout_project_id INTEGER REFERENCES projects(id) ON DELETE SET NULL,
-    vacation_days INTEGER CHECK (vacation_days BETWEEN 0 AND 366),            -- per calendar year
     joined_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);
+
+-- A person's weekly target over time: each row holds from its Monday
+-- (`valid_from`, a local date) until the next row; before the first row there
+-- is no target. NULL = no target from that week. The minutes are a multiple
+-- of five (a full day, a fifth, is whole minutes) and at most 120 hours (a
+-- full day is at most 24 hours). 37.5 h = 2250.
+CREATE TABLE member_targets (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    -- IS, not =: date() of a malformed value is NULL, and a NULL check passes.
+    valid_from TEXT NOT NULL CHECK (date(valid_from) IS valid_from AND strftime('%w', valid_from) IS '1'),
+    weekly_target_min INTEGER CHECK (weekly_target_min IS NULL
+        OR (weekly_target_min BETWEEN 5 AND 7200 AND weekly_target_min % 5 = 0)),
+    UNIQUE (user_id, valid_from)
+);
+
+-- A person's vacation days for a calendar year; a year without a row has the
+-- default (25).
+CREATE TABLE member_vacation (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    year INTEGER NOT NULL CHECK (year BETWEEN 1900 AND 9999),
+    days INTEGER NOT NULL CHECK (days BETWEEN 0 AND 366),
+    UNIQUE (user_id, year)
 );
 
 CREATE TABLE pinned_projects (
@@ -153,8 +178,11 @@ CREATE TABLE absences (
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     day TEXT NOT NULL,
     kind TEXT NOT NULL CHECK (kind IN ('holiday', 'sickness')),
-    minutes INTEGER NOT NULL CHECK (minutes BETWEEN 1 AND 1440),
-    full_day INTEGER NOT NULL DEFAULT 0,
+    -- The minutes of a part of a day. A full day stores none: it is a fifth
+    -- of the weekly target in effect on its day, so it follows the target.
+    minutes INTEGER,
+    -- A full day: counts as one day of the vacation balance.
+    full_day INTEGER NOT NULL DEFAULT 0 CHECK (full_day IN (0, 1)),
     note TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'ok' CHECK (status IN ('ok', 'needs_review')),
     review_reason TEXT CHECK (review_reason IN ('edited_by_other')),
@@ -162,6 +190,8 @@ CREATE TABLE absences (
     updated_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    CHECK ((full_day = 1 AND minutes IS NULL)
+        OR (full_day = 0 AND minutes IS NOT NULL AND minutes BETWEEN 1 AND 1440)),
     CHECK ((status = 'ok') = (review_reason IS NULL))
 );
 CREATE INDEX absences_user_day ON absences(user_id, day);

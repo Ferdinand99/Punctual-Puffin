@@ -249,6 +249,27 @@ pub fn end_break(
     })
 }
 
+/// The Pause button: on the person's running entry, ends the open break or
+/// starts one. The lookup of the running entry and the change are one write,
+/// so a Stop that lands at the same moment is either before it (no running
+/// entry: [`EntryError::NotRunning`]) or after it, never in between.
+pub fn toggle_break(
+    conn: &Connection,
+    now: Timestamp,
+    actor: Actor,
+    org_id: i64,
+    user_id: i64,
+) -> Result<(), EntryError> {
+    write(conn, || {
+        let e = super::running(conn, org_id, user_id)?.ok_or(EntryError::NotRunning)?;
+        if breaks_for(conn, org_id, e.id)?.iter().any(Break::is_open) {
+            end_break(conn, now, actor, org_id, e.id).map(|_| ())
+        } else {
+            start_break(conn, now, actor, org_id, e.id).map(|_| ())
+        }
+    })
+}
+
 /// Deletes the break `break_id` of the entry `entry_id`.
 pub fn delete_break(
     conn: &Connection,
