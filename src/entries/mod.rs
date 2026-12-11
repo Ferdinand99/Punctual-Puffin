@@ -466,8 +466,9 @@ pub fn insert(
 }
 
 /// Changes an entry's project, description, times and tags. A person who
-/// changes an automatic entry (zone, workout, import) takes it over: it is
-/// locked, so automation never touches it again. The breaks must still fit.
+/// sets the end of an automatic entry (zone, workout, import), or moves the
+/// start or end of a closed one, takes it over: it is locked, so automation
+/// never changes its times again. The breaks must still fit.
 /// Saving what is already there changes nothing and writes no audit row.
 pub fn update(
     conn: &Connection,
@@ -514,7 +515,14 @@ pub fn update(
             input.end.unwrap_or(now),
             &breaks::breaks_for(conn, org_id, id)?,
         )?;
-        let locked = before.locked || (actor.user_id().is_some() && before.is_automatic());
+        // A person who sets an automatic entry's end, or moves the start or
+        // end of a closed one, takes it over. A new start of a running entry
+        // leaves its end to automation, and so do a new description, project
+        // or tags.
+        let takes_over =
+            before.end != input.end || (before.end.is_some() && before.start != input.start);
+        let locked =
+            before.locked || (actor.user_id().is_some() && before.is_automatic() && takes_over);
         conn.execute(
             "UPDATE time_entries
                 SET project_id = ?2, description = ?3, start_at = ?4, end_at = ?5,
@@ -548,7 +556,8 @@ pub fn update(
 
 /// Deletes an entry with its breaks and tags. A workout's entry is deleted
 /// through the schema's trigger, which marks the workout dismissed so it is
-/// never made again.
+/// never made again; a zone entry leaves a tombstone for its stay
+/// (`zone_tombstones`), so the zone never makes it again either.
 pub fn delete(
     conn: &Connection,
     now: Timestamp,
@@ -562,6 +571,19 @@ pub fn delete(
         let tags = tag_ids(conn, id)?;
         let mut snap = snapshot(&before, &tags);
         snap["breaks"] = breaks::snapshot_all(&breaks::breaks_for(conn, org_id, id)?);
+        // The hours of a zone entry are never made into an entry again: the
+        // tombstone covers the entry's start to its end (no end for a
+        // running one: the rest of its stay). Each delete keeps its own
+        // tombstone, so a later delete never widens an earlier one.
+        conn.execute(
+            "INSERT INTO zone_tombstones
+                 (zone_id, user_id, zone_start_at, from_at, zone_end_at, created_at)
+             SELECT zone_id, user_id, zone_start_at, start_at, end_at, ?3
+               FROM time_entries
+              WHERE id = ?1 AND org_id = ?2
+                AND zone_id IS NOT NULL AND zone_start_at IS NOT NULL",
+            params![id, org_id, ts(now)],
+        )?;
         conn.execute(
             "DELETE FROM time_entries WHERE id = ?1 AND org_id = ?2",
             params![id, org_id],

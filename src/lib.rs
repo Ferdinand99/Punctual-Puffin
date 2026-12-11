@@ -15,9 +15,11 @@ pub mod clock;
 pub mod config;
 pub mod db;
 pub mod entries;
+pub mod hooks;
 pub mod me;
 pub mod org;
 pub mod period;
+pub mod privacy;
 pub mod product;
 pub mod projects;
 pub mod review;
@@ -33,7 +35,7 @@ use std::sync::Arc;
 
 use axum::middleware::{from_fn, from_fn_with_state, map_response};
 use axum::response::Redirect;
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Extension, Router};
 use vole_kit::auth::{CurrentUser, guard, pages as kit_pages};
 use vole_kit::db::settings;
@@ -61,6 +63,9 @@ pub struct Puffin {
     pub hook_fail_budgets: Arc<TokenBuckets<IpAddr>>,
     /// Wakes the zone ticker when an event arrives.
     pub zone_wake: Arc<tokio::sync::Notify>,
+    /// Webhook keys just made, per person, waiting to be shown once on the
+    /// Keys page after the redirect (never in a cookie or the database).
+    pub fresh_keys: hooks::FreshKeys,
 }
 
 /// Installs the configuration, opens and migrates the database in
@@ -109,6 +114,7 @@ pub async fn start_with_clock(
         hook_budgets: Arc::new(TokenBuckets::new()),
         hook_fail_budgets: Arc::new(TokenBuckets::new()),
         zone_wake: Arc::new(tokio::sync::Notify::new()),
+        fresh_keys: hooks::FreshKeys::default(),
     })
 }
 
@@ -127,6 +133,8 @@ pub fn router(puffin: Puffin) -> Router {
         .merge(review::router())
         .merge(timesheet::pages::router())
         .merge(admin::router())
+        .merge(zones::pages::router())
+        .merge(hooks::router())
         .merge(kit_pages::router())
         .route_layer(from_fn_with_state(core.clone(), guard::require_auth));
     // Programs, not browsers: the machine headers on every answer.
@@ -153,7 +161,7 @@ pub fn router(puffin: Puffin) -> Router {
 /// and workout inputs append their `.route(...)` calls here, before [`machine`]
 /// wraps the router, so that the machine headers cover them.
 fn hook_routes() -> Router<Core> {
-    Router::new()
+    Router::new().route("/api/hooks/ha", post(hooks::ha::receive))
 }
 
 /// Puts the machine headers (no CSP a browser would use, no caching) on every

@@ -108,13 +108,13 @@ fn audit(
     )
 }
 
-/// Marks the entry as changed by `actor`. A person who changes the breaks of
-/// an automatic entry takes it over (locked), as with any other change.
+/// Marks the entry as changed by `actor`. Breaks never hand an automatic
+/// entry over to the person: a lunch break inside a zone leaves the end to
+/// the zone (only a new end, or new times on a closed entry, lock it).
 fn touch(conn: &Connection, now: Timestamp, actor: Actor, e: &Entry) -> rusqlite::Result<()> {
-    let locked = e.locked || (actor.user_id().is_some() && e.is_automatic());
     conn.execute(
-        "UPDATE time_entries SET locked = ?2, updated_by = ?3, updated_at = ?4 WHERE id = ?1",
-        params![e.id, locked, actor.user_id(), ts(now)],
+        "UPDATE time_entries SET updated_by = ?2, updated_at = ?3 WHERE id = ?1",
+        params![e.id, actor.user_id(), ts(now)],
     )?;
     Ok(())
 }
@@ -249,23 +249,39 @@ pub fn end_break(
     })
 }
 
-/// The Pause button: on the person's running entry, ends the open break or
-/// starts one. The lookup of the running entry and the change are one write,
-/// so a Stop that lands at the same moment is either before it (no running
+/// What the Pause button asks for: what the person saw on the page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BreakButton {
+    /// Pause: start a break.
+    Start,
+    /// Resume: end the open break.
+    End,
+}
+
+/// The Pause and Resume button on the person's running entry. It does what
+/// the page showed, never the opposite: when the entry changed meanwhile (a
+/// zone ended the paused entry and started a new one, say), a Resume with no
+/// open break, or a Pause while one is open, changes nothing and returns
+/// `false`. The lookup of the running entry and the change are one write, so
+/// a Stop that lands at the same moment is either before it (no running
 /// entry: [`EntryError::NotRunning`]) or after it, never in between.
-pub fn toggle_break(
+pub fn break_button(
     conn: &Connection,
     now: Timestamp,
     actor: Actor,
     org_id: i64,
     user_id: i64,
-) -> Result<(), EntryError> {
+    button: BreakButton,
+) -> Result<bool, EntryError> {
     write(conn, || {
         let e = super::running(conn, org_id, user_id)?.ok_or(EntryError::NotRunning)?;
-        if breaks_for(conn, org_id, e.id)?.iter().any(Break::is_open) {
-            end_break(conn, now, actor, org_id, e.id).map(|_| ())
-        } else {
-            start_break(conn, now, actor, org_id, e.id).map(|_| ())
+        let open = breaks_for(conn, org_id, e.id)?.iter().any(Break::is_open);
+        match (button, open) {
+            (BreakButton::Start, false) => {
+                start_break(conn, now, actor, org_id, e.id).map(|_| true)
+            }
+            (BreakButton::End, true) => end_break(conn, now, actor, org_id, e.id).map(|_| true),
+            _ => Ok(false),
         }
     })
 }

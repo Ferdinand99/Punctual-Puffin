@@ -53,20 +53,22 @@ fn flagged(e: &Entry, reason: Option<ReviewReason>) -> (Status, Option<ReviewRea
     }
 }
 
-/// Closes the running entry `e` at `now`. Returns its id, or `None` when it
-/// is a timer entry that started this same second (or later) and was
-/// dropped. An entry that would pass 24 hours ends 24 hours after its start
-/// and is marked for review (`auto_closed`); its breaks are made to fit.
+/// Closes the running entry `e` at `at` (written at `now`, the app clock).
+/// Returns its id, or `None` when it is a timer entry that started in the
+/// second of `at` (or later) and was dropped. An entry that would pass 24
+/// hours ends 24 hours after its start and is marked for review
+/// (`auto_closed`); its breaks are made to fit.
 fn close_running(
     conn: &Connection,
     now: Timestamp,
+    at: Timestamp,
     actor: Actor,
     e: &Entry,
     why: StopReason,
 ) -> Result<Option<i64>, EntryError> {
     let tags = tag_ids(conn, e.id)?;
     let before = snapshot(e, &tags);
-    if now <= e.start {
+    if at <= e.start {
         if e.source != Source::Timer {
             return Err(EntryError::JustStarted);
         }
@@ -74,16 +76,16 @@ fn close_running(
         audit(conn, now, actor, e, "discard", Some(&before), None)?;
         return Ok(None);
     }
-    let mut end = now;
+    let mut end = at;
     let mut reason = match why {
         StopReason::Person => None,
         StopReason::Other => Some(ReviewReason::StoppedByOther),
     };
-    if now.as_second() - e.start.as_second() > MAX_ENTRY_SECONDS {
+    if at.as_second() - e.start.as_second() > MAX_ENTRY_SECONDS {
         end = e
             .start
             .checked_add(SignedDuration::from_secs(MAX_ENTRY_SECONDS))
-            .unwrap_or(now);
+            .unwrap_or(at);
         reason = Some(ReviewReason::AutoClosed);
     }
     fit_breaks(conn, now, actor, e, end)?;
@@ -131,8 +133,9 @@ fn close_running(
 /// Starts a timer for `user_id` now. A running entry is stopped first, in
 /// the same transaction: a normal stop when `actor` is the person, a stop by
 /// another ([`StopReason::Other`]) when it is someone or something else.
-/// When the new timer cannot start (an unknown project, say), nothing
-/// changes.
+/// A zone entry stopped this way records the takeover (`taken_over_by`), so
+/// its zone takes the stay back after the timer. When the new timer cannot
+/// start (an unknown project, say), nothing changes.
 pub fn start_timer(
     conn: &Connection,
     now: Timestamp,
@@ -149,9 +152,12 @@ pub fn start_timer(
         StopReason::Other
     };
     write(conn, || {
-        let stopped = match running(conn, org_id, user_id)? {
-            Some(old) => close_running(conn, now, actor, &old, why)?,
-            None => None,
+        let (stopped, zone_entry) = match running(conn, org_id, user_id)? {
+            Some(old) => (
+                close_running(conn, now, now, actor, &old, why)?,
+                old.source == Source::Zone,
+            ),
+            None => (None, false),
         };
         let input = EntryInput {
             project_id,
@@ -161,13 +167,32 @@ pub fn start_timer(
             tag_ids: Vec::new(),
         };
         let entry_id = insert(conn, now, actor, org_id, user_id, &input, Source::Timer)?;
+        if let Some(old) = stopped.filter(|_| zone_entry) {
+            record_takeover(conn, old, entry_id)?;
+        }
         Ok(StartOutcome { entry_id, stopped })
     })
+}
+
+/// Records that entry `by` took over from the zone entry `zone_entry` when it
+/// started (and stopped it): the zone takes the stay back after `by` ends.
+/// Only this record counts as a takeover; a Stop or a new end followed by
+/// another entry that starts in the same second does not.
+pub fn record_takeover(conn: &Connection, zone_entry: i64, by: i64) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE time_entries SET taken_over_by = ?2 WHERE id = ?1",
+        params![zone_entry, by],
+    )?;
+    Ok(())
 }
 
 /// Stops the person's running entry now (whatever started it) and ends its
 /// open break. Returns the stopped entry, or `None` when nothing was running
 /// or the entry had run less than a second and was dropped.
+///
+/// `why` only counts for the system: a person who stops someone else's entry
+/// is always a stop by another ([`StopReason::Other`]), so the entry is
+/// marked for its person to look at.
 pub fn stop_timer(
     conn: &Connection,
     now: Timestamp,
@@ -176,19 +201,45 @@ pub fn stop_timer(
     user_id: i64,
     why: StopReason,
 ) -> Result<Option<i64>, EntryError> {
+    stop_timer_at(conn, now, now, actor, org_id, user_id, why)
+}
+
+/// [`stop_timer`] with the end at `at` instead of now (a zone entry that
+/// started before the ticker saw it stops the running entry at its own
+/// start). `at` is held to `now` at the latest; the change is written at
+/// `now`. An entry that started in the second of `at` or later is not given
+/// an end: a timer entry is dropped, any other is refused with
+/// [`EntryError::JustStarted`] (callers that must never drop one check the
+/// start first).
+pub fn stop_timer_at(
+    conn: &Connection,
+    now: Timestamp,
+    at: Timestamp,
+    actor: Actor,
+    org_id: i64,
+    user_id: i64,
+    why: StopReason,
+) -> Result<Option<i64>, EntryError> {
     let now = whole_second(now);
+    let at = whole_second(at).min(now);
+    let why = match actor.user_id() {
+        Some(id) if id != user_id => StopReason::Other,
+        _ => why,
+    };
     write(conn, || match running(conn, org_id, user_id)? {
-        Some(e) => close_running(conn, now, actor, &e, why),
+        Some(e) => close_running(conn, now, at, actor, &e, why),
         None => Ok(None),
     })
 }
 
 /// Closes the organisation's forgotten timers: every running entry from the
-/// timer (not zones, which have their own rules) that started `max_hours` or
-/// more ago ends `max_hours` after its start and is marked for review
-/// (`auto_closed`, unless it already needs a look for another reason), by
-/// the system. Its breaks are made to fit. Returns the closed entries.
-/// `max_hours` is held to 1 to 24.
+/// timer that started `max_hours` or more ago ends `max_hours` after its
+/// start. A running zone entry that a person has taken over (`locked`, so the
+/// zone no longer ends it) ends at its zone's deadline from its start (the
+/// longest entry or local midnight; `max_hours` when the zone is gone). Each
+/// is marked for review (`auto_closed`, unless it already needs a look for
+/// another reason), by the system, with its breaks made to fit. Returns the
+/// closed entries. `max_hours` is held to 1 to 24.
 pub fn close_stale(
     conn: &Connection,
     now: Timestamp,
@@ -199,54 +250,76 @@ pub fn close_stale(
     let limit = SignedDuration::from_hours(max_hours.clamp(1, 24));
     write(conn, || {
         let mut stmt = conn.prepare(&format!(
-            "{} WHERE org_id = ?1 AND end_at IS NULL AND source = 'timer' ORDER BY id",
+            "{} WHERE org_id = ?1 AND end_at IS NULL
+                  AND (source = 'timer' OR (source = 'zone' AND locked = 1))
+                ORDER BY id",
             super::SELECT
         ))?;
         let running: Vec<Entry> = stmt
             .query_map([org_id], super::entry_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        let tz = crate::period::tz_from_name(&crate::org::timezone(conn)?);
         let mut closed = Vec::new();
         for e in running {
-            let Ok(end) = e.start.checked_add(limit) else {
-                continue;
+            let zone = match e.zone_id.filter(|_| e.source == Source::Zone) {
+                Some(id) => crate::zones::get(conn, id)?,
+                None => None,
+            };
+            let end = match zone {
+                Some(zone) => crate::zones::rules(&zone, tz.clone()).deadline(e.start),
+                None => match e.start.checked_add(limit) {
+                    Ok(end) => end,
+                    Err(_) => continue,
+                },
             };
             if end > now {
                 continue;
             }
-            let tags = tag_ids(conn, e.id)?;
-            fit_breaks(conn, now, Actor::System, &e, end)?;
-            let (status, review_reason) = flagged(&e, Some(ReviewReason::AutoClosed));
-            conn.execute(
-                "UPDATE time_entries
-                    SET end_at = ?2, status = ?3, review_reason = ?4,
-                        updated_by = NULL, updated_at = ?5
-                  WHERE id = ?1",
-                params![
-                    e.id,
-                    ts(end),
-                    status.as_str(),
-                    review_reason.map(|r| r.as_str()),
-                    ts(now)
-                ],
-            )?;
-            let after = Entry {
-                end: Some(end),
-                status,
-                review_reason,
-                updated_by: None,
-                ..e.clone()
-            };
-            audit(
-                conn,
-                now,
-                Actor::System,
-                &after,
-                "auto_close",
-                Some(&snapshot(&e, &tags)),
-                Some(&snapshot(&after, &tags)),
-            )?;
+            auto_close(conn, now, &e, end)?;
             closed.push(e.id);
         }
         Ok(closed)
     })
+}
+
+/// Ends the running entry `e` at `end`, marked `auto_closed`, by the system.
+fn auto_close(
+    conn: &Connection,
+    now: Timestamp,
+    e: &Entry,
+    end: Timestamp,
+) -> rusqlite::Result<()> {
+    let tags = tag_ids(conn, e.id)?;
+    fit_breaks(conn, now, Actor::System, e, end)?;
+    let (status, review_reason) = flagged(e, Some(ReviewReason::AutoClosed));
+    conn.execute(
+        "UPDATE time_entries
+            SET end_at = ?2, status = ?3, review_reason = ?4,
+                updated_by = NULL, updated_at = ?5
+          WHERE id = ?1",
+        params![
+            e.id,
+            ts(end),
+            status.as_str(),
+            review_reason.map(|r| r.as_str()),
+            ts(now)
+        ],
+    )?;
+    let after = Entry {
+        end: Some(end),
+        status,
+        review_reason,
+        updated_by: None,
+        ..e.clone()
+    };
+    audit(
+        conn,
+        now,
+        Actor::System,
+        &after,
+        "auto_close",
+        Some(&snapshot(e, &tags)),
+        Some(&snapshot(&after, &tags)),
+    )?;
+    Ok(())
 }

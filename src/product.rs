@@ -115,12 +115,13 @@ pub static KIT: KitConfig = KitConfig {
         manifest: "/static/site.webmanifest",
         // The top bar's list (the kit's default frame); Puffin uses the side
         // menu ([`SIDEBAR`]), which lists the same pages in sections.
-        nav: &[TODAY, ENTRIES, ABSENCES, TIMESHEET, REVIEW, SETTINGS],
+        nav: &[TODAY, ENTRIES, ABSENCES, ZONES, TIMESHEET, REVIEW, SETTINGS],
         settings_tabs: &[
             SettingsTab::GENERAL,
             crate::admin::TAB,
             crate::me::TAB,
             crate::projects::TAB,
+            crate::hooks::TAB,
             SettingsTab::USERS,
             SettingsTab::SECURITY,
         ],
@@ -181,6 +182,14 @@ pub const TIMESHEET: NavItem = NavItem {
     short_label: "timesheet.short",
     icon: "download",
 };
+/// The person's zones (`/zones`) and their Home Assistant recipes.
+pub const ZONES: NavItem = NavItem {
+    id: "zones",
+    href: "/zones",
+    label: "zones.title",
+    short_label: "zones.short",
+    icon: "globe",
+};
 /// What needs a look (`/review`); the side menu shows how many
 /// (`static/puffin-shell.js`, from `/review/count`).
 pub const REVIEW: NavItem = NavItem {
@@ -223,6 +232,7 @@ pub static SIDEBAR: Sidebar = Sidebar {
                 SidebarItem::Nav(&TODAY),
                 SidebarItem::Nav(&ENTRIES),
                 SidebarItem::Nav(&ABSENCES),
+                SidebarItem::Nav(&ZONES),
                 SidebarItem::Nav(&TIMESHEET),
                 SidebarItem::Nav(&REVIEW),
                 SidebarItem::Tab(&crate::projects::TAB),
@@ -232,6 +242,7 @@ pub static SIDEBAR: Sidebar = Sidebar {
             heading: Some("nav.settings"),
             items: &[
                 SidebarItem::Tab(&crate::me::TAB),
+                SidebarItem::Tab(&crate::hooks::TAB),
                 SidebarItem::Tab(&SettingsTab::SECURITY),
             ],
         },

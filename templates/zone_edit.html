@@ -1,0 +1,91 @@
+{% extends "kit/layout.html" %}
+{% import "kit/macros.html" as m %}
+
+{% block content %}
+<link rel="stylesheet" href="/static/puffin.css">
+{%- if form.id != 0 %}
+{% call m::page_header(title.as_str(), tr("zones.edit_sub"), "/zones", tr("zones.title")) %}
+  {{ m::link_button(form.recipe_href(), tr("zones.recipe"), "secondary", "code") }}
+  {%- if can_edit %}
+  <form method="post" action="/zones/{{ form.id }}/delete" data-confirm="{{ tr("zones.delete_q") }}" data-confirm-destructive="true">
+    {{ m::button(tr("zones.delete"), "danger", "trash") }}
+  </form>
+  {%- endif %}
+{% endcall %}
+{%- else %}
+{% call m::page_header(tr("zones.add"), tr("zones.add_sub"), "/zones", tr("zones.title")) %}{% endcall %}
+{%- endif %}
+
+{%- if !public_id.is_empty() %}
+<div class="card">
+  <p class="label">{{ tr("zones.public_id") }}</p>
+  {{ m::copy_field("zone-public-id", public_id) }}
+  <p class="help">{{ tr("zones.public_id_help") }}</p>
+</div>
+{%- endif %}
+
+<form class="form form-narrow" method="post" action="{{ form.action() }}">
+  <div class="card">
+    {%- if !form.error.is_empty() %}
+    {{ m::callout("danger", form.error) }}
+    {%- endif %}
+    {{ m::field_text("name", tr("zones.name"), form.name, "text", tr("zones.name_placeholder"), "", true, "off", form.name_error) }}
+    <div class="field">
+      <label class="label" for="f-project_id">{{ tr("zones.project") }}</label>
+      <select id="f-project_id" name="project_id" aria-describedby="f-project_id-help">
+        <option value="">{{ tr("zones.log_only") }}</option>
+        {%- for p in projects %}
+        <option value="{{ p.id }}"{% if p.selected %} selected{% endif %}>{{ p.name }}</option>
+        {%- endfor %}
+      </select>
+      <p class="help" id="f-project_id-help">{{ tr("zones.project_help") }}</p>
+    </div>
+    {{ m::field_number("enter_delay_min", tr("zones.enter_delay"), form.enter_delay_min, tr("common.min"), "0", "60", "1", tr("zones.enter_delay_help")) }}
+    {{ m::field_number("leave_grace_min", tr("zones.leave_grace"), form.leave_grace_min, tr("common.min"), "0", "120", "1", tr("zones.leave_grace_help")) }}
+    {{ m::field_number("max_open_h", tr("zones.max_open"), form.max_open_h, tr("common.hours"), "1", "24", "1", tr("zones.max_open_help")) }}
+    <input type="hidden" name="close_at_midnight" value="false">
+    {{ m::switch("close_at_midnight", tr("zones.midnight"), form.close_at_midnight, tr("zones.midnight_help")) }}
+    <input type="hidden" name="active" value="false">
+    {{ m::switch("active", tr("zones.active"), form.active, tr("zones.active_help")) }}
+  </div>
+  <div class="form-actions">
+    {{ m::link_button("/zones", tr("common.cancel"), "secondary") }}
+    {%- if can_edit %}
+    {{ m::button(tr("common.save")) }}
+    {%- endif %}
+  </div>
+</form>
+
+{%- if form.id != 0 %}
+<section aria-labelledby="events-title">
+  <h2 class="section-title" id="events-title">{{ tr("zones.events_title") }}</h2>
+  <p class="help">{{ tr("zones.events_sub") }}</p>
+  {%- if events.is_empty() %}
+  <p class="muted">{{ tr("zones.events_empty") }}</p>
+  {%- else %}
+  <div class="pf-listcard">
+    <div class="table-wrap">
+      <table class="table table-stack" id="events">
+        <thead><tr>
+          <th>{{ tr("zones.event_at") }}</th>
+          <th>{{ tr("zones.event_kind") }}</th>
+          <th>{{ tr("zones.event_outcome") }}</th>
+          <th>{{ tr("zones.event_entry") }}</th>
+        </tr></thead>
+        <tbody>
+          {%- for e in events %}
+          <tr>
+            <td class="td-primary num">{{ e.at }}</td>
+            <td data-label="{{ tr("zones.event_kind") }}">{{ e.kind }}</td>
+            <td data-label="{{ tr("zones.event_outcome") }}">{% if e.tone == "warn" %}<span class="badge pf-badge-review">{{ e.outcome }}</span>{% else %}{{ e.outcome }}{% endif %}</td>
+            <td data-label="{{ tr("zones.event_entry") }}">{% if !e.entry_href.is_empty() %}<a href="{{ e.entry_href }}">{{ e.entry_label }}</a>{% endif %}</td>
+          </tr>
+          {%- endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+  {%- endif %}
+</section>
+{%- endif %}
+{% endblock %}

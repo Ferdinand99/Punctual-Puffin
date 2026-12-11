@@ -1,0 +1,54 @@
+{% extends "kit/layout.html" %}
+{% import "kit/macros.html" as m %}
+{% import "partials/pf.html" as pf %}
+
+{% block content %}
+<link rel="stylesheet" href="/static/puffin.css">
+{{ pf::head("globe", tr("zones.title"), tr("zones.sub")) }}
+
+{%- if can_edit %}
+<div class="pf-bar">
+  <div class="pf-bar-end">{{ m::link_button("/zones/new", tr("zones.add"), "primary", "plus") }}</div>
+</div>
+{%- endif %}
+
+{%- if rows.is_empty() %}
+{%- if can_edit %}
+{{ m::empty_state("globe", tr("zones.empty_title"), tr("zones.empty_text"), "/zones/new", tr("zones.add")) }}
+{%- else %}
+{{ m::empty_state("globe", tr("zones.empty_title"), tr("zones.empty_text")) }}
+{%- endif %}
+{%- else %}
+<div class="pf-listcard">
+  <div class="table-wrap">
+    <table class="table table-stack" id="zones">
+      <thead><tr>
+        <th>{{ tr("zones.name") }}</th>
+        <th>{{ tr("zones.project") }}</th>
+        <th>{{ tr("zones.rules") }}</th>
+        <th>{{ tr("zones.public_id") }}</th>
+        <th><span class="vh">{{ tr("common.actions") }}</span></th>
+      </tr></thead>
+      <tbody>
+        {%- for r in rows %}
+        <tr>
+          <td class="td-primary"><a href="/zones/{{ r.zone.id }}">{{ r.zone.name }}</a>{% if !r.zone.active %} <span class="badge">{{ tr("common.inactive") }}</span>{% endif %}</td>
+          <td data-label="{{ tr("zones.project") }}">{% if r.project.is_empty() %}{{ tr("zones.log_only") }}{% else %}{{ r.project }}{% endif %}</td>
+          <td data-label="{{ tr("zones.rules") }}">{{ r.rules }}</td>
+          <td data-label="{{ tr("zones.public_id") }}">{{ m::copy_field(r.copy_id(), r.zone.public_id) }}</td>
+          <td class="td-actions">
+            <a class="btn btn-secondary btn-sm" href="/zones/{{ r.zone.id }}/ha">{{ m::icon("code") }}<span>{{ tr("zones.recipe") }}</span></a>
+            {%- if can_edit %}
+            <a class="btn btn-secondary btn-sm" href="/zones/{{ r.zone.id }}">{{ m::icon("pencil") }}<span>{{ tr("common.edit") }}</span></a>
+            {%- endif %}
+          </td>
+        </tr>
+        {%- endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{%- endif %}
+
+<p class="section-foot">{{ tr("zones.foot") }}</p>
+{% endblock %}
