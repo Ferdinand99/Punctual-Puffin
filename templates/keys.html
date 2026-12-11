@@ -1,0 +1,81 @@
+{% extends "kit/settings_layout.html" %}
+{% import "kit/macros.html" as m %}
+{% import "partials/pf.html" as pf %}
+
+{% block settings_content %}
+<link rel="stylesheet" href="/static/puffin.css">
+{{ pf::head("key", tr("keys.title"), tr("keys.sub")) }}
+
+{%- if let Some(f) = fresh %}
+<div class="card" id="new-key">
+  {{ m::callout("success", tr("keys.shown_once"), tr("keys.made")) }}
+  <p class="label">{{ tr("keys.the_key") }}</p>
+  {{ m::copy_field("new-key-value", f.key) }}
+  {%- if !f.secret_line.is_empty() %}
+  <p class="label">{{ tr("keys.secret_line") }}</p>
+  {{ m::copy_field("new-key-secret", f.secret_line) }}
+  <p class="help">{{ tr("keys.secret_help") }}</p>
+  {%- endif %}
+</div>
+{%- endif %}
+
+{%- if rows.is_empty() %}
+{{ m::empty_state("key", tr("keys.empty_title"), tr("keys.empty_text")) }}
+{%- else %}
+<div class="pf-listcard">
+  <div class="table-wrap">
+    <table class="table table-stack" id="keys">
+      <thead><tr>
+        <th>{{ tr("keys.label") }}</th>
+        <th>{{ tr("keys.kind") }}</th>
+        <th>{{ tr("keys.prefix") }}</th>
+        <th>{{ tr("common.created") }}</th>
+        <th>{{ tr("keys.last_used") }}</th>
+        <th><span class="vh">{{ tr("common.actions") }}</span></th>
+      </tr></thead>
+      <tbody>
+        {%- for r in rows %}
+        <tr>
+          <td class="td-primary">{% if r.key.label.is_empty() %}—{% else %}{{ r.key.label }}{% endif %}{% if !r.key.is_active() %} <span class="badge">{{ tr("keys.revoked") }}</span>{% endif %}</td>
+          <td data-label="{{ tr("keys.kind") }}">{{ r.kind_label }}</td>
+          <td data-label="{{ tr("keys.prefix") }}"><code>{{ r.key.prefix }}…</code></td>
+          <td data-label="{{ tr("common.created") }}">{{ r.created }}</td>
+          <td data-label="{{ tr("keys.last_used") }}">{{ r.last_used }}</td>
+          <td class="td-actions">
+            {%- if can_edit && r.key.is_active() %}
+            <form method="post" action="/settings/keys/{{ r.key.id }}/revoke" data-confirm="{{ tr("keys.revoke_q") }}" data-confirm-destructive="true">
+              {{ m::button(tr("keys.revoke"), "danger", "trash", "submit", "sm") }}
+            </form>
+            {%- endif %}
+          </td>
+        </tr>
+        {%- endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{%- endif %}
+
+{%- if can_edit %}
+<form class="form form-narrow" method="post" action="/settings/keys">
+  <div class="card">
+    <h2 class="card-title" id="add-key">{{ tr("keys.add") }}</h2>
+    {%- if !error.is_empty() %}
+    {{ m::callout("danger", error) }}
+    {%- endif %}
+    <div class="field">
+      <label class="label" for="f-kind">{{ tr("keys.kind") }}</label>
+      <select id="f-kind" name="kind" aria-describedby="f-kind-help">
+        <option value="zone"{% if kind == "zone" %} selected{% endif %}>{{ tr("keys.kind_zone") }}</option>
+        <option value="workout"{% if kind == "workout" %} selected{% endif %}>{{ tr("keys.kind_workout") }}</option>
+      </select>
+      <p class="help" id="f-kind-help">{{ tr("keys.kind_help") }}</p>
+    </div>
+    {{ m::field_text("label", tr("keys.label"), label_value, "text", tr("keys.label_placeholder"), tr("keys.label_help")) }}
+  </div>
+  <div class="form-actions">
+    {{ m::button(tr("keys.add"), "primary", "plus") }}
+  </div>
+</form>
+{%- endif %}
+{% endblock %}
