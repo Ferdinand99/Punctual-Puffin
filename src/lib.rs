@@ -14,6 +14,7 @@ pub mod db;
 pub mod org;
 pub mod period;
 pub mod product;
+pub mod projects;
 pub mod server;
 pub mod summary;
 
@@ -117,6 +118,7 @@ pub fn router(puffin: Puffin) -> Router {
     let protected = Router::new()
         .route("/", get(today))
         .route("/settings", get(settings_home))
+        .merge(projects::router())
         .merge(kit_pages::router())
         .route_layer(from_fn_with_state(core.clone(), guard::require_auth));
     // Programs, not browsers: the machine headers on every answer.

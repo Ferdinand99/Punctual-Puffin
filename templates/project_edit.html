@@ -1,0 +1,61 @@
+{% extends "kit/settings_layout.html" %}
+{% import "kit/macros.html" as m %}
+
+{% block settings_content %}
+<link rel="stylesheet" href="/static/puffin.css">
+{%- if form.id != 0 %}
+{% call m::page_header(form.name.as_str(), tr("projects.edit_sub"), "/settings/projects", tr("projects.title")) %}
+  {%- if form.archived %}
+  <form method="post" action="{{ form.archive_action() }}">
+    <input type="hidden" name="archived" value="false">
+    {{ m::button(tr("projects.restore"), "secondary") }}
+  </form>
+  {%- else %}
+  <form method="post" action="{{ form.archive_action() }}">
+    <input type="hidden" name="archived" value="true">
+    {{ m::button(tr("projects.archive"), "secondary") }}
+  </form>
+  {%- endif %}
+{% endcall %}
+{%- else %}
+{% call m::page_header(tr("projects.add"), tr("projects.add_sub"), "/settings/projects", tr("projects.title")) %}{% endcall %}
+{%- endif %}
+
+<form class="form form-narrow" method="post" action="{{ form.action() }}">
+  <div class="card">
+    {%- if !form.error.is_empty() %}
+    {{ m::callout("danger", form.error) }}
+    {%- endif %}
+    {{ m::field_text("name", tr("projects.name"), form.name, "text", "", "", true) }}
+    <fieldset class="field">
+      <legend class="label">{{ tr("projects.color") }}</legend>
+      <div class="pf-swatches">
+        {%- for c in colors %}
+        <label class="pf-swatch" title="{{ c.label }}">
+          <input type="radio" name="color" value="{{ c.value }}"{% if c.checked %} checked{% endif %}>
+          <span class="pf-dot pf-dot-{{ c.value }}" aria-hidden="true"></span>
+          <span class="vh">{{ c.label }}</span>
+        </label>
+        {%- endfor %}
+      </div>
+    </fieldset>
+    {%- if !clients.is_empty() %}
+    <div class="field">
+      <label class="label" for="f-client_id">{{ tr("projects.client") }}</label>
+      <select id="f-client_id" name="client_id">
+        <option value="">{{ tr("common.none") }}</option>
+        {%- for c in clients %}
+        <option value="{{ c.id }}"{% if c.selected %} selected{% endif %}>{{ c.name }}</option>
+        {%- endfor %}
+      </select>
+    </div>
+    {%- endif %}
+    <input type="hidden" name="counts_toward_target" value="false">
+    {{ m::switch("counts_toward_target", tr("projects.counts"), form.counts, tr("projects.counts_help")) }}
+  </div>
+  <div class="form-actions">
+    {{ m::link_button("/settings/projects", tr("common.cancel"), "secondary") }}
+    {{ m::button(tr("common.save")) }}
+  </div>
+</form>
+{% endblock %}

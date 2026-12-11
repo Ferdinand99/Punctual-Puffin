@@ -8,3 +8,64 @@
   --accent-text: light-dark(#c4301b, #ff6a52);
   --accent-fill: light-dark(rgba(232, 64, 42, 0.11), rgba(232, 64, 42, 0.17));
 }
+
+/* Project colours: a dot next to the name, drawn from the design system's
+   palette. The names are the fixed list in src/projects.rs. */
+.pf-dot {
+  display: inline-block;
+  flex: none;
+  width: 0.75rem;
+  height: 0.75rem;
+  border-radius: 50%;
+  background: var(--pf-dot, var(--pal-gray));
+}
+.pf-dot-slate { --pf-dot: var(--pal-gray); }
+.pf-dot-red { --pf-dot: var(--pal-red); }
+.pf-dot-orange { --pf-dot: var(--pal-orange); }
+.pf-dot-amber { --pf-dot: var(--pal-yellow); }
+.pf-dot-green { --pf-dot: var(--pal-green); }
+.pf-dot-teal { --pf-dot: var(--pal-teal); }
+.pf-dot-blue { --pf-dot: var(--pal-blue); }
+.pf-dot-violet { --pf-dot: var(--pal-indigo); }
+.pf-dot-pink { --pf-dot: var(--pal-pink); }
+
+.pf-project-name {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+}
+
+/* The colour picker: round swatches, one of them chosen. */
+.pf-swatches {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  border: 0;
+  padding: 0;
+  margin: 0;
+}
+.pf-swatch {
+  position: relative;
+  display: inline-flex;
+  cursor: pointer;
+}
+.pf-swatch input {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  margin: 0;
+  cursor: pointer;
+}
+.pf-swatch .pf-dot {
+  width: 2.25rem;
+  height: 2.25rem;
+  box-shadow: inset 0 0 0 2px var(--card);
+  outline: 2px solid transparent;
+  outline-offset: 2px;
+}
+.pf-swatch input:checked + .pf-dot {
+  outline-color: var(--text);
+}
+.pf-swatch input:focus-visible + .pf-dot {
+  outline-color: var(--brand);
+}
