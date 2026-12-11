@@ -17,17 +17,7 @@
 
 <div class="card pf-strip">
   <span class="pf-strip-title">{{ tr("entries.week_total") }}</span>
-  <span class="pf-strip-sums">
-    {%- if strip.target.is_empty() %}
-    <span class="num">{{ tr1("entries.hours", "hours", strip.worked) }}</span>
-    {%- else %}
-    <span class="num">{{ tr2("entries.of_target", "hours", strip.worked, "target", strip.target) }}</span>
-    <span class="num {{ strip.deviation_class }}">{{ strip.deviation }}</span>
-    {%- endif %}
-    {%- if !strip.other.is_empty() %}
-    <span class="num muted">{{ tr1("entries.other_work", "hours", strip.other) }}</span>
-    {%- endif %}
-  </span>
+  {% include "partials/week_strip.html" %}
 </div>
 
 {%- for day in days %}

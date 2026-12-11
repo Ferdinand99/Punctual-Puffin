@@ -3,10 +3,13 @@
 
 mod common;
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 
-use axum::http::StatusCode;
-use common::{App, Web};
+use axum::body::{Body, to_bytes};
+use axum::extract::ConnectInfo;
+use axum::http::{HeaderValue, Request, StatusCode, header};
+use common::{App, HOST, Web};
 use jiff::{SignedDuration, Timestamp};
 use punctual_puffin::audit::{Actor, Subject, for_subject};
 use punctual_puffin::clock::{Clock as _, ManualClock};
@@ -14,7 +17,7 @@ use punctual_puffin::db::{ReviewReason, Source, Status};
 use punctual_puffin::entries::breaks::{
     add_break, breaks_for, delete_break, end_break, start_break,
 };
-use punctual_puffin::entries::timer::{close_stale, start_timer, stop_timer};
+use punctual_puffin::entries::timer::{StopReason, close_stale, start_timer, stop_timer};
 use punctual_puffin::entries::{
     self, Entry, EntryError, EntryInput, get, insert, list_range, running, update,
 };
@@ -22,6 +25,7 @@ use punctual_puffin::org::{self, ORG_ID};
 use punctual_puffin::period::{BreakError, BreakSpan};
 use punctual_puffin::projects::{self, ProjectInput};
 use rusqlite::Connection;
+use tower::ServiceExt as _;
 
 fn at(s: &str) -> Timestamp {
     s.parse().unwrap()
@@ -89,6 +93,12 @@ fn manual(start: &str, end: &str) -> EntryInput {
     }
 }
 
+/// An app whose clock is Sunday 20 December 2026, after every date most
+/// tests write (a person's entry may end at the latest at the end of today).
+async fn app() -> App {
+    App::with_clock(Arc::new(ManualClock::new(at("2026-12-20T12:00:00Z")))).await
+}
+
 async fn clocked() -> (Arc<ManualClock>, App) {
     let clock = Arc::new(ManualClock::new(t0()));
     let app = App::with_clock(clock.clone()).await;
@@ -101,7 +111,7 @@ async fn clocked() -> (Arc<ManualClock>, App) {
 
 #[tokio::test]
 async fn manual_entry_with_duration() {
-    let app = App::new().await;
+    let app = app().await;
     let mut alice = Web::new(&app, "alice", "editor").await;
     let res = alice
         .post(
@@ -138,7 +148,7 @@ async fn manual_entry_with_duration() {
 
 #[tokio::test]
 async fn entry_times_are_local() {
-    let app = App::new().await;
+    let app = app().await;
     let mut alice = Web::new(&app, "alice", "editor").await;
     let res = alice
         .post(
@@ -192,7 +202,7 @@ async fn entry_times_are_local() {
 
 #[tokio::test]
 async fn end_before_start_rejected() {
-    let app = App::new().await;
+    let app = app().await;
     let mut alice = Web::new(&app, "alice", "editor").await;
     for form in [
         [("date", "2026-12-11"), ("start", "08:00"), ("end", "07:00")],
@@ -231,7 +241,7 @@ async fn end_before_start_rejected() {
 
 #[tokio::test]
 async fn longer_than_24h_rejected() {
-    let app = App::new().await;
+    let app = app().await;
     let mut alice = Web::new(&app, "alice", "editor").await;
     for form in [
         vec![
@@ -267,7 +277,7 @@ async fn longer_than_24h_rejected() {
 
 #[tokio::test]
 async fn quick_start_pinned_project() {
-    let app = App::new().await;
+    let app = app().await;
     let mut alice = Web::new(&app, "alice", "editor").await;
     let alice_id = uid(&app, "alice").await;
     let home = project(&app, "Hjemmearbeid").await;
@@ -318,7 +328,7 @@ async fn quick_start_pinned_project() {
 }
 
 #[tokio::test]
-async fn second_timer_stops_first_and_flags() {
+async fn second_timer_stops_the_first() {
     let (clock, app) = clocked().await;
     let mut alice = Web::new(&app, "alice", "editor").await;
     let a = project(&app, "Praksis").await;
@@ -331,11 +341,12 @@ async fn second_timer_stops_first_and_flags() {
     alice
         .post("/timer/start", &[("project_id", &b.to_string())])
         .await;
+    // The person switched timers: a normal stop (ruling R-b).
     let first = entry(&app, first.id).await.unwrap();
     assert_eq!(first.end, Some(at("2026-12-11T10:00:00Z")));
-    assert_eq!(first.status, Status::NeedsReview);
-    assert_eq!(first.review_reason, Some(ReviewReason::StoppedByOther));
-    assert!(first.locked);
+    assert_eq!(first.status, Status::Ok);
+    assert_eq!(first.review_reason, None);
+    assert!(!first.locked);
     let second = last_entry(&app).await;
     assert_eq!(second.project_id, Some(b));
     assert_eq!(second.end, None);
@@ -418,7 +429,7 @@ async fn forgotten_timer_closed_after_12h() {
 
 #[tokio::test]
 async fn break_reduces_net() {
-    let app = App::new().await;
+    let app = app().await;
     let mut alice = Web::new(&app, "alice", "editor").await;
     alice
         .post(
@@ -461,7 +472,7 @@ async fn break_reduces_net() {
 
 #[tokio::test]
 async fn human_edit_locks_automatic_entry() {
-    let app = App::new().await;
+    let app = app().await;
     let mut alice = Web::new(&app, "alice", "editor").await;
     let alice_id = uid(&app, "alice").await;
     app.exec(format!(
@@ -522,7 +533,7 @@ async fn human_edit_locks_automatic_entry() {
 
 #[tokio::test]
 async fn cannot_see_or_edit_others() {
-    let app = App::new().await;
+    let app = app().await;
     let mut alice = Web::new(&app, "alice", "editor").await;
     let mut bob = Web::new(&app, "bob", "admin").await;
     alice
@@ -579,7 +590,7 @@ async fn cannot_see_or_edit_others() {
 
 #[tokio::test]
 async fn delete_is_audited() {
-    let app = App::new().await;
+    let app = app().await;
     let mut alice = Web::new(&app, "alice", "editor").await;
     alice
         .post(
@@ -652,9 +663,10 @@ async fn stop_in_the_same_second_drops_the_entry() {
     })
     .await;
     assert_eq!(outcome.stopped, None);
-    // The first one is gone (SQLite may give the new one the same id).
+    assert!(entry(&app, first).await.is_none());
+    assert_ne!(outcome.entry_id, first);
     let log = db(&app, move |c| for_subject(c, Subject::Entry(first))).await;
-    assert!(log.iter().any(|r| r.action == "discard"), "{log:?}");
+    assert_eq!(log.last().unwrap().action, "discard");
     let left = entry(&app, outcome.entry_id).await.unwrap();
     assert_eq!((left.start, left.end), (at("2026-12-11T09:00:00Z"), None));
     assert_eq!(app.count("SELECT COUNT(*) FROM time_entries").await, 1);
@@ -688,7 +700,7 @@ async fn a_break_ended_in_the_same_second_is_dropped() {
 
 #[tokio::test]
 async fn the_model_refuses_entries_without_length() {
-    let app = App::new().await;
+    let app = app().await;
     Web::new(&app, "alice", "editor").await;
     let alice = uid(&app, "alice").await;
     let (zero, update_zero) = db(&app, move |c| {
@@ -735,7 +747,7 @@ async fn the_model_refuses_entries_without_length() {
 
 #[tokio::test]
 async fn another_organisations_entry_is_not_found() {
-    let app = App::new().await;
+    let app = app().await;
     let mut alice = Web::new(&app, "alice", "editor").await;
     let alice_id = uid(&app, "alice").await;
     app.exec(format!(
@@ -794,7 +806,7 @@ async fn another_organisations_entry_is_not_found() {
 
 #[tokio::test]
 async fn breaks_must_fit_the_entry() {
-    let app = App::new().await;
+    let app = app().await;
     let mut alice = Web::new(&app, "alice", "editor").await;
     alice
         .post(
@@ -867,7 +879,7 @@ async fn breaks_must_fit_the_entry() {
 
 #[tokio::test]
 async fn break_model_start_end_and_delete() {
-    let app = App::new().await;
+    let app = app().await;
     Web::new(&app, "alice", "editor").await;
     let alice = uid(&app, "alice").await;
     let actor = Actor::User(alice);
@@ -906,6 +918,7 @@ async fn break_model_start_end_and_delete() {
             actor,
             ORG_ID,
             alice,
+            StopReason::Person,
         )
         .unwrap();
         Ok((
@@ -939,7 +952,7 @@ async fn break_model_start_end_and_delete() {
 
 #[tokio::test]
 async fn deleting_a_workout_entry_dismisses_the_workout() {
-    let app = App::new().await;
+    let app = app().await;
     let mut alice = Web::new(&app, "alice", "editor").await;
     let alice_id = uid(&app, "alice").await;
     app.exec(format!(
@@ -998,17 +1011,27 @@ async fn the_week_page_sums_days_and_the_target() {
         .await;
     let week = alice.get("/entries").await;
     assert_eq!(week.status, StatusCode::OK, "{}", week.body);
-    assert!(week.body.contains("Week 50"), "{}", week.body);
+    assert!(week.body.contains("Week 50, 2026"), "{}", week.body);
     // Monday 7,50; Tuesday 4,00 + 3,50 = 7,50; the week 15,00 of 37,50.
-    assert!(week.body.contains("15,00 of 37,50 h"), "{}", week.body);
+    assert!(
+        week.body.contains("counts 15,00 of 37,50 h"),
+        "{}",
+        week.body
+    );
     assert!(week.body.contains("\u{2212}22,50"), "{}", week.body);
-    assert!(week.body.contains("Other work: 1,00 h"), "{}", week.body);
+    // All hours, the one without a project included.
+    assert!(week.body.contains("16,00 h logged"), "{}", week.body);
     assert!(week.body.contains("No project"), "{}", week.body);
     assert!(week.body.contains("/entries?week=2026-W49"));
     assert!(week.body.contains("/entries?week=2026-W51"));
     // Today shows the week strip too.
     let today = alice.get("/").await;
-    assert!(today.body.contains("15,00 of 37,50 h"), "{}", today.body);
+    assert!(
+        today.body.contains("counts 15,00 of 37,50 h"),
+        "{}",
+        today.body
+    );
+    assert!(today.body.contains("16,00 h logged"), "{}", today.body);
     // A week with a public holiday: Christmas, 2026-W52.
     let christmas = alice.get("/entries?week=2026-W52").await;
     assert!(
@@ -1028,7 +1051,7 @@ async fn the_week_page_sums_days_and_the_target() {
 
 #[tokio::test]
 async fn archived_projects_leave_new_entries_but_stay_on_old_ones() {
-    let app = App::new().await;
+    let app = app().await;
     let mut alice = Web::new(&app, "alice", "editor").await;
     let old = project(&app, "Kurs").await;
     alice
@@ -1104,7 +1127,7 @@ async fn archived_projects_leave_new_entries_but_stay_on_old_ones() {
 
 #[tokio::test]
 async fn saving_without_changes_writes_no_audit_row() {
-    let app = App::new().await;
+    let app = app().await;
     let mut alice = Web::new(&app, "alice", "editor").await;
     alice
         .post(
@@ -1140,7 +1163,7 @@ async fn saving_without_changes_writes_no_audit_row() {
 async fn an_untouched_time_in_the_repeated_autumn_hour_is_kept() {
     // 25 October 2026: 02:00 to 03:00 happens twice in Oslo. The entry ends
     // at the second 02:30 (01:30 UTC); the form shows only "02:30".
-    let app = App::new().await;
+    let app = app().await;
     let mut alice = Web::new(&app, "alice", "editor").await;
     let alice_id = uid(&app, "alice").await;
     app.exec(format!(
@@ -1246,7 +1269,7 @@ async fn pages_render_in_both_languages() {
 
 #[tokio::test]
 async fn signed_out_people_go_to_login() {
-    let app = App::new().await;
+    let app = app().await;
     Web::new(&app, "alice", "editor").await;
     let mut anon = Web::anonymous(&app);
     for path in ["/", "/entries", "/entries/new", "/entries/1"] {
@@ -1257,4 +1280,480 @@ async fn signed_out_people_go_to_login() {
     let res = anon.post("/timer/start", &[]).await;
     assert_ne!(res.status, StatusCode::OK);
     assert_eq!(app.count("SELECT COUNT(*) FROM time_entries").await, 0);
+}
+
+// ---------------------------------------------------------------------------
+// Fix round 1
+// ---------------------------------------------------------------------------
+
+/// A form post with `cookie`, from `origin` (none: no Origin header), that
+/// can run on many tasks at once. Its status.
+async fn raw_post(app: &App, cookie: &str, path: &str, origin: Option<&str>) -> StatusCode {
+    let mut req = Request::post(path)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header(header::HOST, HOST)
+        .header(header::COOKIE, HeaderValue::from_str(cookie).unwrap());
+    if let Some(o) = origin {
+        req = req.header(header::ORIGIN, o);
+    }
+    let mut req = req.body(Body::from("")).unwrap();
+    let peer: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+    req.extensions_mut().insert(ConnectInfo(peer));
+    let res = app.router.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let _ = to_bytes(res.into_body(), usize::MAX).await;
+    status
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_double_tap_on_start_and_stop_never_fails() {
+    let app = Arc::new(app().await);
+    let alice = Web::new(&app, "alice", "editor").await;
+    let cookie = alice.cookie_header();
+    let origin = format!("http://{HOST}");
+    for _ in 0..30 {
+        let (a1, a2) = (app.clone(), app.clone());
+        let (c1, c2) = (cookie.clone(), cookie.clone());
+        let (o1, o2) = (origin.clone(), origin.clone());
+        let start =
+            tokio::spawn(async move { raw_post(&a1, &c1, "/timer/start", Some(&o1)).await });
+        let stop = tokio::spawn(async move { raw_post(&a2, &c2, "/timer/stop", Some(&o2)).await });
+        assert_eq!(start.await.unwrap(), StatusCode::SEE_OTHER);
+        assert_eq!(stop.await.unwrap(), StatusCode::SEE_OTHER);
+    }
+    // Many starts at once: all answered, one timer running.
+    let mut taps = Vec::new();
+    for _ in 0..20 {
+        let (a, c, o) = (app.clone(), cookie.clone(), origin.clone());
+        taps.push(tokio::spawn(async move {
+            raw_post(&a, &c, "/timer/start", Some(&o)).await
+        }));
+    }
+    for tap in taps {
+        assert_eq!(tap.await.unwrap(), StatusCode::SEE_OTHER);
+    }
+    assert_eq!(
+        app.count("SELECT COUNT(*) FROM time_entries WHERE end_at IS NULL")
+            .await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn entries_routes_refuse_cross_site_posts() {
+    let app = app().await;
+    let alice = Web::new(&app, "alice", "editor").await;
+    let cookie = alice.cookie_header();
+    for path in [
+        "/timer/start",
+        "/timer/stop",
+        "/timer/break",
+        "/entries/new",
+        "/entries/1",
+        "/entries/1/delete",
+        "/entries/1/breaks",
+        "/entries/1/breaks/1/delete",
+    ] {
+        let cross = raw_post(&app, &cookie, path, Some("https://evil.example")).await;
+        let none = raw_post(&app, &cookie, path, None).await;
+        assert_eq!(cross, StatusCode::FORBIDDEN, "{path}");
+        assert_eq!(none, StatusCode::FORBIDDEN, "{path}");
+    }
+    assert_eq!(app.count("SELECT COUNT(*) FROM time_entries").await, 0);
+}
+
+#[tokio::test]
+async fn ids_are_never_given_again() {
+    let app = app().await;
+    let mut alice = Web::new(&app, "alice", "editor").await;
+    let form = [("date", "2026-12-11"), ("start", "08:00"), ("end", "09:00")];
+    alice.post("/entries/new", &form).await;
+    let first = last_entry(&app).await.id;
+    alice.post(&format!("/entries/{first}/delete"), &[]).await;
+    alice.post("/entries/new", &form).await;
+    let second = last_entry(&app).await.id;
+    assert_ne!(first, second);
+    assert!(second > first);
+}
+
+#[tokio::test]
+async fn a_stop_by_another_flags_the_entry() {
+    let (clock, app) = clocked().await;
+    let mut alice = Web::new(&app, "alice", "editor").await;
+    let alice_id = uid(&app, "alice").await;
+    alice.post("/timer/start", &[]).await;
+    let id = last_entry(&app).await.id;
+    clock.advance(SignedDuration::from_hours(1));
+    let now = clock.now();
+    db(&app, move |c| {
+        stop_timer(c, now, Actor::System, ORG_ID, alice_id, StopReason::Other).unwrap();
+        Ok(())
+    })
+    .await;
+    let e = entry(&app, id).await.unwrap();
+    assert_eq!(e.end, Some(at("2026-12-11T10:00:00Z")));
+    assert_eq!(e.status, Status::NeedsReview);
+    assert_eq!(e.review_reason, Some(ReviewReason::StoppedByOther));
+    assert!(e.locked);
+    // A timer started for the person by someone else stops the running one
+    // the same way.
+    alice.post("/timer/start", &[]).await;
+    let mine = last_entry(&app).await.id;
+    clock.advance(SignedDuration::from_hours(1));
+    let now = clock.now();
+    db(&app, move |c| {
+        start_timer(c, now, Actor::System, ORG_ID, alice_id, None, "").unwrap();
+        Ok(())
+    })
+    .await;
+    let e = entry(&app, mine).await.unwrap();
+    assert_eq!(e.review_reason, Some(ReviewReason::StoppedByOther));
+}
+
+#[tokio::test]
+async fn giving_a_running_entry_an_end_closes_its_break() {
+    let clock = Arc::new(ManualClock::new(at("2026-12-11T07:00:00Z")));
+    let app = App::with_clock(clock.clone()).await;
+    let mut alice = Web::new(&app, "alice", "editor").await;
+    alice.post("/timer/start", &[]).await;
+    let id = last_entry(&app).await.id;
+    // Pause at 12:00 in Oslo, then forget everything until 18:00.
+    clock.set(at("2026-12-11T11:00:00Z"));
+    alice.post("/timer/break", &[]).await;
+    clock.set(at("2026-12-11T17:00:00Z"));
+    let res = alice
+        .post(
+            &format!("/entries/{id}"),
+            &[("date", "2026-12-11"), ("start", "08:00"), ("end", "12:30")],
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    let breaks = db(&app, move |c| breaks_for(c, ORG_ID, id)).await;
+    assert_eq!(breaks.len(), 1);
+    assert_eq!(breaks[0].end, Some(at("2026-12-11T11:30:00Z")));
+    let log = db(&app, move |c| for_subject(c, Subject::Break(breaks[0].id))).await;
+    assert_eq!(log.last().unwrap().action, "end");
+    // Moving the end later does not make the break longer.
+    alice
+        .post(
+            &format!("/entries/{id}"),
+            &[("date", "2026-12-11"), ("start", "08:00"), ("end", "16:00")],
+        )
+        .await;
+    let breaks = db(&app, move |c| breaks_for(c, ORG_ID, id)).await;
+    assert_eq!(breaks[0].end, Some(at("2026-12-11T11:30:00Z")));
+    let edit = alice.get(&format!("/entries/{id}")).await;
+    // 8 hours minus the half-hour break.
+    assert!(edit.body.contains("7,50"), "{}", edit.body);
+    // An open break that starts at or after the new end goes.
+    alice.post("/timer/start", &[]).await;
+    let run = last_entry(&app).await.id;
+    clock.set(at("2026-12-11T17:30:00Z"));
+    alice.post("/timer/break", &[]).await;
+    let res = alice
+        .post(
+            &format!("/entries/{run}"),
+            &[("date", "2026-12-11"), ("start", "18:00"), ("end", "18:20")],
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    assert!(
+        db(&app, move |c| breaks_for(c, ORG_ID, run))
+            .await
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn changing_only_the_date_moves_the_entry() {
+    let app = app().await;
+    let mut alice = Web::new(&app, "alice", "editor").await;
+    alice
+        .post(
+            "/entries/new",
+            &[("date", "2026-12-07"), ("start", "08:00"), ("end", "16:00")],
+        )
+        .await;
+    let id = last_entry(&app).await.id;
+    let edit = alice.get(&format!("/entries/{id}")).await;
+    // The end date stays empty for an entry within one day.
+    assert!(
+        edit.body
+            .contains(r#"name="end_date" type="date" value="""#),
+        "{}",
+        edit.body
+    );
+    for (date, start, end) in [
+        ("2026-12-08", "2026-12-08T07:00:00Z", "2026-12-08T15:00:00Z"),
+        ("2026-12-06", "2026-12-06T07:00:00Z", "2026-12-06T15:00:00Z"),
+    ] {
+        let res = alice
+            .post(
+                &format!("/entries/{id}"),
+                &[
+                    ("date", date),
+                    ("start", "08:00"),
+                    ("end_date", ""),
+                    ("end", "16:00"),
+                ],
+            )
+            .await;
+        assert_eq!(res.status, StatusCode::SEE_OTHER, "{date}: {}", res.body);
+        let e = entry(&app, id).await.unwrap();
+        assert_eq!((e.start, e.end), (at(start), Some(at(end))), "{date}");
+    }
+    // An entry across midnight shows its end date.
+    alice
+        .post(
+            "/entries/new",
+            &[
+                ("date", "2026-12-09"),
+                ("start", "22:00"),
+                ("end_date", "2026-12-10"),
+                ("end", "02:00"),
+            ],
+        )
+        .await;
+    let night = last_entry(&app).await.id;
+    let edit = alice.get(&format!("/entries/{night}")).await;
+    assert!(edit.body.contains(r#"value="2026-12-10""#), "{}", edit.body);
+}
+
+#[tokio::test]
+async fn a_break_after_midnight_on_a_running_timer() {
+    // 22:00 in Oslo; the break is at 00:15 to 00:45 the next day.
+    let clock = Arc::new(ManualClock::new(at("2026-12-11T21:00:00Z")));
+    let app = App::with_clock(clock.clone()).await;
+    let mut alice = Web::new(&app, "alice", "editor").await;
+    alice.post("/timer/start", &[]).await;
+    let id = last_entry(&app).await.id;
+    clock.set(at("2026-12-12T00:00:00Z"));
+    let res = alice
+        .post(
+            &format!("/entries/{id}/breaks"),
+            &[("start", "00:15"), ("end", "00:45")],
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    let breaks = db(&app, move |c| breaks_for(c, ORG_ID, id)).await;
+    assert_eq!(breaks[0].start, Some(at("2026-12-11T23:15:00Z")));
+}
+
+#[tokio::test]
+async fn the_limit_makes_late_breaks_fit() {
+    let (clock, app) = clocked().await;
+    let mut alice = Web::new(&app, "alice", "editor").await;
+    let alice_id = uid(&app, "alice").await;
+    alice.post("/timer/start", &[]).await;
+    let id = last_entry(&app).await.id;
+    let hour = |h: i64| t0().checked_add(SignedDuration::from_hours(h)).unwrap();
+    clock.set(hour(30));
+    let now = clock.now();
+    db(&app, move |c| {
+        let actor = Actor::User(alice_id);
+        add_break(
+            c,
+            now,
+            actor,
+            ORG_ID,
+            id,
+            BreakSpan::Range(hour(1), hour(2)),
+        )
+        .unwrap();
+        add_break(
+            c,
+            now,
+            actor,
+            ORG_ID,
+            id,
+            BreakSpan::Range(hour(23), hour(25)),
+        )
+        .unwrap();
+        add_break(
+            c,
+            now,
+            actor,
+            ORG_ID,
+            id,
+            BreakSpan::Range(hour(26), hour(27)),
+        )
+        .unwrap();
+        Ok(())
+    })
+    .await;
+    alice.post("/timer/stop", &[]).await;
+    let e = entry(&app, id).await.unwrap();
+    assert_eq!(e.end, Some(hour(24)));
+    assert_eq!(e.review_reason, Some(ReviewReason::AutoClosed));
+    let breaks = db(&app, move |c| breaks_for(c, ORG_ID, id)).await;
+    // The late break is gone and the one across the limit ends at it.
+    assert_eq!(breaks.len(), 2);
+    assert_eq!(breaks[1].end, Some(hour(24)));
+    let views = db(&app, move |c| {
+        list_range(c, ORG_ID, alice_id, hour(-1), hour(48), hour(30))
+    })
+    .await;
+    assert_eq!(views[0].net_s, 22 * 3600);
+
+    // close_stale shrinks a break of minutes that no longer fits.
+    alice.post("/timer/start", &[]).await;
+    let run = last_entry(&app).await.id;
+    let start = clock.now();
+    let at_h = move |h: i64| start.checked_add(SignedDuration::from_hours(h)).unwrap();
+    db(&app, move |c| {
+        let actor = Actor::User(alice_id);
+        add_break(
+            c,
+            at_h(20),
+            actor,
+            ORG_ID,
+            run,
+            BreakSpan::Range(at_h(1), at_h(2)),
+        )
+        .unwrap();
+        add_break(c, at_h(20), actor, ORG_ID, run, BreakSpan::Minutes(700)).unwrap();
+        Ok(())
+    })
+    .await;
+    let closed = db(&app, move |c| close_stale(c, at_h(20), ORG_ID, 12)).await;
+    assert_eq!(closed, [run]);
+    let breaks = db(&app, move |c| breaks_for(c, ORG_ID, run)).await;
+    assert_eq!(
+        breaks.iter().filter_map(|b| b.minutes).collect::<Vec<_>>(),
+        [660]
+    );
+}
+
+#[tokio::test]
+async fn a_typed_entry_ends_today_at_the_latest() {
+    let (_clock, app) = clocked().await;
+    let mut alice = Web::new(&app, "alice", "editor").await;
+    // Later today is fine.
+    let res = alice
+        .post(
+            "/entries/new",
+            &[("date", "2026-12-11"), ("start", "20:00"), ("end", "23:59")],
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    for form in [
+        [("date", "2030-01-07"), ("start", "08:00"), ("end", "16:00")],
+        [("date", "2026-12-12"), ("start", "08:00"), ("end", "09:00")],
+    ] {
+        let res = alice.post("/entries/new", &form).await;
+        assert_eq!(res.status, StatusCode::UNPROCESSABLE_ENTITY, "{form:?}");
+        assert!(res.body.contains("at the end of today"), "{}", res.body);
+    }
+    assert_eq!(app.count("SELECT COUNT(*) FROM time_entries").await, 1);
+}
+
+#[tokio::test]
+async fn an_automatic_entry_is_never_dropped_in_its_first_second() {
+    let (clock, app) = clocked().await;
+    let mut alice = Web::new(&app, "alice", "editor").await;
+    let alice_id = uid(&app, "alice").await;
+    app.exec(format!(
+        "INSERT INTO time_entries (org_id, user_id, start_at, source)
+         VALUES (1, {alice_id}, '2026-12-11T09:00:00Z', 'zone')"
+    ))
+    .await;
+    let id = last_entry(&app).await.id;
+    clock.set(at("2026-12-11T09:00:00.700Z"));
+    let res = alice.post("/timer/stop", &[]).await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    let e = entry(&app, id).await.unwrap();
+    assert_eq!((e.end, e.locked), (None, false));
+    // Starting a timer in that second changes nothing either.
+    alice.post("/timer/start", &[]).await;
+    assert_eq!(app.count("SELECT COUNT(*) FROM time_entries").await, 1);
+    assert_eq!(entry(&app, id).await.unwrap().end, None);
+    // A second later it stops.
+    clock.set(at("2026-12-11T09:00:01Z"));
+    alice.post("/timer/stop", &[]).await;
+    assert_eq!(
+        entry(&app, id).await.unwrap().end,
+        Some(at("2026-12-11T09:00:01Z"))
+    );
+}
+
+#[tokio::test]
+async fn close_stale_keeps_an_earlier_reason() {
+    let (clock, app) = clocked().await;
+    let mut alice = Web::new(&app, "alice", "editor").await;
+    alice.post("/timer/start", &[]).await;
+    let id = last_entry(&app).await.id;
+    app.exec(format!(
+        "UPDATE time_entries SET status = 'needs_review', review_reason = 'late_event'
+          WHERE id = {id}"
+    ))
+    .await;
+    clock.advance(SignedDuration::from_hours(13));
+    let now = clock.now();
+    db(&app, move |c| close_stale(c, now, ORG_ID, 12)).await;
+    let e = entry(&app, id).await.unwrap();
+    assert_eq!(e.end, Some(at("2026-12-11T21:00:00Z")));
+    assert_eq!(e.review_reason, Some(ReviewReason::LateEvent));
+}
+
+#[tokio::test]
+async fn a_timer_across_the_clock_change_counts_real_time() {
+    // 25 October 2026: 02:30 summer time (00:30 UTC) to 03:30 winter time
+    // (02:30 UTC) is two hours, though the clock shows one.
+    let clock = Arc::new(ManualClock::new(at("2026-10-25T00:30:00Z")));
+    let app = App::with_clock(clock.clone()).await;
+    let mut alice = Web::new(&app, "alice", "editor").await;
+    alice.post("/timer/start", &[]).await;
+    let id = last_entry(&app).await.id;
+    clock.set(at("2026-10-25T02:30:00Z"));
+    alice.post("/timer/stop", &[]).await;
+    let week = alice.get("/entries?week=2026-W43").await;
+    assert!(week.body.contains("02:30\u{2013}03:30"), "{}", week.body);
+    assert!(week.body.contains("2,00"), "{}", week.body);
+    let e = entry(&app, id).await.unwrap();
+    assert_eq!(e.end, Some(at("2026-10-25T02:30:00Z")));
+    // A forgotten timer from 22:00 summer time closes 12 real hours later,
+    // at 09:00 winter time.
+    clock.set(at("2026-10-24T20:00:00Z"));
+    alice.post("/timer/start", &[]).await;
+    let night = last_entry(&app).await.id;
+    let closed = db(&app, |c| {
+        close_stale(c, at("2026-10-25T09:00:00Z"), ORG_ID, 12)
+    })
+    .await;
+    assert_eq!(closed, [night]);
+    assert_eq!(
+        entry(&app, night).await.unwrap().end,
+        Some(at("2026-10-25T08:00:00Z"))
+    );
+}
+
+#[tokio::test]
+async fn weeks_cross_the_year() {
+    let clock = Arc::new(ManualClock::new(at("2027-01-10T12:00:00Z")));
+    let app = App::with_clock(clock).await;
+    let mut alice = Web::new(&app, "alice", "editor").await;
+    alice
+        .post(
+            "/entries/new",
+            &[("date", "2027-01-01"), ("start", "08:00"), ("end", "09:00")],
+        )
+        .await;
+    alice
+        .post(
+            "/entries/new",
+            &[("date", "2027-01-04"), ("start", "08:00"), ("end", "10:00")],
+        )
+        .await;
+    // 1 January 2027 is a Friday in week 53 of 2026.
+    let w53 = alice.get("/entries?week=2026-W53").await.body;
+    assert!(w53.contains("Week 53, 2026"), "{w53}");
+    assert!(w53.contains("1,00"), "{w53}");
+    assert!(w53.contains("/entries?week=2027-W01"), "{w53}");
+    let w01 = alice.get("/entries?week=2027-W01").await.body;
+    assert!(w01.contains("Week 1, 2027"), "{w01}");
+    assert!(w01.contains("2,00"), "{w01}");
+    assert!(w01.contains("/entries?week=2026-W53"), "{w01}");
+    // 2027 has no week 53: this week instead.
+    let none = alice.get("/entries?week=2027-W53").await.body;
+    assert!(none.contains("Week 1, 2027"), "{none}");
 }

@@ -9,9 +9,9 @@ use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::{Value, json};
 
-use super::{Entry, EntryError, atomically, check_breaks, get, opt_ts_col, whole_second};
+use super::{Entry, EntryError, check_breaks, get, opt_ts_col, whole_second};
 use crate::audit::{Actor, Subject, record_at};
-use crate::db::ts;
+use crate::db::{ts, write};
 use crate::period::{BreakError, BreakSpan};
 
 /// A break.
@@ -131,7 +131,7 @@ pub fn add_break(
     span: BreakSpan,
 ) -> Result<i64, EntryError> {
     let now = whole_second(now);
-    atomically(conn, "puffin_break_add", || {
+    write(conn, || {
         let e = get(conn, org_id, entry_id)?.ok_or(EntryError::NotFound)?;
         let new = match span {
             BreakSpan::Range(a, b) => Break {
@@ -179,7 +179,7 @@ pub fn start_break(
     entry_id: i64,
 ) -> Result<i64, EntryError> {
     let now = whole_second(now);
-    atomically(conn, "puffin_break_start", || {
+    write(conn, || {
         let e = get(conn, org_id, entry_id)?.ok_or(EntryError::NotFound)?;
         if e.end.is_some() {
             return Err(EntryError::NotRunning);
@@ -222,7 +222,7 @@ pub fn end_break(
     entry_id: i64,
 ) -> Result<Option<i64>, EntryError> {
     let now = whole_second(now);
-    atomically(conn, "puffin_break_end", || {
+    write(conn, || {
         let e = get(conn, org_id, entry_id)?.ok_or(EntryError::NotFound)?;
         let Some(open) = breaks_for(conn, org_id, entry_id)?
             .into_iter()
@@ -259,7 +259,7 @@ pub fn delete_break(
     break_id: i64,
 ) -> Result<(), EntryError> {
     let now = whole_second(now);
-    atomically(conn, "puffin_break_delete", || {
+    write(conn, || {
         let e = get(conn, org_id, entry_id)?.ok_or(EntryError::NotFound)?;
         let before = get_break(conn, org_id, entry_id, break_id)?.ok_or(EntryError::NotFound)?;
         conn.execute("DELETE FROM breaks WHERE id = ?1", [break_id])?;
@@ -269,23 +269,101 @@ pub fn delete_break(
     })
 }
 
-/// Ends the entry's open break at `end` (used when the entry stops). A break
-/// that starts at or after `end` is dropped, so no break is ever zero long.
-pub(crate) fn close_open_break(
+/// Ends the entry's open break at `end`, when the entry gets its end (a
+/// stop, or an end typed on the form). A break that starts at or after `end`
+/// is dropped, so no break is ever zero long. Each change is in the audit log.
+pub(crate) fn end_open_break(
     conn: &Connection,
-    entry_id: i64,
+    now: Timestamp,
+    actor: Actor,
+    e: &Entry,
     end: Timestamp,
 ) -> rusqlite::Result<()> {
-    let end = ts(end);
-    conn.execute(
-        "DELETE FROM breaks
-          WHERE entry_id = ?1 AND start_at IS NOT NULL AND end_at IS NULL AND start_at >= ?2",
-        params![entry_id, end],
-    )?;
-    conn.execute(
-        "UPDATE breaks SET end_at = ?2
-          WHERE entry_id = ?1 AND start_at IS NOT NULL AND end_at IS NULL",
-        params![entry_id, end],
-    )?;
+    for b in breaks_for(conn, e.org_id, e.id)? {
+        if !b.is_open() {
+            continue;
+        }
+        if b.start.is_some_and(|s| s >= end) {
+            conn.execute("DELETE FROM breaks WHERE id = ?1", [b.id])?;
+            audit(conn, now, actor, e, "discard", Some(&b), None)?;
+        } else {
+            conn.execute(
+                "UPDATE breaks SET end_at = ?2 WHERE id = ?1",
+                params![b.id, ts(end)],
+            )?;
+            let ended = Break {
+                end: Some(end),
+                ..b.clone()
+            };
+            audit(conn, now, actor, e, "end", Some(&b), Some(&ended))?;
+        }
+    }
+    Ok(())
+}
+
+/// Makes the breaks fit an entry that automation (or the 24-hour limit) has
+/// just ended at `end`, earlier than some breaks reach: the open break ends
+/// at `end`, a clock break that starts at or after `end` is dropped, one that
+/// runs past it ends at it, and breaks of minutes shrink (or go) so that all
+/// breaks together are at most as long as the entry. Each change is in the
+/// audit log.
+pub(crate) fn fit_breaks(
+    conn: &Connection,
+    now: Timestamp,
+    actor: Actor,
+    e: &Entry,
+    end: Timestamp,
+) -> rusqlite::Result<()> {
+    end_open_break(conn, now, actor, e, end)?;
+    let length = end.as_second() - e.start.as_second();
+    let mut used: i64 = 0;
+    let breaks = breaks_for(conn, e.org_id, e.id)?;
+    // Clock breaks first: they are where they are.
+    for b in breaks.iter().filter(|b| b.minutes.is_none()) {
+        let (Some(start), Some(stop)) = (b.start, b.end) else {
+            continue;
+        };
+        if start >= end {
+            conn.execute("DELETE FROM breaks WHERE id = ?1", [b.id])?;
+            audit(conn, now, actor, e, "discard", Some(b), None)?;
+            continue;
+        }
+        let stop = if stop > end {
+            conn.execute(
+                "UPDATE breaks SET end_at = ?2 WHERE id = ?1",
+                params![b.id, ts(end)],
+            )?;
+            let clipped = Break {
+                end: Some(end),
+                ..b.clone()
+            };
+            audit(conn, now, actor, e, "update", Some(b), Some(&clipped))?;
+            end
+        } else {
+            stop
+        };
+        used = used.saturating_add(stop.as_second() - start.as_second());
+    }
+    for b in breaks.iter().filter(|b| b.minutes.is_some()) {
+        let minutes = b.minutes.unwrap_or(0);
+        let room = (length - used).max(0) / 60;
+        if minutes <= room {
+            used = used.saturating_add(minutes.saturating_mul(60));
+        } else if room > 0 {
+            conn.execute(
+                "UPDATE breaks SET minutes = ?2 WHERE id = ?1",
+                params![b.id, room],
+            )?;
+            let shrunk = Break {
+                minutes: Some(room),
+                ..b.clone()
+            };
+            audit(conn, now, actor, e, "update", Some(b), Some(&shrunk))?;
+            used = used.saturating_add(room * 60);
+        } else {
+            conn.execute("DELETE FROM breaks WHERE id = ?1", [b.id])?;
+            audit(conn, now, actor, e, "discard", Some(b), None)?;
+        }
+    }
     Ok(())
 }

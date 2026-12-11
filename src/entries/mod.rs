@@ -24,7 +24,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::{Value, json};
 
 use crate::audit::{Actor, Subject, record_at};
-use crate::db::{ReviewReason, Source, Status, parse_ts_at, ts};
+use crate::db::{ReviewReason, Source, Status, parse_ts_at, ts, write};
 use crate::period::{self, BreakError, BreakSpan};
 use crate::projects::{self, Project};
 
@@ -103,6 +103,11 @@ pub enum EntryError {
     StartInFuture,
     /// A break can only be started or ended on a running entry.
     NotRunning,
+    /// An automatic entry that started this very second cannot be stopped
+    /// yet (it would have no length, and only timer entries are dropped).
+    JustStarted,
+    /// A person's entry can end at the latest at the end of today.
+    EndInFuture,
     Db(rusqlite::Error),
 }
 
@@ -147,6 +152,8 @@ impl std::fmt::Display for EntryError {
             ),
             EntryError::StartInFuture => f.write_str("a running entry cannot start after now"),
             EntryError::NotRunning => f.write_str("the entry is not running"),
+            EntryError::JustStarted => f.write_str("the entry started this second"),
+            EntryError::EndInFuture => f.write_str("the entry ends after today"),
             EntryError::Db(e) => write!(f, "database error: {e}"),
         }
     }
@@ -158,22 +165,6 @@ impl std::error::Error for EntryError {}
 pub fn whole_second(t: Timestamp) -> Timestamp {
     let floor = t.as_second() - i64::from(t.subsec_nanosecond() < 0);
     Timestamp::from_second(floor).unwrap_or(t)
-}
-
-/// Runs `f` as one unit that also works inside the caller's transaction (a
-/// savepoint, like `org::update_org`): all of it is kept or none of it.
-pub(crate) fn atomically<T>(
-    conn: &Connection,
-    name: &str,
-    f: impl FnOnce() -> Result<T, EntryError>,
-) -> Result<T, EntryError> {
-    conn.execute_batch(&format!("SAVEPOINT {name}"))?;
-    let done = f();
-    if done.is_err() {
-        conn.execute_batch(&format!("ROLLBACK TO {name}"))?;
-    }
-    conn.execute_batch(&format!("RELEASE {name}"))?;
-    done
 }
 
 const SELECT: &str = "SELECT id, org_id, user_id, project_id, task_id, description, start_at,
@@ -302,16 +293,30 @@ pub(crate) fn check_breaks(
     Ok(period::net_seconds(start, until, &spans)?)
 }
 
+/// The end of the local day `now` is in, in the organisation's zone.
+fn end_of_today(conn: &Connection, org_id: i64, now: Timestamp) -> rusqlite::Result<Timestamp> {
+    let zone: String = conn.query_row(
+        "SELECT timezone FROM organisations WHERE id = ?1",
+        [org_id],
+        |r| r.get(0),
+    )?;
+    let tz = period::tz_from_name(&zone);
+    Ok(period::day_bounds(period::local_date(now, &tz), &tz).1)
+}
+
 /// The input as it will be stored: times in whole seconds, the description
 /// trimmed, and every field checked. The project must be the organisation's
 /// and not archived, except the one the entry already has (`current_project`),
-/// which stays allowed.
+/// which stays allowed. What a person types may end at the latest at the end
+/// of today (a typo in the year must not add hours to a future week);
+/// automation is not held to that.
 fn checked(
     conn: &Connection,
     org_id: i64,
     input: &EntryInput,
     current_project: Option<i64>,
     now: Timestamp,
+    by_person: bool,
 ) -> Result<EntryInput, EntryError> {
     let description = input.description.trim().to_string();
     if description.chars().count() > MAX_DESCRIPTION_CHARS {
@@ -326,6 +331,12 @@ fn checked(
         }
         None if start > now => return Err(EntryError::StartInFuture),
         _ => {}
+    }
+    if by_person
+        && let Some(end) = end
+        && end > end_of_today(conn, org_id, now)?
+    {
+        return Err(EntryError::EndInFuture);
     }
     if let Some(project) = input.project_id {
         let known: bool = conn.query_row(
@@ -411,8 +422,8 @@ pub fn insert(
     source: Source,
 ) -> Result<i64, EntryError> {
     let now = whole_second(now);
-    atomically(conn, "puffin_entry_insert", || {
-        let input = checked(conn, org_id, input, None, now)?;
+    write(conn, || {
+        let input = checked(conn, org_id, input, None, now, actor.user_id().is_some())?;
         if input.end.is_none() && running(conn, org_id, user_id)?.is_some() {
             return Err(EntryError::AlreadyRunning);
         }
@@ -462,10 +473,17 @@ pub fn update(
     input: &EntryInput,
 ) -> Result<(), EntryError> {
     let now = whole_second(now);
-    atomically(conn, "puffin_entry_update", || {
+    write(conn, || {
         let before = get(conn, org_id, id)?.ok_or(EntryError::NotFound)?;
         let tags_before = tag_ids(conn, id)?;
-        let input = checked(conn, org_id, input, before.project_id, now)?;
+        let input = checked(
+            conn,
+            org_id,
+            input,
+            before.project_id,
+            now,
+            actor.user_id().is_some(),
+        )?;
         let unchanged = before.project_id == input.project_id
             && before.description == input.description
             && before.start == input.start
@@ -479,6 +497,11 @@ pub fn update(
             && running(conn, org_id, before.user_id)?.is_some()
         {
             return Err(EntryError::AlreadyRunning);
+        }
+        // A running entry that gets its end: its open break ends there too
+        // (or goes, when it starts at or after the end).
+        if let (None, Some(end)) = (before.end, input.end) {
+            breaks::end_open_break(conn, now, actor, &before, end)?;
         }
         check_breaks(
             input.start,
@@ -528,7 +551,7 @@ pub fn delete(
     id: i64,
 ) -> Result<(), EntryError> {
     let now = whole_second(now);
-    atomically(conn, "puffin_entry_delete", || {
+    write(conn, || {
         let before = get(conn, org_id, id)?.ok_or(EntryError::NotFound)?;
         let tags = tag_ids(conn, id)?;
         let mut snap = snapshot(&before, &tags);

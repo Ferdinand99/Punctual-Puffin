@@ -34,6 +34,47 @@ pub static MIGRATIONS: MigrationSet = MigrationSet {
     after: no_fixups,
 };
 
+/// Runs `f` as one write: all of it is kept or none of it.
+///
+/// Outside a transaction it is `BEGIN IMMEDIATE`, so the write lock is taken
+/// before the first read: a second writer then waits for it (the pool's busy
+/// timeout) instead of failing with "database is locked" when it tries to
+/// turn its read into a write. Inside a caller's transaction it is a
+/// savepoint, so writes compose (for example a timer start that stops the
+/// running entry and inserts a new one).
+pub fn write<T, E>(conn: &Connection, f: impl FnOnce() -> Result<T, E>) -> Result<T, E>
+where
+    E: From<rusqlite::Error>,
+{
+    if conn.is_autocommit() {
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        return match f() {
+            Ok(value) => match conn.execute_batch("COMMIT") {
+                Ok(()) => Ok(value),
+                Err(e) => {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    Err(e.into())
+                }
+            },
+            Err(e) => {
+                // Best effort: the error the caller needs is `f`'s.
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        };
+    }
+    conn.execute_batch("SAVEPOINT puffin_write")?;
+    let done = f().and_then(|value| {
+        conn.execute_batch("RELEASE puffin_write")?;
+        Ok(value)
+    });
+    if done.is_err() {
+        let _ = conn.execute_batch("ROLLBACK TO puffin_write");
+        let _ = conn.execute_batch("RELEASE puffin_write");
+    }
+    done
+}
+
 /// The stored form of a time: UTC, whole seconds, `YYYY-MM-DDTHH:MM:SSZ`.
 pub fn ts(t: Timestamp) -> String {
     whole_seconds(t).strftime(TS_FORMAT).to_string()

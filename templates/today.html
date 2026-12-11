@@ -88,13 +88,6 @@
 
 <a class="card pf-strip" href="{{ strip.href }}">
   <span class="pf-strip-title">{{ strip.title }}</span>
-  <span class="pf-strip-sums">
-    {%- if strip.target.is_empty() %}
-    <span class="num">{{ tr1("entries.hours", "hours", strip.worked) }}</span>
-    {%- else %}
-    <span class="num">{{ tr2("entries.of_target", "hours", strip.worked, "target", strip.target) }}</span>
-    <span class="num {{ strip.deviation_class }}">{{ strip.deviation }}</span>
-    {%- endif %}
-  </span>
+  {% include "partials/week_strip.html" %}
 </a>
 {% endblock %}

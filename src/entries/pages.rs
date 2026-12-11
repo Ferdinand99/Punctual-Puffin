@@ -85,9 +85,11 @@ pub struct EntryRow {
 pub struct WeekStrip {
     pub title: String,
     pub href: String,
-    pub worked: String,
-    /// Work that does not count toward the target; empty when there is none.
-    pub other: String,
+    /// Everything logged: all work, holiday and sickness.
+    pub total: String,
+    /// What is measured against the target: counted work, holiday and
+    /// sickness.
+    pub counted: String,
     /// Empty when the person has no weekly target.
     pub target: String,
     pub deviation: String,
@@ -308,7 +310,13 @@ fn signed_hours(seconds: i64) -> String {
 }
 
 fn week_title(week: IsoWeek) -> String {
-    i18n::tf("entries.week_title", &[("week", &week.week().to_string())])
+    i18n::tf(
+        "entries.week_title",
+        &[
+            ("week", &week.week().to_string()),
+            ("year", &week.year().to_string()),
+        ],
+    )
 }
 
 fn week_href(week: IsoWeek) -> String {
@@ -327,12 +335,8 @@ fn strip_of(week: IsoWeek, t: &Totals) -> WeekStrip {
     WeekStrip {
         title: week_title(week),
         href: week_href(week),
-        worked: period::fmt_hours(t.sum_s()),
-        other: if t.other_s > 0 {
-            period::fmt_hours(t.other_s)
-        } else {
-            String::new()
-        },
+        total: period::fmt_hours(worked_s(t) + t.holiday_s + t.sickness_s),
+        counted: period::fmt_hours(t.sum_s()),
         target,
         deviation,
         deviation_class,
@@ -485,6 +489,8 @@ fn error_key(e: &EntryError) -> Option<&'static str> {
         EntryError::DescriptionTooLong => "entries.err_description_long",
         EntryError::StartInFuture => "entries.err_start_future",
         EntryError::NotRunning => "timer.err_not_running",
+        EntryError::JustStarted => "timer.err_just_started",
+        EntryError::EndInFuture => "entries.err_end_future",
         EntryError::Break(BreakError::Outside) => "breaks.err_outside",
         EntryError::Break(BreakError::Overlap) => "breaks.err_overlap",
         EntryError::Break(BreakError::ExceedsEntry) => "breaks.err_exceeds",
@@ -702,8 +708,11 @@ fn form_of(e: &Entry, tz: &TimeZone) -> EntryForm {
         id: e.id,
         date: start.date().to_string(),
         start: start.strftime("%H:%M").to_string(),
+        // Only an entry that ends on another day shows its end date; empty
+        // means "the start date", so changing the date moves the whole entry.
         end_date: end
             .as_ref()
+            .filter(|z| z.date() != start.date())
             .map(|z| z.date().to_string())
             .unwrap_or_default(),
         end: end
@@ -1014,10 +1023,15 @@ fn keep_stored(
     } else {
         &form.end_date
     };
+    let shown_end_date = if shown.end_date.is_empty() {
+        &shown.date
+    } else {
+        &shown.end_date
+    };
     let end = if form.duration.is_empty()
         && entry.end.is_some()
         && form.end == shown.end
-        && *end_date == shown.end_date
+        && end_date == shown_end_date
     {
         entry.end
     } else {
@@ -1050,12 +1064,11 @@ async fn delete_entry(
 
 /// A clock time of a break on the entry's day; a time before the entry's
 /// start on an entry that runs past midnight is the next day's.
-fn break_time(time: &str, entry: &Entry, tz: &TimeZone) -> Option<Timestamp> {
+fn break_time(time: &str, entry: &Entry, tz: &TimeZone, now: Timestamp) -> Option<Timestamp> {
     let day = period::local_date(entry.start, tz);
     let t = period::parse_local(&day.to_string(), time, tz).ok()?;
-    let spans_days = entry
-        .end
-        .is_some_and(|end| period::local_date(end, tz) > day);
+    // A running entry reaches until now.
+    let spans_days = period::local_date(entry.end.unwrap_or(now), tz) > day;
     if t < entry.start && spans_days {
         let next = day.tomorrow().ok()?;
         return period::parse_local(&next.to_string(), time, tz).ok();
@@ -1067,6 +1080,7 @@ fn read_break(
     body: &[u8],
     entry: &Entry,
     tz: &TimeZone,
+    now: Timestamp,
 ) -> (BreakForm, Result<BreakSpan, &'static str>) {
     let field = |key: &str| form_value(body, key).unwrap_or_default().trim().to_string();
     let form = BreakForm {
@@ -1082,8 +1096,8 @@ fn read_break(
         }
     } else if !form.start.is_empty() || !form.end.is_empty() {
         match (
-            break_time(&form.start, entry, tz),
-            break_time(&form.end, entry, tz),
+            break_time(&form.start, entry, tz, now),
+            break_time(&form.end, entry, tz, now),
         ) {
             (Some(a), Some(b)) => Ok(BreakSpan::Range(a, b)),
             _ => Err("breaks.err_time"),
@@ -1106,7 +1120,7 @@ async fn add_break(
     let org = load_org(&core).await?;
     let tz = period::tz_of(&org);
     let entry = load_entry(&core, &user, &org, id, Want::Edit).await?;
-    let (mut break_form, span) = read_break(&body, &entry, &tz);
+    let (mut break_form, span) = read_break(&body, &entry, &tz, now);
     let key = match span {
         Err(key) => key,
         Ok(span) => {
@@ -1202,7 +1216,16 @@ async fn timer_stop(
     let now = puffin.clock.now();
     let uid = user.id;
     let stopped = core
-        .with_conn(move |c| Ok(timer::stop_timer(c, now, Actor::User(uid), ORG_ID, uid)))
+        .with_conn(move |c| {
+            Ok(timer::stop_timer(
+                c,
+                now,
+                Actor::User(uid),
+                ORG_ID,
+                uid,
+                timer::StopReason::Person,
+            ))
+        })
         .await?;
     match stopped {
         Ok(Some(_)) => Ok(to_today(jar, "success", "timer.stopped")),

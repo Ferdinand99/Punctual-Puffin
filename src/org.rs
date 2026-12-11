@@ -39,16 +39,10 @@ pub fn org(conn: &Connection) -> rusqlite::Result<Org> {
 
 /// Saves the organisation. The time zone is also written to the kit's
 /// `timezone` setting, so the kit's pages and Puffin agree. Both writes are
-/// one unit: a savepoint, so it also works inside the caller's transaction.
+/// one unit (`db::write`), so it also works inside the caller's transaction.
 /// Fails with `QueryReturnedNoRows` when there is no organisation `org.id`.
 pub fn update_org(conn: &Connection, org: &Org) -> rusqlite::Result<()> {
-    conn.execute_batch("SAVEPOINT puffin_update_org")?;
-    let done = write_org(conn, org);
-    if done.is_err() {
-        conn.execute_batch("ROLLBACK TO puffin_update_org")?;
-    }
-    conn.execute_batch("RELEASE puffin_update_org")?;
-    done
+    crate::db::write(conn, || write_org(conn, org))
 }
 
 fn write_org(conn: &Connection, org: &Org) -> rusqlite::Result<()> {
