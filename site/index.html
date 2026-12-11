@@ -1,0 +1,726 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self' 'sha256-WZRJfWvsnNCPcxzZwvyhovnZGqhZaC+8gPGPRbx6wTk='; style-src 'self'; img-src 'self'; font-src 'self'; manifest-src 'self'; base-uri 'self'; form-action 'none'"
+    />
+    <title>Punctual Puffin — self-hosted time tracking that starts and stops itself</title>
+    <meta
+      name="description"
+      content="Punctual Puffin is self-hosted, open source time tracking with location-based entries: Home Assistant tells it when you arrive and leave, and it starts and stops the timer for you. Projects, breaks, absence, a weekly target and Word timesheets. In development, not released yet."
+    />
+    <script>document.documentElement.classList.add("js");</script>
+    <link rel="canonical" href="https://hedgerow.tools/Punctual-Puffin/" />
+    <link rel="icon" href="favicon.svg" type="image/svg+xml" />
+    <link rel="icon" href="favicon.png" type="image/png" sizes="48x48" />
+    <link rel="apple-touch-icon" href="apple-touch-icon.png" />
+    <link rel="manifest" href="manifest.webmanifest" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#0b0b0d" media="(prefers-color-scheme: dark)" />
+    <meta name="theme-color" content="#f5f5f7" media="(prefers-color-scheme: light)" />
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://hedgerow.tools/Punctual-Puffin/" />
+    <meta property="og:site_name" content="Punctual Puffin" />
+    <meta property="og:title" content="Punctual Puffin — self-hosted time tracking that starts and stops itself" />
+    <meta
+      property="og:description"
+      content="Time tracking that starts and stops itself when you arrive and leave. Self-hosted, open source, only enter and leave times are stored. In development."
+    />
+    <meta property="og:image" content="https://hedgerow.tools/Punctual-Puffin/og-image.png" />
+    <meta property="og:image:type" content="image/png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="The Punctual Puffin logo, a red-orange puffin on a dark tile, with the tagline “Time tracking that starts and stops itself.”" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Punctual Puffin — self-hosted time tracking that starts and stops itself" />
+    <meta
+      name="twitter:description"
+      content="Time tracking that starts and stops itself when you arrive and leave. Self-hosted, open source, only enter and leave times are stored. In development."
+    />
+    <meta name="twitter:image" content="https://hedgerow.tools/Punctual-Puffin/og-image.png" />
+    <link rel="preload" href="fonts/InterVariable.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="stylesheet" href="styles.css" />
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "SoftwareApplication",
+        "name": "Punctual Puffin",
+        "description": "Self-hosted time tracking with location-based entries: Home Assistant zones start and stop tracking when you arrive and leave. Projects, breaks, absence, a weekly target and Word, PDF and CSV timesheets. In development, not released yet.",
+        "url": "https://hedgerow.tools/Punctual-Puffin/",
+        "applicationCategory": "BusinessApplication",
+        "operatingSystem": "Linux (Docker)",
+        "image": "https://hedgerow.tools/Punctual-Puffin/og-image.png",
+        "license": "https://github.com/Ferdinand99/Punctual-Puffin/blob/main/LICENSE",
+        "sameAs": ["https://github.com/Ferdinand99/Punctual-Puffin"]
+      }
+    </script>
+    <script src="app.js" defer></script>
+  </head>
+  <body>
+    <svg width="0" height="0" class="vh" aria-hidden="true" focusable="false">
+      <symbol id="gh" viewBox="0 0 16 16">
+        <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8z" />
+      </symbol>
+    </svg>
+
+    <a class="skip" href="#main">Skip to content</a>
+
+    <header class="topbar" id="top">
+      <div class="wrap topbar-inner">
+        <a class="brand" href="#top">
+          <img src="favicon.svg" alt="" width="28" height="28" />
+          <span>Punctual Puffin</span>
+        </a>
+
+        <button class="nav-toggle" type="button" aria-label="Menu" aria-expanded="false" aria-controls="topnav" hidden>
+          <span></span><span></span>
+        </button>
+
+        <nav class="topnav" id="topnav" aria-label="Main">
+          <a class="topnav-link" href="#features">Features</a>
+          <a class="topnav-link" href="#location">Location</a>
+          <a class="topnav-link" href="#timesheets">Timesheets</a>
+          <a class="topnav-link" href="#privacy">Privacy</a>
+          <a class="topnav-link" href="#status">Status</a>
+          <a class="topnav-link" href="#faq">FAQ</a>
+          <a class="btn btn-ghost btn-sm" href="https://github.com/Ferdinand99/Punctual-Puffin" aria-label="Follow Punctual Puffin on GitHub">
+            <svg class="gh-mark" aria-hidden="true"><use href="#gh"></use></svg>
+            <span>Follow on GitHub</span>
+          </a>
+        </nav>
+      </div>
+    </header>
+
+    <main id="main">
+      <!-- Hero ============================================================ -->
+      <section class="hero" aria-labelledby="hero-title">
+        <div class="wrap">
+          <div class="hero-copy">
+            <div class="hero-logo">
+              <picture>
+                <source media="(prefers-color-scheme: dark)" srcset="assets/puffin-logo-dark.svg" />
+                <img src="assets/puffin-logo-light.svg" width="340" height="73" alt="Punctual Puffin" />
+              </picture>
+            </div>
+            <a class="live-pill" href="#status">
+              <span class="dot is-live" aria-hidden="true"></span>
+              <span>In development — not released yet</span>
+              <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#chevron-right"></use></svg>
+            </a>
+            <h1 class="display" id="hero-title">Time tracking that starts<br class="br-wide" /> and stops itself.</h1>
+            <p class="lead">
+              Punctual Puffin logs your hours when you arrive and when you leave. Home Assistant
+              tells it you have entered or left a place, and the timer follows. Self-hosted, so
+              your working hours stay on your own server.
+            </p>
+            <p class="hero-fine">Nothing is ever sent anywhere automatically.</p>
+            <div class="hero-actions">
+              <a class="btn btn-primary btn-lg" href="https://github.com/Ferdinand99/Punctual-Puffin">
+                <svg class="gh-mark" aria-hidden="true"><use href="#gh"></use></svg>
+                <span>Follow on GitHub</span>
+              </a>
+              <a class="btn btn-ghost btn-lg" href="#location">
+                <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#map-pin"></use></svg>
+                <span>How it works</span>
+              </a>
+            </div>
+            <p class="hero-meta"><span>AGPL-3.0 licensed</span><span>Built in Rust</span><span>Sibling of Vigilant Vole</span></p>
+          </div>
+
+          <figure class="hero-shot">
+            <div
+              class="mock"
+              role="img"
+              aria-label="Concept illustration of a week on an example timesheet. Monday: Office, 08:04 to 15:36 with a 30 minute break, 7 hours 2 minutes, entered automatically. Tuesday: Course, 09:00 to 15:00, 6 hours, entered by hand. Wednesday: Home working, 5 hours 30 minutes, tracked with the timer. Wednesday: Training, 17:10 to 18:00, 50 minutes, imported from a workout. Thursday: Office, 07:55 to 19:55, 12 hours, ended by the 12-hour limit and marked as needing a check. Friday: Vacation, 8 hours. The week adds up to 31 hours 22 minutes of work and 8 hours of vacation against a target of 40 hours, 38 minutes short. The data is made up."
+            >
+              <div class="mock-bar">
+                <span class="mock-title">This week</span>
+                <span class="pill status-accent"><span class="dot"></span>Concept</span>
+              </div>
+              <ul class="list">
+                <li>
+                  <div class="list-row">
+                    <span class="list-icon status-info"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#map-pin"></use></svg></span>
+                    <span class="list-main"><span class="list-title">Office</span><span class="list-sub">Mon · 08:04–15:36 · break 30 min</span></span>
+                    <span class="pill status-info">Automatic</span>
+                    <span class="when">7:02</span>
+                  </div>
+                </li>
+                <li>
+                  <div class="list-row">
+                    <span class="list-icon status-none"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#pencil"></use></svg></span>
+                    <span class="list-main"><span class="list-title">Course</span><span class="list-sub">Tue · 09:00–15:00</span></span>
+                    <span class="pill">By hand</span>
+                    <span class="when">6:00</span>
+                  </div>
+                </li>
+                <li>
+                  <div class="list-row">
+                    <span class="list-icon status-none"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#home"></use></svg></span>
+                    <span class="list-main"><span class="list-title">Home working</span><span class="list-sub">Wed · timer</span></span>
+                    <span class="pill">Timer</span>
+                    <span class="when">5:30</span>
+                  </div>
+                </li>
+                <li>
+                  <div class="list-row">
+                    <span class="list-icon status-info"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#pulse"></use></svg></span>
+                    <span class="list-main"><span class="list-title">Training</span><span class="list-sub">Wed · 17:10–18:00 · from a workout</span></span>
+                    <span class="pill status-info">Automatic</span>
+                    <span class="when">0:50</span>
+                  </div>
+                </li>
+                <li>
+                  <div class="list-row">
+                    <span class="list-icon status-warning"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#alert"></use></svg></span>
+                    <span class="list-main"><span class="list-title">Office</span><span class="list-sub">Thu · 07:55–19:55 · ended by the 12-hour limit</span></span>
+                    <span class="pill status-warning">Needs a check</span>
+                    <span class="when">12:00</span>
+                  </div>
+                </li>
+                <li>
+                  <div class="list-row">
+                    <span class="list-icon status-up"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#calendar"></use></svg></span>
+                    <span class="list-main"><span class="list-title">Vacation</span><span class="list-sub">Fri · full day</span></span>
+                    <span class="pill status-up">Absence</span>
+                    <span class="when">8:00</span>
+                  </div>
+                </li>
+              </ul>
+              <div class="mock-foot">
+                <span>Worked 31:22 · vacation 8:00 · target 40:00</span>
+                <span>Deviation −0:38</span>
+              </div>
+            </div>
+            <figcaption>Concept illustration with made-up data. Punctual Puffin has no interface to show yet; it will follow the family design system.</figcaption>
+          </figure>
+        </div>
+      </section>
+
+      <!-- Features ======================================================== -->
+      <section class="section" id="features" aria-labelledby="features-title">
+        <div class="wrap">
+          <header class="section-head center reveal">
+            <h2 class="headline" id="features-title">A timesheet that fills itself in.</h2>
+            <p class="sub">
+              Punctual Puffin is being built to do what a good time tracker does, with the place
+              you work built in rather than bolted on. These are the features planned for the
+              first version.
+            </p>
+          </header>
+
+          <ul class="grid">
+            <li class="card feature reveal">
+              <span class="list-icon status-accent"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#play"></use></svg></span>
+              <h3>Timer and manual entries</h3>
+              <p>Start and stop a timer, or add an entry by hand. Edit or delete any entry and give it a description. See your time as a day or week list, in a calendar, or as a timesheet for a period.</p>
+            </li>
+            <li class="card feature reveal d1">
+              <span class="list-icon status-accent"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#folder"></use></svg></span>
+              <h3>Projects, clients and tags</h3>
+              <p>Sort time by project, client and tag. Every activity, such as a placement, a course or working from home, can be a project of its own, and the timesheet shows the hours for each one as well as the total.</p>
+            </li>
+            <li class="card feature reveal d2">
+              <span class="list-icon status-accent"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#pause"></use></svg></span>
+              <h3>Breaks</h3>
+              <p>An entry can have breaks, either from–to or a number of minutes. They are subtracted from the hours, so the total is the time you actually worked.</p>
+            </li>
+            <li class="card feature reveal">
+              <span class="list-icon status-accent"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#calendar"></use></svg></span>
+              <h3>Holiday and sickness</h3>
+              <p>Register holiday or sickness for a whole day or a number of hours, with an optional note. A yearly holiday balance shows how many days you have used and how many are left.</p>
+            </li>
+            <li class="card feature reveal d1">
+              <span class="list-icon status-accent"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#chart-bar"></use></svg></span>
+              <h3>Weekly target</h3>
+              <p>Give each person a target in hours per week, and choose which projects count towards it. Views and timesheets show the hours that count, absence, and how far you are from the target.</p>
+            </li>
+            <li class="card feature reveal d2">
+              <span class="list-icon status-accent"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#map-pin"></use></svg></span>
+              <h3>Zones</h3>
+              <p>A zone belongs to one person and is linked to a project. Coming into the zone starts tracking, and leaving it stops. <a href="#location">See how it works.</a></p>
+            </li>
+            <li class="card feature reveal">
+              <span class="list-icon status-accent"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#pulse"></use></svg></span>
+              <h3>Workouts</h3>
+              <p>Training can count towards the target as its own project. Workouts from a Garmin watch reach Punctual Puffin through Home Assistant, and only their start, length and type are sent. An iPhone Shortcut reading Apple Health is the planned fallback.</p>
+            </li>
+            <li class="card feature reveal d1">
+              <span class="list-icon status-accent"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#file"></use></svg></span>
+              <h3>Word, PDF and CSV timesheets</h3>
+              <p>One ready-to-review timesheet per person and period, as a Word document, with the same data as PDF and CSV. <a href="#timesheets">See what is in it.</a></p>
+            </li>
+            <li class="card feature reveal d2">
+              <span class="list-icon status-accent"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#upload"></use></svg></span>
+              <h3>Import from solidtime</h3>
+              <p>Bring your existing data across from solidtime, including billable time, rates and tasks where you have them. The import can be run again without making duplicates, so you can use both side by side for a while.</p>
+            </li>
+          </ul>
+        </div>
+      </section>
+
+      <!-- Location tracking =============================================== -->
+      <section class="section section-alt" id="location" aria-labelledby="location-title">
+        <div class="wrap">
+          <header class="section-head reveal">
+            <p class="eyebrow">How location tracking works</p>
+            <h2 class="headline" id="location-title">Home Assistant says where you are. Puffin keeps the time.</h2>
+            <p class="sub">
+              Your phone and Home Assistant already know when you arrive somewhere. Punctual
+              Puffin only needs to hear about it, and turns those two moments into a time entry.
+            </p>
+          </header>
+
+          <ol class="steps" aria-label="From arriving to a time entry">
+            <li class="step reveal">
+              <div class="step-head"><span class="step-n" aria-hidden="true">1</span></div>
+              <h3>You arrive</h3>
+              <p>Home Assistant sends an <strong>enter</strong> event to Punctual Puffin through a webhook, with the zone and the time.</p>
+            </li>
+            <li class="step reveal d1">
+              <div class="step-head"><span class="step-n" aria-hidden="true">2</span></div>
+              <h3>A short wait</h3>
+              <p>Tracking starts once you have been inside for a few minutes, so driving past a zone doesn’t log anything. The planned default is 3 minutes, set per zone.</p>
+            </li>
+            <li class="step reveal d2">
+              <div class="step-head"><span class="step-n" aria-hidden="true">3</span></div>
+              <h3>You leave</h3>
+              <p>Tracking stops after you have been outside for a while, planned at 10 minutes, so a jumpy GPS doesn’t cut your day in two. The end time is when you <strong>left</strong>, not when the wait ended.</p>
+            </li>
+            <li class="step reveal d3">
+              <div class="step-head"><span class="step-n" aria-hidden="true">4</span></div>
+              <h3>You check</h3>
+              <p>The entry is marked as automatic. If you step out and back in within the wait, it simply carries on as the same entry.</p>
+            </li>
+          </ol>
+
+          <div class="steps-notes">
+            <div class="callout status-info reveal">
+              <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#key"></use></svg>
+              <p>
+                <span class="callout-title">A key for each person</span>
+                Each person creates their own webhook key in the app. It is shown once, stored
+                hashed and can be revoked. Punctual Puffin accepts events only for that person’s
+                own zones, and gives you a ready-made Home Assistant recipe to paste in.
+              </p>
+            </div>
+            <div class="callout status-accent reveal d1">
+              <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#pencil"></use></svg>
+              <p>
+                <span class="callout-title">It never guesses in silence</span>
+                Everything is editable. Anything the app fixed by itself, such as a forgotten
+                stop after 12 hours or at midnight, is marked <strong>needs a check</strong>
+                until you approve it.
+              </p>
+            </div>
+          </div>
+
+          <article class="row" id="zones">
+            <div class="row-copy reveal">
+              <h3 class="title">Zones are yours to set up.</h3>
+              <p>
+                A zone has a name, a person, a project, and its own waiting times. Zones in
+                Punctual Puffin are separate from Home Assistant’s: Home Assistant only says
+                that <strong>a person entered or left the zone with this id</strong>.
+              </p>
+              <p>
+                A timer you start by hand and a zone timer can’t run at the same time for the same
+                person. Whichever starts last ends the other, and the entry is marked so you can
+                see it happened.
+              </p>
+              <p>
+                Raw events are kept in a log for troubleshooting and corrections, and only for a
+                short time.
+              </p>
+            </div>
+            <div class="row-art reveal">
+              <div
+                class="mock"
+                role="img"
+                aria-label="Concept illustration of a zone called Office, linked to the project Office. It starts tracking after 3 minutes inside and stops after 10 minutes outside. The last events were: entered at 08:01, which started an entry at 08:04, and left at 15:36, which ended the entry at 15:36 after the 10 minute wait. The data is made up."
+              >
+                <div class="mock-bar">
+                  <span class="mock-title">Zone · Office</span>
+                  <span class="pill status-accent"><span class="dot"></span>Concept</span>
+                </div>
+                <ul class="list">
+                  <li>
+                    <div class="list-row">
+                      <span class="list-icon status-none"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#folder"></use></svg></span>
+                      <span class="list-main"><span class="list-title">Project</span><span class="list-sub">Office</span></span>
+                    </div>
+                  </li>
+                  <li>
+                    <div class="list-row">
+                      <span class="list-icon status-none"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#clock"></use></svg></span>
+                      <span class="list-main"><span class="list-title">Start after</span><span class="list-sub">3 minutes inside</span></span>
+                    </div>
+                  </li>
+                  <li>
+                    <div class="list-row">
+                      <span class="list-icon status-none"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#clock"></use></svg></span>
+                      <span class="list-main"><span class="list-title">Stop after</span><span class="list-sub">10 minutes outside</span></span>
+                    </div>
+                  </li>
+                </ul>
+                <ul class="list">
+                  <li>
+                    <div class="list-row">
+                      <span class="list-icon status-up"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#download"></use></svg></span>
+                      <span class="list-main"><span class="list-title">Entered</span><span class="list-sub">Entry started at 08:04</span></span>
+                      <span class="when">08:01</span>
+                    </div>
+                  </li>
+                  <li>
+                    <div class="list-row">
+                      <span class="list-icon status-none"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#upload"></use></svg></span>
+                      <span class="list-main"><span class="list-title">Left</span><span class="list-sub">Entry ended at 15:36, after the wait</span></span>
+                      <span class="when">15:36</span>
+                    </div>
+                  </li>
+                </ul>
+              </div>
+            </div>
+          </article>
+        </div>
+      </section>
+
+      <!-- Timesheets ====================================================== -->
+      <section class="section" id="timesheets" aria-labelledby="timesheets-title">
+        <div class="wrap">
+          <div class="split">
+            <header class="split-copy reveal">
+              <p class="eyebrow">Timesheets</p>
+              <h2 class="headline" id="timesheets-title">A draft you look over and hand in yourself.</h2>
+              <p class="sub">
+                When a timesheet is needed, Punctual Puffin builds it from your entries. It never
+                sends anything to anyone: you read it, correct it and deliver it.
+              </p>
+              <ul class="ticks">
+                <li>One <strong>Word document</strong> per person and period, a week, a month or any dates you pick. The same data can be exported as PDF and CSV.</li>
+                <li>A table with <strong>date, project, from, to, break, hours and a note</strong>, then absence with hours and a note.</li>
+                <li><strong>Sums per day and per week</strong>, the weekly target and the deviation from it, and a total for the period split into work, holiday and sickness.</li>
+                <li><strong>Hours per activity</strong> as well as the grand total.</li>
+                <li>A <strong>clear warning before export</strong> if any entry still needs a check.</li>
+                <li>A signature line is available, <strong>off by default</strong>.</li>
+              </ul>
+              <p class="split-note">
+                The Word timesheet is in Norwegian to begin with. The app itself will come in
+                English and Norwegian (Bokmål).
+              </p>
+            </header>
+
+            <div class="split-art reveal">
+              <div
+                class="mock"
+                role="img"
+                aria-label="Concept illustration of a timesheet for an example week. Hours per activity: Office 14 hours 2 minutes, Course 12 hours, Home working 5 hours 30 minutes, Training 1 hour 50 minutes. Vacation: 8 hours. Total 41 hours 22 minutes against a target of 40 hours, 1 hour 22 minutes over. A warning says one entry still needs a check before the timesheet is exported. The data is made up."
+              >
+                <div class="mock-bar">
+                  <span class="mock-title">Timesheet · week 12</span>
+                  <span class="pill status-accent"><span class="dot"></span>Concept</span>
+                </div>
+                <ul class="list">
+                  <li>
+                    <div class="list-row">
+                      <span class="list-icon status-none"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#folder"></use></svg></span>
+                      <span class="list-main"><span class="list-title">Office</span><span class="list-sub">Counts towards the target</span></span>
+                      <span class="when">14:02</span>
+                    </div>
+                  </li>
+                  <li>
+                    <div class="list-row">
+                      <span class="list-icon status-none"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#folder"></use></svg></span>
+                      <span class="list-main"><span class="list-title">Course</span><span class="list-sub">Counts towards the target</span></span>
+                      <span class="when">12:00</span>
+                    </div>
+                  </li>
+                  <li>
+                    <div class="list-row">
+                      <span class="list-icon status-none"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#folder"></use></svg></span>
+                      <span class="list-main"><span class="list-title">Home working</span><span class="list-sub">Counts towards the target</span></span>
+                      <span class="when">5:30</span>
+                    </div>
+                  </li>
+                  <li>
+                    <div class="list-row">
+                      <span class="list-icon status-none"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#folder"></use></svg></span>
+                      <span class="list-main"><span class="list-title">Training</span><span class="list-sub">Counts towards the target</span></span>
+                      <span class="when">1:50</span>
+                    </div>
+                  </li>
+                  <li>
+                    <div class="list-row">
+                      <span class="list-icon status-up"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#calendar"></use></svg></span>
+                      <span class="list-main"><span class="list-title">Vacation</span><span class="list-sub">Absence, a full day</span></span>
+                      <span class="when">8:00</span>
+                    </div>
+                  </li>
+                </ul>
+                <div class="mock-foot">
+                  <span>Total 41:22 · target 40:00</span>
+                  <span>Deviation +1:22</span>
+                </div>
+                <div class="callout status-warning">
+                  <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#alert"></use></svg>
+                  <p>
+                    <span class="callout-title">1 entry needs a check</span>
+                    Look it over before you export.
+                  </p>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Privacy ========================================================= -->
+      <section class="section section-alt" id="privacy" aria-labelledby="privacy-title">
+        <div class="wrap">
+          <header class="section-head reveal">
+            <p class="eyebrow">Privacy</p>
+            <h2 class="headline" id="privacy-title">Where you were is nobody’s business.</h2>
+            <p class="sub">
+              Working hours are personal, and so is a place. Punctual Puffin is designed to know as
+              little as it can and to keep what it knows on your own server.
+            </p>
+          </header>
+
+          <ul class="grid">
+            <li class="card feature problem reveal">
+              <span class="list-icon status-accent"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#map-pin"></use></svg></span>
+              <h3>No coordinates, ever</h3>
+              <p>The app is told <strong>entered</strong> or <strong>left</strong> a zone, with a time. It never receives or stores your position, and never a trail of where you have been.</p>
+            </li>
+            <li class="card feature problem reveal d1">
+              <span class="list-icon status-accent"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#send"></use></svg></span>
+              <h3>Nothing leaves on its own</h3>
+              <p>Punctual Puffin makes a draft and stops there. It never sends a timesheet, or anything else, to an employer, an agency or anyone.</p>
+            </li>
+            <li class="card feature problem reveal d2">
+              <span class="list-icon status-accent"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#pulse"></use></svg></span>
+              <h3>Workouts without health data</h3>
+              <p>For a workout, only its id, name, type, start and length are sent. No map, no GPS track, no heart rate and no other health data.</p>
+            </li>
+          </ul>
+
+          <ul class="ticks privacy-ticks reveal">
+            <li><strong>Self-hosted.</strong> Your hours live on your server, in a SQLite database you control. The server is open source under the GNU AGPL-3.0.</li>
+            <li><strong>Passkeys</strong> for signing in, CSRF protection, rate limits on sign-in and the webhook, and webhook keys that are stored hashed.</li>
+            <li><strong>Everyone sees their own hours.</strong> The person who runs the organisation can see everyone’s, which is a setting. A change made by someone else is shown clearly and has to be approved by the person it concerns.</li>
+            <li><strong>Deleting a person’s data</strong> is designed to be possible.</li>
+          </ul>
+        </div>
+      </section>
+
+      <!-- Status ========================================================== -->
+      <section class="section" id="status" aria-labelledby="status-title">
+        <div class="wrap">
+          <header class="section-head reveal">
+            <h2 class="headline" id="status-title">Where it stands.</h2>
+            <p class="sub">
+              Punctual Puffin is in development and has not been released. There is nothing to
+              download or install yet, and no dates: each step is done when it works. The best way
+              to hear about progress is to follow the
+              <a href="https://github.com/Ferdinand99/Punctual-Puffin">repository on GitHub</a>.
+            </p>
+          </header>
+
+          <ol class="roadmap">
+            <li class="milestone is-done reveal">
+              <span class="ms-marker" aria-hidden="true"><svg class="icon"><use href="assets/icons.svg#check"></use></svg></span>
+              <div class="ms-body">
+                <p class="ms-status"><span class="pill status-up"><span class="dot"></span>Done</span></p>
+                <h3>Design</h3>
+                <p>What the first version does, what it must never do, and how location events turn into time entries.</p>
+              </div>
+            </li>
+            <li class="milestone is-now reveal">
+              <span class="ms-marker" aria-hidden="true"><span class="dot is-live"></span></span>
+              <div class="ms-body">
+                <p class="ms-status"><span class="pill status-accent"><span class="dot"></span>In development</span></p>
+                <h3>The first version</h3>
+                <p>Built in slices, starting with zones, Home Assistant events, entries with breaks, absence, the weekly target and the Word timesheet. After that come the calendar, reports, PDF, tags and the solidtime import.</p>
+              </div>
+            </li>
+            <li class="milestone reveal">
+              <span class="ms-marker" aria-hidden="true"></span>
+              <div class="ms-body">
+                <p class="ms-status"><span class="pill">Planned</span></p>
+                <h3>Later</h3>
+                <p>Location from the phone itself, perhaps through the Hedgerow app on iOS; several organisations with invitations and roles; billable time, rates and amounts; and a public site with sign-up and documentation for other people.</p>
+              </div>
+            </li>
+          </ol>
+
+          <p class="later reveal">
+            <strong>Not yet:</strong> no release, no Docker image, no demo. This page will say so
+            when that changes.
+          </p>
+        </div>
+      </section>
+
+      <!-- FAQ ============================================================= -->
+      <section class="section section-alt" id="faq" aria-labelledby="faq-title">
+        <div class="wrap">
+          <header class="section-head reveal">
+            <h2 class="headline" id="faq-title">Questions.</h2>
+          </header>
+          <ul class="faq reveal">
+            <li>
+              <details>
+                <summary>When can I use it?<svg class="icon" aria-hidden="true"><use href="assets/icons.svg#chevron-down"></use></svg></summary>
+                <div class="faq-body">
+                  <p>
+                    Not yet. Punctual Puffin is in development and there is no release, no install
+                    and no date. Watch or star the
+                    <a href="https://github.com/Ferdinand99/Punctual-Puffin">repository</a> to hear
+                    about it when there is.
+                  </p>
+                </div>
+              </details>
+            </li>
+            <li>
+              <details>
+                <summary>Is it open source?<svg class="icon" aria-hidden="true"><use href="assets/icons.svg#chevron-down"></use></svg></summary>
+                <div class="faq-body">
+                  <p>
+                    Yes, under the <a href="https://github.com/Ferdinand99/Punctual-Puffin/blob/main/LICENSE">GNU AGPL-3.0</a>,
+                    like the other Hedgerow apps.
+                  </p>
+                </div>
+              </details>
+            </li>
+            <li>
+              <details>
+                <summary>Do I need Home Assistant?<svg class="icon" aria-hidden="true"><use href="assets/icons.svg#chevron-down"></use></svg></summary>
+                <div class="faq-body">
+                  <p>
+                    For tracking by place, and for workouts from a Garmin watch, yes: Home Assistant
+                    is the first source of those events. Without it you still have the timer and
+                    manual entries, projects, breaks, absence, the weekly target and the timesheets.
+                  </p>
+                </div>
+              </details>
+            </li>
+            <li>
+              <details>
+                <summary>Does it track my location?<svg class="icon" aria-hidden="true"><use href="assets/icons.svg#chevron-down"></use></svg></summary>
+                <div class="faq-body">
+                  <p>
+                    No. It is only told when you enter or leave one of your zones, and it stores
+                    those two times. It never receives or stores coordinates, and there is no map or
+                    trail of where you have been.
+                  </p>
+                </div>
+              </details>
+            </li>
+            <li>
+              <details>
+                <summary>Will it send my timesheet to anyone?<svg class="icon" aria-hidden="true"><use href="assets/icons.svg#chevron-down"></use></svg></summary>
+                <div class="faq-body">
+                  <p>
+                    Never automatically. It produces a document for you to look over, correct and
+                    deliver yourself. If an entry still needs a check, you get a clear warning
+                    before you export.
+                  </p>
+                </div>
+              </details>
+            </li>
+            <li>
+              <details>
+                <summary>What if the zone gets it wrong?<svg class="icon" aria-hidden="true"><use href="assets/icons.svg#chevron-down"></use></svg></summary>
+                <div class="faq-body">
+                  <p>
+                    You can edit or delete any entry. The waiting times before tracking starts and
+                    stops are there to absorb a jumpy GPS, and anything the app had to fix by itself,
+                    like a forgotten stop, is marked as needing a check until you approve it.
+                  </p>
+                </div>
+              </details>
+            </li>
+            <li>
+              <details>
+                <summary>Can I move over from solidtime?<svg class="icon" aria-hidden="true"><use href="assets/icons.svg#chevron-down"></use></svg></summary>
+                <div class="faq-body">
+                  <p>
+                    That is planned for the first version. The import brings across what solidtime
+                    has, and it can be run again without creating duplicates, so you can keep using
+                    solidtime next to Punctual Puffin for a while.
+                  </p>
+                </div>
+              </details>
+            </li>
+            <li>
+              <details>
+                <summary>Will there be a phone app?<svg class="icon" aria-hidden="true"><use href="assets/icons.svg#chevron-down"></use></svg></summary>
+                <div class="faq-body">
+                  <p>
+                    Not in the first version. Tracking by place directly from the phone is planned
+                    for later, perhaps through the Hedgerow app on iOS. Until then, Home Assistant is
+                    the source.
+                  </p>
+                </div>
+              </details>
+            </li>
+            <li>
+              <details>
+                <summary>Will there be a hosted version or public sign-up?<svg class="icon" aria-hidden="true"><use href="assets/icons.svg#chevron-down"></use></svg></summary>
+                <div class="faq-body">
+                  <p>
+                    Not in the first version. For now Punctual Puffin is built to run on your own
+                    server. A public site, sign-up and documentation for other people are planned
+                    for later.
+                  </p>
+                </div>
+              </details>
+            </li>
+          </ul>
+        </div>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <div class="wrap">
+        <div class="footer-top">
+          <a class="brand" href="#top">
+            <img src="favicon.svg" alt="" width="24" height="24" loading="lazy" />
+            <span>Punctual Puffin</span>
+          </a>
+          <span>Made in Norway</span>
+        </div>
+        <nav aria-label="Project links">
+          <ul class="footer-links">
+            <li><a href="https://github.com/Ferdinand99/Punctual-Puffin">GitHub</a></li>
+            <li><a href="https://github.com/Ferdinand99/Punctual-Puffin#readme">README</a></li>
+            <li><a href="https://github.com/Ferdinand99/Punctual-Puffin/issues">Issues</a></li>
+            <li><a href="https://status.hedgerow.tools/">Status</a></li>
+            <li><a href="https://github.com/Ferdinand99/Punctual-Puffin/blob/main/LICENSE">GNU AGPL-3.0</a></li>
+          </ul>
+        </nav>
+        <p class="sibling">
+          Part of <a href="https://hedgerow.tools/">Hedgerow</a>, small self-hosted apps that live
+          together, with <a href="https://hedgerow.tools/Vigilant-Vole/">Vigilant Vole</a>, a
+          lightweight uptime monitor, <a href="https://hedgerow.tools/Nimble-Newt/">Nimble Newt</a>,
+          a fast text editor, <a href="https://hedgerow.tools/Keen-Kestrel/">Keen Kestrel</a>,
+          error tracking and analytics, <a href="https://hedgerow.tools/Wise-Wren/">Wise Wren</a>,
+          Docker container updates, and <a href="https://hedgerow.tools/Faithful-Ferret/">Faithful Ferret</a>,
+          a password manager.
+        </p>
+        <p>
+          Punctual Puffin is open source under the GNU AGPL-3.0 and is in development: not
+          released yet, and not affiliated with solidtime, Home Assistant or Garmin. This site
+          uses no cookies and no analytics.
+        </p>
+        <p class="sibling">
+          Hedgerow is free and open source. If it saves you time, you can support the work on
+          <a href="https://github.com/sponsors/Ferdinand99">GitHub Sponsors</a> or
+          <a href="https://ko-fi.com/ferdinand99">Ko-fi</a>.
+        </p>
+      </div>
+    </footer>
+  </body>
+</html>
