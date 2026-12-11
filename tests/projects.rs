@@ -235,7 +235,7 @@ async fn archived_hidden_from_pickers() {
     let a = make(&app, "Praksis").await;
     make(&app, "Kurs").await;
     db(&app, move |c| {
-        set_archived(c, t0(), Actor::User(alice), a, true).unwrap();
+        set_archived(c, t0(), Actor::User(alice), ORG_ID, a, true).unwrap();
         Ok(())
     })
     .await;
@@ -251,7 +251,7 @@ async fn archived_hidden_from_pickers() {
     assert!(all.iter().any(|p| p.id == a && p.archived));
     // Bringing it back is audited too.
     db(&app, move |c| {
-        set_archived(c, t0(), Actor::User(alice), a, false).unwrap();
+        set_archived(c, t0(), Actor::User(alice), ORG_ID, a, false).unwrap();
         Ok(())
     })
     .await;
@@ -307,39 +307,42 @@ async fn pin_and_unpin() {
     let names = |ps: Vec<Project>| ps.into_iter().map(|p| p.name).collect::<Vec<_>>();
 
     db(&app, move |c| {
-        pin(c, alice, home, true).unwrap();
+        pin(c, ORG_ID, alice, home, true).unwrap();
         Ok(())
     })
     .await;
     assert_eq!(
-        names(db(&app, move |c| pinned(c, alice)).await),
+        names(db(&app, move |c| pinned(c, ORG_ID, alice)).await),
         ["Hjemmearbeid"]
     );
-    assert!(db(&app, move |c| pinned(c, bob)).await.is_empty());
+    assert!(db(&app, move |c| pinned(c, ORG_ID, bob)).await.is_empty());
 
     // Order is the order pinned; pinning twice keeps one place.
     db(&app, move |c| {
-        pin(c, alice, kurs, true).unwrap();
+        pin(c, ORG_ID, alice, kurs, true).unwrap();
         {
-            pin(c, alice, home, true).unwrap();
+            pin(c, ORG_ID, alice, home, true).unwrap();
             Ok(())
         }
     })
     .await;
     assert_eq!(
-        names(db(&app, move |c| pinned(c, alice)).await),
+        names(db(&app, move |c| pinned(c, ORG_ID, alice)).await),
         ["Hjemmearbeid", "Kurs"]
     );
 
     db(&app, move |c| {
-        pin(c, alice, home, false).unwrap();
+        pin(c, ORG_ID, alice, home, false).unwrap();
         Ok(())
     })
     .await;
-    assert_eq!(names(db(&app, move |c| pinned(c, alice)).await), ["Kurs"]);
+    assert_eq!(
+        names(db(&app, move |c| pinned(c, ORG_ID, alice)).await),
+        ["Kurs"]
+    );
     // Unpinning what is not pinned is fine.
     db(&app, move |c| {
-        pin(c, alice, home, false).unwrap();
+        pin(c, ORG_ID, alice, home, false).unwrap();
         Ok(())
     })
     .await;
@@ -351,21 +354,21 @@ async fn archived_projects_leave_the_pinned_list() {
     let alice = add_user(&app, "alice", "editor").await;
     let p = make(&app, "Praksis").await;
     db(&app, move |c| {
-        pin(c, alice, p, true).unwrap();
+        pin(c, ORG_ID, alice, p, true).unwrap();
         {
-            set_archived(c, t0(), Actor::System, p, true).unwrap();
+            set_archived(c, t0(), Actor::System, ORG_ID, p, true).unwrap();
             Ok(())
         }
     })
     .await;
-    assert!(db(&app, move |c| pinned(c, alice)).await.is_empty());
+    assert!(db(&app, move |c| pinned(c, ORG_ID, alice)).await.is_empty());
     // Restored, it is still where it was.
     db(&app, move |c| {
-        set_archived(c, t0(), Actor::System, p, false).unwrap();
+        set_archived(c, t0(), Actor::System, ORG_ID, p, false).unwrap();
         Ok(())
     })
     .await;
-    assert_eq!(db(&app, move |c| pinned(c, alice)).await.len(), 1);
+    assert_eq!(db(&app, move |c| pinned(c, ORG_ID, alice)).await.len(), 1);
 }
 
 #[tokio::test]
@@ -420,6 +423,11 @@ async fn pin_route_only_redirects_to_this_site() {
         "//example.com/",
         "/\\example.com",
         "x",
+        "/ø",
+        "/\u{2028}evil",
+        "/ /evil",
+        "/a\tb",
+        "/\r\nSet-Cookie: x=1",
     ] {
         let res = alice
             .post(&path, &[("pinned", "true"), ("next", bad)])
@@ -526,7 +534,7 @@ async fn model_changes_compose_inside_a_callers_transaction() {
     let (projects_after, audit_after) = db(&app, move |c| {
         let tx = c.transaction()?;
         insert(&tx, t0(), Actor::System, ORG_ID, &input("Kurs")).unwrap();
-        update(&tx, t0(), Actor::System, id, &input("Omdøpt")).unwrap();
+        update(&tx, t0(), Actor::System, ORG_ID, id, &input("Omdøpt")).unwrap();
         // A failing step undoes only itself, and the caller can still roll
         // the whole thing back.
         assert!(matches!(
@@ -563,14 +571,17 @@ async fn a_failed_insert_leaves_no_audit_row() {
             Err(ProjectError::UnknownClient)
         ));
         assert!(matches!(
-            update(c, t0(), Actor::System, 42, &input("x")),
+            update(c, t0(), Actor::System, ORG_ID, 42, &input("x")),
             Err(ProjectError::NotFound)
         ));
         assert!(matches!(
-            set_archived(c, t0(), Actor::System, 42, true),
+            set_archived(c, t0(), Actor::System, ORG_ID, 42, true),
             Err(ProjectError::NotFound)
         ));
-        assert!(matches!(pin(c, 1, 42, true), Err(ProjectError::NotFound)));
+        assert!(matches!(
+            pin(c, ORG_ID, 1, 42, true),
+            Err(ProjectError::NotFound)
+        ));
         Ok(())
     })
     .await;
@@ -601,9 +612,9 @@ async fn list_is_sorted_by_name_ignoring_case() {
 async fn get_finds_one_project() {
     let app = App::new().await;
     let id = make(&app, "Praksis").await;
-    let found = db(&app, move |c| get(c, id)).await.unwrap();
+    let found = db(&app, move |c| get(c, ORG_ID, id)).await.unwrap();
     assert_eq!(found.name, "Praksis");
-    assert!(db(&app, |c| get(c, 12345)).await.is_none());
+    assert!(db(&app, |c| get(c, ORG_ID, 12345)).await.is_none());
     assert!(projects::COLORS.contains(&found.color.as_str()));
 }
 
@@ -616,7 +627,7 @@ async fn names_are_trimmed_and_unchanged_saves_are_not_logged() {
     .await;
     assert_eq!(get_name(&app, id).await, "Praksis");
     db(&app, move |c| {
-        update(c, t0(), Actor::System, id, &input("Praksis")).unwrap();
+        update(c, t0(), Actor::System, ORG_ID, id, &input("Praksis")).unwrap();
         Ok(())
     })
     .await;
@@ -625,5 +636,320 @@ async fn names_are_trimmed_and_unchanged_saves_are_not_logged() {
 }
 
 async fn get_name(app: &App, id: i64) -> String {
-    db(app, move |c| get(c, id)).await.unwrap().name
+    db(app, move |c| get(c, ORG_ID, id)).await.unwrap().name
+}
+
+/// A project that belongs to a second organisation.
+async fn other_org_project(app: &App) -> i64 {
+    app.exec(
+        "INSERT INTO organisations (id, name) VALUES (2, 'Andre');
+         INSERT INTO projects (id, org_id, name, color) VALUES (50, 2, 'Fremmed', 'red')"
+            .into(),
+    )
+    .await;
+    50
+}
+
+#[tokio::test]
+async fn a_project_of_another_organisation_is_not_found() {
+    let app = App::new().await;
+    let mut alice = Web::new(&app, "alice", "admin").await;
+    let id = other_org_project(&app).await;
+    let before = db(&app, move |c| get(c, 2, id)).await.unwrap();
+
+    assert_eq!(
+        alice.get(&format!("/settings/projects/{id}")).await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        alice
+            .post(&format!("/settings/projects/{id}"), &[("name", "Tatt")])
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        alice
+            .post(
+                &format!("/settings/projects/{id}/archive"),
+                &[("archived", "true")]
+            )
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    for pinned in ["true", "false"] {
+        assert_eq!(
+            alice
+                .post(&format!("/projects/{id}/pin"), &[("pinned", pinned)])
+                .await
+                .status,
+            StatusCode::NOT_FOUND
+        );
+    }
+    // Nothing changed, nothing was pinned or logged, and the list hides it.
+    assert_eq!(db(&app, move |c| get(c, 2, id)).await.unwrap(), before);
+    assert_eq!(app.count("SELECT COUNT(*) FROM pinned_projects").await, 0);
+    assert_eq!(app.count("SELECT COUNT(*) FROM audit_log").await, 0);
+    assert!(
+        !alice
+            .get("/settings/projects")
+            .await
+            .body
+            .contains("Fremmed")
+    );
+
+    // The model agrees: organisation 1 does not see it, organisation 2 does.
+    db(&app, move |c| {
+        assert!(get(c, ORG_ID, id)?.is_none());
+        assert!(matches!(
+            update(c, t0(), Actor::System, ORG_ID, id, &input("x")),
+            Err(ProjectError::NotFound)
+        ));
+        assert!(matches!(
+            set_archived(c, t0(), Actor::System, ORG_ID, id, true),
+            Err(ProjectError::NotFound)
+        ));
+        assert!(matches!(
+            pin(c, ORG_ID, 1, id, false),
+            Err(ProjectError::NotFound)
+        ));
+        assert!(list(c, ORG_ID, true)?.is_empty());
+        assert_eq!(list(c, 2, true)?.len(), 1);
+        update(c, t0(), Actor::System, 2, id, &input("Egen")).unwrap();
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_client_of_another_organisation_cannot_be_linked() {
+    let app = App::new().await;
+    app.exec(
+        "INSERT INTO organisations (id, name) VALUES (2, 'Andre');
+         INSERT INTO clients (id, org_id, name) VALUES (9, 2, 'Fremmed kunde')"
+            .into(),
+    )
+    .await;
+    let mut alice = Web::new(&app, "alice", "editor").await;
+    let res = alice
+        .post(
+            "/settings/projects/new",
+            &[("name", "Kurs"), ("client_id", "9")],
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", res.body);
+    assert_eq!(app.count("SELECT COUNT(*) FROM projects").await, 0);
+}
+
+#[tokio::test]
+async fn archived_clients_are_not_selectable_but_a_kept_link_stays() {
+    let app = App::new().await;
+    app.exec(
+        "INSERT INTO clients (id, org_id, name) VALUES (7, 1, 'Kommune');
+         INSERT INTO clients (id, org_id, name, archived) VALUES (8, 1, 'Gammel', 1);
+         INSERT INTO projects (id, org_id, name, client_id) VALUES (60, 1, 'Praksis', 8)"
+            .into(),
+    )
+    .await;
+    let mut alice = Web::new(&app, "alice", "editor").await;
+    // Not offered for a new project, and refused when sent anyway.
+    let form = alice.get("/settings/projects/new").await;
+    assert!(form.body.contains("Kommune") && !form.body.contains("Gammel"));
+    let res = alice
+        .post(
+            "/settings/projects/new",
+            &[("name", "Kurs"), ("client_id", "8")],
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", res.body);
+    // A project that already has the archived client keeps it, and the edit
+    // form still shows it.
+    let edit = alice.get("/settings/projects/60").await;
+    assert!(edit.body.contains("Gammel"), "{}", edit.body);
+    let res = alice
+        .post(
+            "/settings/projects/60",
+            &[("name", "Praksis 2"), ("client_id", "8")],
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    assert_eq!(by_name(&app, "Praksis 2").await.client_id, Some(8));
+}
+
+#[tokio::test]
+async fn an_edit_keeps_what_the_form_leaves_out() {
+    let app = App::new().await;
+    app.exec(
+        "INSERT INTO clients (id, org_id, name) VALUES (7, 1, 'Kommune');
+         INSERT INTO projects (id, org_id, name, color, client_id) VALUES (60, 1, 'Praksis', 'blue', 7)"
+            .into(),
+    )
+    .await;
+    let mut alice = Web::new(&app, "alice", "editor").await;
+    let res = alice
+        .post("/settings/projects/60", &[("name", "Praksis 2")])
+        .await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    let p = by_name(&app, "Praksis 2").await;
+    assert_eq!((p.color.as_str(), p.client_id), ("blue", Some(7)));
+    // An empty client field is the picker's "none": it clears the client.
+    alice
+        .post(
+            "/settings/projects/60",
+            &[("name", "Praksis 2"), ("client_id", "")],
+        )
+        .await;
+    assert_eq!(by_name(&app, "Praksis 2").await.client_id, None);
+}
+
+#[tokio::test]
+async fn a_client_id_that_is_not_a_number_is_a_422_not_a_clear() {
+    let app = App::new().await;
+    app.exec(
+        "INSERT INTO clients (id, org_id, name) VALUES (7, 1, 'Kommune');
+         INSERT INTO projects (id, org_id, name, client_id) VALUES (60, 1, 'Praksis', 7)"
+            .into(),
+    )
+    .await;
+    let mut alice = Web::new(&app, "alice", "editor").await;
+    for bad in ["abc", "7x", "-3"] {
+        let res = alice
+            .post(
+                "/settings/projects/60",
+                &[("name", "Praksis"), ("client_id", bad)],
+            )
+            .await;
+        assert_eq!(
+            res.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{bad}: {}",
+            res.body
+        );
+        let res = alice
+            .post(
+                "/settings/projects/new",
+                &[("name", "Kurs"), ("client_id", bad)],
+            )
+            .await;
+        assert_eq!(res.status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
+    }
+    assert_eq!(by_name(&app, "Praksis").await.client_id, Some(7));
+    assert_eq!(app.count("SELECT COUNT(*) FROM projects").await, 1);
+}
+
+#[tokio::test]
+async fn the_name_error_sits_on_the_name_field() {
+    let app = App::new().await;
+    let mut alice = Web::new(&app, "alice", "editor").await;
+    let res = alice.post("/settings/projects/new", &[("name", " ")]).await;
+    assert_eq!(res.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(res.body.contains(r#"aria-invalid="true""#), "{}", res.body);
+    // The input points at the message (the kit writes a space before the id).
+    assert!(
+        res.body.contains("aria-describedby=\" f-name-error\""),
+        "{}",
+        res.body
+    );
+    assert!(res.body.contains(r#"id="f-name-error""#), "{}", res.body);
+    // A colour error is not the name's: it stays above the form.
+    let res = alice
+        .post(
+            "/settings/projects/new",
+            &[("name", "Kurs"), ("color", "mauve")],
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(!res.body.contains(r#"aria-invalid="true""#), "{}", res.body);
+    assert!(res.body.contains("Pick one of the colours."));
+}
+
+#[tokio::test]
+async fn a_rejected_edit_keeps_the_stored_name_as_the_title() {
+    let app = App::new().await;
+    let mut alice = Web::new(&app, "alice", "editor").await;
+    let id = make(&app, "Praksis").await;
+    let long = "y".repeat(300);
+    for typed in ["", long.as_str()] {
+        let res = alice
+            .post(&format!("/settings/projects/{id}"), &[("name", typed)])
+            .await;
+        assert_eq!(res.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(res.body.contains("<title>Praksis · "), "{}", res.body);
+        assert!(
+            res.body.contains(r#"<h1 class="page-title">Praksis</h1>"#),
+            "{}",
+            res.body
+        );
+    }
+}
+
+#[tokio::test]
+async fn writes_from_another_site_are_refused() {
+    use axum::body::Body;
+    use axum::http::{Request, header};
+    let app = App::new().await;
+    let mut alice = Web::new(&app, "alice", "editor").await;
+    let id = make(&app, "Praksis").await;
+    for path in [
+        "/settings/projects/new".to_string(),
+        format!("/settings/projects/{id}"),
+        format!("/settings/projects/{id}/archive"),
+        format!("/projects/{id}/pin"),
+    ] {
+        let req = Request::post(&path)
+            .header(header::ORIGIN, "http://evil.example")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from("name=Tatt&archived=true&pinned=true"))
+            .unwrap();
+        let res = alice.send(req).await;
+        assert_eq!(res.status, StatusCode::FORBIDDEN, "{path}");
+    }
+    assert_eq!(by_name(&app, "Praksis").await.name, "Praksis");
+    assert!(!by_name(&app, "Praksis").await.archived);
+    assert_eq!(app.count("SELECT COUNT(*) FROM projects").await, 1);
+    assert_eq!(app.count("SELECT COUNT(*) FROM pinned_projects").await, 0);
+}
+
+#[tokio::test]
+async fn a_name_with_markup_is_shown_escaped() {
+    let app = App::new().await;
+    let mut alice = Web::new(&app, "alice", "editor").await;
+    let name = r#"<script>alert(1)</script>"'&"#;
+    let res = alice
+        .post("/settings/projects/new", &[("name", name)])
+        .await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    let id = by_name(&app, name).await.id;
+    // The list also carries the flash message that names it.
+    let list = alice.get("/settings/projects").await;
+    let edit = alice.get(&format!("/settings/projects/{id}")).await;
+    for page in [&list.body, &edit.body] {
+        assert!(!page.contains("<script>alert(1)"), "{page}");
+        assert!(
+            page.contains("&lt;script&gt;alert(1)&lt;/script&gt;")
+                || page.contains("&#60;script&#62;alert(1)"),
+            "{page}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_form_sends_the_switch_off_value_before_the_switch() {
+    let app = App::new().await;
+    let mut alice = Web::new(&app, "alice", "editor").await;
+    let id = make(&app, "Praksis").await;
+    for path in [
+        "/settings/projects/new".to_string(),
+        format!("/settings/projects/{id}"),
+    ] {
+        let body = alice.get(&path).await.body;
+        let hidden = body
+            .find(r#"name="counts_toward_target" value="false""#)
+            .unwrap_or_else(|| panic!("no hidden false on {path}"));
+        let switch = body
+            .find(r#"name="counts_toward_target" value="true""#)
+            .unwrap_or_else(|| panic!("no switch on {path}"));
+        assert!(hidden < switch, "{path}");
+    }
 }

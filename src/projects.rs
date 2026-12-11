@@ -139,10 +139,17 @@ pub fn list(
     Ok(projects)
 }
 
-/// The project with `id`, if there is one.
-pub fn get(conn: &Connection, id: i64) -> rusqlite::Result<Option<Project>> {
-    conn.query_row(&format!("{SELECT} WHERE id = ?1"), [id], project_row)
-        .optional()
+/// The project with `id` in the organisation `org_id`, if there is one. A
+/// project of another organisation is not found: every lookup and write by id
+/// goes through the organisation, so an id from a request can never reach
+/// another organisation's data.
+pub fn get(conn: &Connection, org_id: i64, id: i64) -> rusqlite::Result<Option<Project>> {
+    conn.query_row(
+        &format!("{SELECT} WHERE id = ?1 AND org_id = ?2"),
+        params![id, org_id],
+        project_row,
+    )
+    .optional()
 }
 
 /// Runs `f` as one unit that also works inside the caller's transaction (a
@@ -162,7 +169,14 @@ fn atomically<T>(
 }
 
 /// The input as it will be stored: name trimmed, and every field checked.
-fn checked(conn: &Connection, input: &ProjectInput) -> Result<ProjectInput, ProjectError> {
+/// The client must be one of the organisation's and not archived, except the
+/// one the project already has (`current_client`), which stays selectable.
+fn checked(
+    conn: &Connection,
+    org_id: i64,
+    input: &ProjectInput,
+    current_client: Option<i64>,
+) -> Result<ProjectInput, ProjectError> {
     let name = input.name.trim();
     if name.is_empty() {
         return Err(ProjectError::EmptyName);
@@ -175,8 +189,9 @@ fn checked(conn: &Connection, input: &ProjectInput) -> Result<ProjectInput, Proj
     }
     if let Some(client) = input.client_id {
         let known: bool = conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM clients WHERE id = ?1 AND org_id = ?2)",
-            params![client, ORG_ID],
+            "SELECT EXISTS (SELECT 1 FROM clients
+                             WHERE id = ?1 AND org_id = ?2 AND (archived = 0 OR id = ?3))",
+            params![client, org_id, current_client],
             |r| r.get(0),
         )?;
         if !known {
@@ -209,7 +224,7 @@ pub fn insert(
     input: &ProjectInput,
 ) -> Result<i64, ProjectError> {
     atomically(conn, "puffin_project_insert", || {
-        let input = checked(conn, input)?;
+        let input = checked(conn, org_id, input, None)?;
         conn.execute(
             "INSERT INTO projects
                  (org_id, client_id, name, color, counts_toward_target, created_by, created_at)
@@ -225,7 +240,7 @@ pub fn insert(
             ],
         )?;
         let id = conn.last_insert_rowid();
-        let created = get(conn, id)?.ok_or(ProjectError::NotFound)?;
+        let created = get(conn, org_id, id)?.ok_or(ProjectError::NotFound)?;
         record_at(
             conn,
             now,
@@ -246,12 +261,13 @@ pub fn update(
     conn: &Connection,
     now: Timestamp,
     actor: Actor,
+    org_id: i64,
     id: i64,
     input: &ProjectInput,
 ) -> Result<(), ProjectError> {
     atomically(conn, "puffin_project_update", || {
-        let before = get(conn, id)?.ok_or(ProjectError::NotFound)?;
-        let input = checked(conn, input)?;
+        let before = get(conn, org_id, id)?.ok_or(ProjectError::NotFound)?;
+        let input = checked(conn, org_id, input, before.client_id)?;
         conn.execute(
             "UPDATE projects
                 SET name = ?2, color = ?3, client_id = ?4, counts_toward_target = ?5
@@ -264,7 +280,7 @@ pub fn update(
                 input.counts_toward_target
             ],
         )?;
-        let after = get(conn, id)?.ok_or(ProjectError::NotFound)?;
+        let after = get(conn, org_id, id)?.ok_or(ProjectError::NotFound)?;
         if before != after {
             record_at(
                 conn,
@@ -287,11 +303,12 @@ pub fn set_archived(
     conn: &Connection,
     now: Timestamp,
     actor: Actor,
+    org_id: i64,
     id: i64,
     archived: bool,
 ) -> Result<(), ProjectError> {
     atomically(conn, "puffin_project_archive", || {
-        let before = get(conn, id)?.ok_or(ProjectError::NotFound)?;
+        let before = get(conn, org_id, id)?.ok_or(ProjectError::NotFound)?;
         if before.archived == archived {
             return Ok(());
         }
@@ -321,15 +338,16 @@ pub fn set_archived(
 /// off. Pinning twice keeps one place.
 pub fn pin(
     conn: &Connection,
+    org_id: i64,
     user_id: i64,
     project_id: i64,
     pinned: bool,
 ) -> Result<(), ProjectError> {
     atomically(conn, "puffin_project_pin", || {
+        if get(conn, org_id, project_id)?.is_none() {
+            return Err(ProjectError::NotFound);
+        }
         if pinned {
-            if get(conn, project_id)?.is_none() {
-                return Err(ProjectError::NotFound);
-            }
             conn.execute(
                 "INSERT OR IGNORE INTO pinned_projects (user_id, project_id, position)
                  VALUES (?1, ?2,
@@ -348,14 +366,15 @@ pub fn pin(
 }
 
 /// The person's pinned projects that are not archived, in the order pinned.
-pub fn pinned(conn: &Connection, user_id: i64) -> rusqlite::Result<Vec<Project>> {
+pub fn pinned(conn: &Connection, org_id: i64, user_id: i64) -> rusqlite::Result<Vec<Project>> {
     let mut stmt = conn.prepare(
         "SELECT p.id, p.org_id, p.client_id, p.name, p.color, p.counts_toward_target, p.archived
            FROM pinned_projects pp JOIN projects p ON p.id = pp.project_id
-          WHERE pp.user_id = ?1 AND p.archived = 0
+          WHERE pp.user_id = ?1 AND p.org_id = ?2 AND p.archived = 0
           ORDER BY pp.position, p.id",
     )?;
-    stmt.query_map([user_id], project_row)?.collect()
+    stmt.query_map(params![user_id, org_id], project_row)?
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -404,6 +423,9 @@ pub struct ProjectForm {
     pub client_id: Option<i64>,
     pub counts: bool,
     pub archived: bool,
+    /// What is wrong with the name; shown at the name field.
+    pub name_error: String,
+    /// What is wrong with anything else; shown above the form.
     pub error: String,
 }
 
@@ -416,6 +438,7 @@ impl ProjectForm {
             client_id: None,
             counts: true,
             archived: false,
+            name_error: String::new(),
             error: String::new(),
         }
     }
@@ -428,6 +451,7 @@ impl ProjectForm {
             client_id: p.client_id,
             counts: p.counts_toward_target,
             archived: p.archived,
+            name_error: String::new(),
             error: String::new(),
         }
     }
@@ -487,6 +511,9 @@ struct ListPage {
 #[template(path = "project_edit.html")]
 struct EditPage {
     ctx: PageCtx,
+    /// The heading: the stored name of a project being edited, never what
+    /// was typed in a rejected form.
+    title: String,
     form: ProjectForm,
     colors: Vec<ColorChoice>,
     clients: Vec<ClientChoice>,
@@ -509,21 +536,37 @@ fn truthy(v: &str) -> bool {
     matches!(v.trim(), "true" | "on" | "1" | "yes")
 }
 
-/// What the form says. `counts_default` is what a form that does not mention
-/// the switch means: a new project counts, an edit that sends nothing turns
-/// the switch off (the browser sends nothing for an unchecked box).
-fn read_form(body: &[u8], id: i64, counts_default: bool) -> ProjectForm {
-    let mut form = ProjectForm::new();
-    form.id = id;
+/// A client id that no client has: what a `client_id` that is not a number
+/// reads as, so that the model answers "no such client" (a 422) instead of
+/// the page quietly dropping the client.
+const NO_SUCH_CLIENT: i64 = -1;
+
+/// What the form says; `base` is the project being edited (`None`: a new
+/// one). A field the form leaves out keeps the project's value (a new
+/// project: the default). The exception is the target switch: the browser
+/// sends nothing for an unchecked box, so an edit without it turns the switch
+/// off, while a new project without it counts. The page's own form always
+/// sends the switch (a hidden `false` first, the switch after it), so it never
+/// depends on either default. The edit route replaces the whole form.
+fn read_form(body: &[u8], base: Option<&Project>) -> ProjectForm {
+    let mut form = base.map_or_else(ProjectForm::new, ProjectForm::of);
     form.name = form_value(body, "name")
         .unwrap_or_default()
         .trim()
         .to_string();
-    form.color = form_value(body, "color").unwrap_or_else(|| DEFAULT_COLOR.into());
-    form.client_id = form_value(body, "client_id").and_then(|v| v.trim().parse().ok());
+    if let Some(color) = form_value(body, "color") {
+        form.color = color;
+    }
+    if let Some(raw) = form_value(body, "client_id") {
+        let raw = raw.trim();
+        form.client_id = match raw {
+            "" => None,
+            _ => Some(raw.parse().unwrap_or(NO_SUCH_CLIENT)),
+        };
+    }
     form.counts = form_value(body, "counts_toward_target")
         .map(|v| truthy(&v))
-        .unwrap_or(counts_default);
+        .unwrap_or(base.is_none());
     form
 }
 
@@ -536,17 +579,17 @@ fn input_of(form: &ProjectForm) -> ProjectInput {
     }
 }
 
-fn error_text(e: &ProjectError) -> Option<String> {
-    Some(
-        match e {
-            ProjectError::EmptyName => i18n::t("projects.err_name_empty"),
-            ProjectError::NameTooLong => i18n::t("projects.err_name_long"),
-            ProjectError::UnknownColor => i18n::t("projects.err_color"),
-            ProjectError::UnknownClient => i18n::t("projects.err_client"),
-            ProjectError::NotFound | ProjectError::Db(_) => return None,
-        }
-        .to_string(),
-    )
+/// Puts the person's mistake on the form (at the name field when it is the
+/// name). `false`: not a mistake the person can fix.
+fn show_error(form: &mut ProjectForm, e: &ProjectError) -> bool {
+    match e {
+        ProjectError::EmptyName => form.name_error = i18n::t("projects.err_name_empty").into(),
+        ProjectError::NameTooLong => form.name_error = i18n::t("projects.err_name_long").into(),
+        ProjectError::UnknownColor => form.error = i18n::t("projects.err_color").into(),
+        ProjectError::UnknownClient => form.error = i18n::t("projects.err_client").into(),
+        ProjectError::NotFound | ProjectError::Db(_) => return false,
+    }
+    true
 }
 
 /// Turns a model error that is not the person's to fix into the page error.
@@ -557,6 +600,8 @@ fn fatal(e: ProjectError) -> ApiError {
     }
 }
 
+/// The organisation's clients a project can be linked to: not archived ones,
+/// and the `selected` one (the project's own) even if it is archived.
 async fn clients_for(core: &Core, selected: Option<i64>) -> ApiResult<Vec<ClientChoice>> {
     core.with_conn(move |c| {
         let mut stmt = c.prepare(
@@ -582,19 +627,21 @@ async fn render_edit(
     user: &CurrentUser,
     jar: &SignedCookieJar,
     form: ProjectForm,
+    stored_name: Option<&str>,
 ) -> ApiResult<(SignedCookieJar, HtmlTemplate<EditPage>)> {
-    let title = if form.id == 0 {
-        i18n::t("projects.add").to_string()
-    } else {
-        form.name.clone()
+    let title = match stored_name {
+        Some(name) => name.to_string(),
+        None => i18n::t("projects.add").to_string(),
     };
     let clients = clients_for(core, form.client_id).await?;
-    let (ctx, jar) = PageCtx::build(core, Some(user), jar, title, "settings", "projects").await;
+    let (ctx, jar) =
+        PageCtx::build(core, Some(user), jar, title.clone(), "settings", "projects").await;
     let colors = form.colors();
     Ok((
         jar,
         HtmlTemplate(EditPage {
             ctx,
+            title,
             form,
             colors,
             clients,
@@ -629,10 +676,10 @@ async fn list_page(
     let (rows, has_archived) = core
         .with_conn(move |c| {
             let projects = list(c, ORG_ID, true)?;
-            let pinned: Vec<i64> = pinned(c, user_id)?.iter().map(|p| p.id).collect();
-            let mut names = c.prepare("SELECT id, name FROM clients")?;
+            let pinned: Vec<i64> = pinned(c, ORG_ID, user_id)?.iter().map(|p| p.id).collect();
+            let mut names = c.prepare("SELECT id, name FROM clients WHERE org_id = ?1")?;
             let clients: std::collections::HashMap<i64, String> = names
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .query_map([ORG_ID], |r| Ok((r.get(0)?, r.get(1)?)))?
                 .collect::<rusqlite::Result<_>>()?;
             let has_archived = projects.iter().any(|p| p.archived);
             let rows = projects
@@ -675,7 +722,7 @@ async fn new_page(
     user: CurrentUser,
     jar: SignedCookieJar,
 ) -> ApiResult<impl IntoResponse> {
-    render_edit(&core, &user, &jar, ProjectForm::new()).await
+    render_edit(&core, &user, &jar, ProjectForm::new(), None).await
 }
 
 async fn create(
@@ -685,7 +732,7 @@ async fn create(
     jar: SignedCookieJar,
     body: Bytes,
 ) -> ApiResult<Response> {
-    let mut form = read_form(&body, 0, true);
+    let mut form = read_form(&body, None);
     let input = input_of(&form);
     let (now, actor) = (puffin.clock.now(), Actor::User(user.id));
     let saved = core
@@ -700,19 +747,16 @@ async fn create(
             );
             Ok((jar, Redirect::to("/settings/projects")).into_response())
         }
-        Err(e) => match error_text(&e) {
-            Some(text) => {
-                form.error = text;
-                let page = render_edit(&core, &user, &jar, form).await?;
-                Ok((StatusCode::UNPROCESSABLE_ENTITY, page).into_response())
-            }
-            None => Err(fatal(e)),
-        },
+        Err(e) if show_error(&mut form, &e) => {
+            let page = render_edit(&core, &user, &jar, form, None).await?;
+            Ok((StatusCode::UNPROCESSABLE_ENTITY, page).into_response())
+        }
+        Err(e) => Err(fatal(e)),
     }
 }
 
 async fn load(core: &Core, id: i64) -> ApiResult<Project> {
-    core.with_conn(move |c| get(c, id))
+    core.with_conn(move |c| get(c, ORG_ID, id))
         .await?
         .ok_or(ApiError::NotFound)
 }
@@ -724,7 +768,14 @@ async fn edit_page(
     Path(id): Path<i64>,
 ) -> ApiResult<impl IntoResponse> {
     let project = load(&core, id).await?;
-    render_edit(&core, &user, &jar, ProjectForm::of(&project)).await
+    render_edit(
+        &core,
+        &user,
+        &jar,
+        ProjectForm::of(&project),
+        Some(&project.name),
+    )
+    .await
 }
 
 async fn update_project(
@@ -736,12 +787,11 @@ async fn update_project(
     body: Bytes,
 ) -> ApiResult<Response> {
     let before = load(&core, id).await?;
-    let mut form = read_form(&body, id, false);
-    form.archived = before.archived;
+    let mut form = read_form(&body, Some(&before));
     let input = input_of(&form);
     let (now, actor) = (puffin.clock.now(), Actor::User(user.id));
     let saved = core
-        .with_conn(move |c| Ok(update(c, now, actor, id, &input)))
+        .with_conn(move |c| Ok(update(c, now, actor, ORG_ID, id, &input)))
         .await?;
     match saved {
         Ok(()) => {
@@ -752,14 +802,11 @@ async fn update_project(
             );
             Ok((jar, Redirect::to("/settings/projects")).into_response())
         }
-        Err(e) => match error_text(&e) {
-            Some(text) => {
-                form.error = text;
-                let page = render_edit(&core, &user, &jar, form).await?;
-                Ok((StatusCode::UNPROCESSABLE_ENTITY, page).into_response())
-            }
-            None => Err(fatal(e)),
-        },
+        Err(e) if show_error(&mut form, &e) => {
+            let page = render_edit(&core, &user, &jar, form, Some(&before.name)).await?;
+            Ok((StatusCode::UNPROCESSABLE_ENTITY, page).into_response())
+        }
+        Err(e) => Err(fatal(e)),
     }
 }
 
@@ -777,7 +824,7 @@ async fn archive(
         .map(|v| !matches!(v.trim(), "false" | "0" | "no"))
         .unwrap_or(true);
     let (now, actor) = (puffin.clock.now(), Actor::User(user.id));
-    core.with_conn(move |c| Ok(set_archived(c, now, actor, id, archived)))
+    core.with_conn(move |c| Ok(set_archived(c, now, actor, ORG_ID, id, archived)))
         .await?
         .map_err(fatal)?;
     let key = if archived {
@@ -790,13 +837,17 @@ async fn archive(
 }
 
 /// Where to go after pinning: a path on this site, else the project list.
+/// Only a visible ASCII path that starts with a single `/` counts (no `//`,
+/// no backslash, no space or control character, nothing outside ASCII): such
+/// a value can be sent in a `Location` header as it is and never leaves the
+/// site.
 fn safe_next(next: Option<String>) -> String {
     match next {
         Some(n)
             if n.starts_with('/')
                 && !n.starts_with("//")
                 && !n.contains('\\')
-                && !n.chars().any(char::is_control) =>
+                && n.bytes().all(|b| (0x21..0x7f).contains(&b)) =>
         {
             n
         }
@@ -814,7 +865,7 @@ async fn pin_project(
         .map(|v| truthy(&v))
         .unwrap_or(true);
     let user_id = user.id;
-    core.with_conn(move |c| Ok(pin(c, user_id, id, pinned)))
+    core.with_conn(move |c| Ok(pin(c, ORG_ID, user_id, id, pinned)))
         .await?
         .map_err(fatal)?;
     Ok(Redirect::to(&safe_next(form_value(&body, "next"))).into_response())
