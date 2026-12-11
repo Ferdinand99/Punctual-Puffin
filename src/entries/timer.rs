@@ -239,12 +239,7 @@ pub fn close_stale(
         let running: Vec<Entry> = stmt
             .query_map([org_id], super::entry_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let tz: String = conn.query_row(
-            "SELECT timezone FROM organisations WHERE id = ?1",
-            [org_id],
-            |r| r.get(0),
-        )?;
-        let tz = crate::period::tz_from_name(&tz);
+        let tz = crate::period::tz_from_name(&crate::org::timezone(conn)?);
         let mut closed = Vec::new();
         for e in running {
             let zone = match e.zone_id.filter(|_| e.source == Source::Zone) {
