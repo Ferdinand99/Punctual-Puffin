@@ -113,8 +113,8 @@ pub static KIT: KitConfig = KitConfig {
         favicon: "/static/favicon.svg",
         apple_touch_icon: "/static/apple-touch-icon.png",
         manifest: "/static/site.webmanifest",
-        // Pages that later tasks add (review, zones, timesheet, calendar,
-        // reports) join this list with their pages.
+        // Pages that later tasks add (zones, timesheet, calendar, reports)
+        // join this list with their pages.
         nav: &[
             NavItem {
                 id: "today",
@@ -138,6 +138,13 @@ pub static KIT: KitConfig = KitConfig {
                 icon: "sun",
             },
             NavItem {
+                id: "review",
+                href: "/review",
+                label: "review.title",
+                short_label: "review.short",
+                icon: "alert-circle",
+            },
+            NavItem {
                 id: "settings",
                 href: "/settings",
                 label: "nav.settings",
@@ -147,6 +154,7 @@ pub static KIT: KitConfig = KitConfig {
         ],
         settings_tabs: &[
             SettingsTab::GENERAL,
+            crate::admin::TAB,
             crate::me::TAB,
             crate::projects::TAB,
             SettingsTab::USERS,

@@ -4,11 +4,17 @@
 {% block settings_content %}
 <link rel="stylesheet" href="/static/puffin.css">
 {% call m::page_header(tr("projects.title"), tr("projects.sub")) %}
+  {%- if can_edit %}
   {{ m::link_button("/settings/projects/new", tr("projects.add"), "primary", "plus") }}
+  {%- endif %}
 {% endcall %}
 
 {%- if rows.is_empty() %}
+{%- if can_edit %}
 {{ m::empty_state("box", tr("projects.empty_title"), tr("projects.empty_text"), "/settings/projects/new", tr("projects.add")) }}
+{%- else %}
+{{ m::empty_state("box", tr("projects.empty_title"), tr("projects.empty_text")) }}
+{%- endif %}
 {%- else %}
 <div class="card card-flush">
   <div class="table-wrap">
@@ -26,6 +32,7 @@
           <td data-label="{{ tr("projects.client") }}">{{ r.client }}</td>
           <td data-label="{{ tr("projects.counts_short") }}">{% if r.project.counts_toward_target %}{{ tr("common.yes") }}{% else %}{{ tr("common.no") }}{% endif %}</td>
           <td class="td-actions">
+            {%- if can_edit %}
             {%- if !r.project.archived %}
             <form method="post" action="/projects/{{ r.project.id }}/pin" class="toolbar">
               <input type="hidden" name="pinned" value="{% if r.pinned %}false{% else %}true{% endif %}">
@@ -33,6 +40,7 @@
             </form>
             {%- endif %}
             <a class="btn btn-secondary btn-sm" href="/settings/projects/{{ r.project.id }}">{{ m::icon("pencil") }}<span>{{ tr("common.edit") }}</span></a>
+            {%- endif %}
           </td>
         </tr>
         {%- endfor %}

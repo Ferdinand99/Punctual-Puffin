@@ -142,6 +142,26 @@ pub fn member(conn: &Connection, user_id: i64) -> rusqlite::Result<Option<Member
     .optional()
 }
 
+/// Makes the member row of every active user who has none yet (someone added
+/// on the Users page who has not signed in), so that lists of people show
+/// them. Reads first: it writes only when a row is missing.
+pub fn ensure_members(conn: &Connection) -> rusqlite::Result<()> {
+    let missing: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM users u WHERE u.active = 1
+                          AND NOT EXISTS (SELECT 1 FROM members m WHERE m.user_id = u.id))",
+        [],
+        |r| r.get(0),
+    )?;
+    if missing {
+        conn.execute(
+            "INSERT OR IGNORE INTO members (user_id, org_id)
+             SELECT id, ?1 FROM users WHERE active = 1",
+            params![ORG_ID],
+        )?;
+    }
+    Ok(())
+}
+
 /// The members of the organisation whose user is active, by name.
 pub fn members(conn: &Connection, org_id: i64) -> rusqlite::Result<Vec<Member>> {
     let mut stmt = conn.prepare(&format!(

@@ -449,8 +449,19 @@ async fn projects_are_shared_by_every_member() {
     assert!(page.body.contains("Hjemmearbeid"));
     // The tab is in the settings menu for everyone.
     assert!(page.body.contains("/settings/projects"));
-    // Anyone may add one; it is the same list.
+    // Every member who may write adds to the same list; a viewer only
+    // reads.
     let res = bob
+        .post("/settings/projects/new", &[("name", "Trening")])
+        .await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN, "{}", res.body);
+    assert!(
+        !page.body.contains("/settings/projects/new"),
+        "{}",
+        page.body
+    );
+    let mut carol = Web::new(&app, "carol", "editor").await;
+    let res = carol
         .post("/settings/projects/new", &[("name", "Trening")])
         .await;
     assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);

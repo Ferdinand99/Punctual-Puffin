@@ -1,0 +1,18 @@
+{% extends "kit/settings_layout.html" %}
+{% import "kit/macros.html" as m %}
+
+{% block settings_content %}
+<link rel="stylesheet" href="/static/puffin.css">
+{% call m::page_header(name.as_str(), tr("org.person_sub"), "/settings/org", tr("org.title")) %}{% endcall %}
+
+<form class="form form-narrow" method="post" action="{{ action }}">
+  <div class="card">
+    {{ m::field_text("target", tr("me.target"), form.target, "text", "37,5", tr1("me.target_help", "week", week), false, "off", form.target_error) }}
+    {{ m::field_text("vacation_days", tr1("me.vacation_days", "year", year), form.vacation_days, "text", default_days.to_string(), tr2("me.vacation_days_help", "days", default_days, "year", year), false, "off", form.vacation_error) }}
+  </div>
+  <div class="form-actions">
+    {{ m::link_button("/settings/org", tr("common.cancel"), "secondary") }}
+    {{ m::button(tr("common.save")) }}
+  </div>
+</form>
+{% endblock %}

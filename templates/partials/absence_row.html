@@ -5,6 +5,9 @@
     <span class="list-main">
       <span class="list-title list-title-wrap">{{ a.kind }}</span>
       <span class="list-sub"><span class="num">{{ a.day }}</span>{% if !a.note.is_empty() %} · {{ a.note }}{% endif %}</span>
+      {%- if !a.review.is_empty() %}
+      <span class="pf-badges"><span class="badge pf-badge-review">{{ a.review }}</span></span>
+      {%- endif %}
     </span>
     <span class="list-trail"><span class="num pf-hours">{{ a.length }}</span><svg class="icon list-chevron" aria-hidden="true"><use href="/static/icons.svg#chevron-right"></use></svg></span>
   </a>

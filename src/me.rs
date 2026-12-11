@@ -108,7 +108,7 @@ pub fn fmt_weekly_target(minutes: i64) -> String {
 }
 
 /// Vacation days as typed; `None` when empty (the default applies).
-fn parse_vacation_days(s: &str) -> Result<Option<i64>, ()> {
+pub(crate) fn parse_vacation_days(s: &str) -> Result<Option<i64>, ()> {
     let s = s.trim();
     if s.is_empty() {
         return Ok(None);
@@ -517,6 +517,7 @@ async fn submit(
     jar: SignedCookieJar,
     body: Bytes,
 ) -> ApiResult<Response> {
+    crate::access::require_write(&user)?;
     let now = puffin.clock.now();
     let uid = user.id;
     let (org, today) = today_of(&core, &puffin).await?;

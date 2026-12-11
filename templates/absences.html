@@ -5,6 +5,22 @@
 <link rel="stylesheet" href="/static/puffin.css">
 {% call m::page_header(tr("absences.title"), tr("absences.sub")) %}{% endcall %}
 
+{%- if let Some(p) = picker %}
+<form class="toolbar pf-picker" method="get" action="/absences">
+  <input type="hidden" name="year" value="{{ year_field }}">
+  <label class="label" for="f-user">{{ tr("people.show") }}</label>
+  <select id="f-user" name="user">
+    {%- for c in p.people %}
+    <option value="{{ c.id }}"{% if c.selected %} selected{% endif %}>{{ c.name }}</option>
+    {%- endfor %}
+  </select>
+  {{ m::button(tr("people.go"), "secondary", "", "submit", "sm") }}
+</form>
+{%- endif %}
+{%- if !other_name.is_empty() %}
+{{ m::callout("info", tr1("people.viewing", "name", other_name)) }}
+{%- endif %}
+
 <nav class="toolbar pf-week-nav" aria-label="{{ tr("absences.year_nav") }}">
   <a class="btn btn-secondary btn-sm" href="{{ prev_href }}">{{ m::icon("chevron-left") }}<span>{{ year - 1 }}</span></a>
   <span class="pf-strip-title num">{{ year }}</span>
@@ -15,16 +31,20 @@
   <span class="pf-strip-title">{{ tr1("absences.vacation_title", "year", vacation.year) }}</span>
   {% include "partials/vacation.html" %}
 </div>
-{%- if !vacation.known() %}
+{%- if !vacation.known() && other_name.is_empty() %}
 <p class="section-foot"><a href="/settings/me">{{ tr("absences.set_target") }}</a></p>
 {%- endif %}
 
+{%- if can_edit %}
 <section class="section" aria-labelledby="add-title">
   {% call m::section_head(tr("absences.add"), tr("absences.add_sub"), "add-title") %}{% endcall %}
   <form class="form form-narrow" method="post" action="{{ form.action() }}">
     <div class="card">
       {%- if !form.error.is_empty() %}
       {{ m::callout("danger", form.error) }}
+      {%- endif %}
+      {%- if !user_field.is_empty() %}
+      <input type="hidden" name="user" value="{{ user_field }}">
       {%- endif %}
       {% include "partials/absence_fields.html" %}
       {{ m::field_text("to", tr("absences.to"), form.to, "date", "", tr("absences.to_help")) }}
@@ -34,6 +54,7 @@
     </div>
   </form>
 </section>
+{%- endif %}
 
 <section class="section" aria-labelledby="list-title">
   {% call m::section_head(tr1("absences.list_title", "year", year), "", "list-title") %}
