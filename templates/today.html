@@ -1,0 +1,11 @@
+{% extends "kit/layout.html" %}
+{% import "kit/macros.html" as m %}
+
+{% block head %}
+  <link rel="stylesheet" href="/static/puffin.css">
+{% endblock %}
+
+{% block content %}
+{% call m::page_header(tr("today.title"), tr("today.sub")) %}
+{% endcall %}
+{% endblock %}

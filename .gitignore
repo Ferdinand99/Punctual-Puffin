@@ -1,0 +1,28 @@
+# Rust build output
+/target/
+
+# Local override that points the vole-kit dependency at a sibling checkout
+# ([patch] to a Vigilant Vole checkout). Each developer creates their own; CI
+# and releases use the git tag from Cargo.toml.
+/.cargo/config.toml
+
+# vole-kit's shared askama templates, copied in at build time. The source of
+# truth lives in vole-kit; never edit or commit the copies.
+/templates/kit/
+
+# Runtime data: databases and session keys from local runs
+/data/
+*.sqlite*
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+
+# Editors and OS files
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store
+Thumbs.db

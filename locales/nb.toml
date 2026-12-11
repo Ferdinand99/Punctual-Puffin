@@ -1,0 +1,35 @@
+# Punctual Puffins egne grensesnitttekster (norsk bokmål). Kjernetekstene
+# (innlogging, oppsett, brukere, Sikkerhet, Generelt, layouten) kommer fra
+# vole-kit; en nøkkel kan bare finnes ett av stedene.
+
+[today]
+title = "I dag"
+sub = "Tiden din i dag."
+
+[login]
+subtitle = "Velkommen tilbake. Logg inn for å føre timene dine."
+
+[setup]
+site_name_placeholder = "Våre timelister…"
+tz_after = ". Dette kan endres i Innstillinger."
+
+[users]
+roles_help = "Alle fører sin egen tid. Administratorer kan også se og rette alles tid og styre brukere, prosjekter og innstillinger."
+
+[tokens]
+sub = "Puffin har ingen API-tokens."
+scope_read_sub = "Tidsoppføringer"
+
+[auth]
+all_set = "Alt er klart. Timelisten din er klar."
+setup_token_required = "Denne instansen krever en oppsettsnøkkel. Åpne /setup?token=… med verdien av PUFFIN_SETUP_TOKEN fra serverens konfigurasjon, eller bruk oppsettslenken i serverloggen (`docker logs`)."
+
+[error]
+back = "Tilbake til I dag"
+
+# Tekster til kitets Generelt-side
+# (vole_kit::i18n::catalog::GENERAL_PRODUCT_KEYS).
+
+[general]
+sub = "Hvordan denne instansen navngir seg selv, hvor den nås og hvordan den holder tid."
+base_url_help = "Der folk når denne instansen: brukes i lenker og Home Assistant-oppskriftene. Hvis PUFFIN_PUBLIC_URL er satt på serveren, erstatter den dette ved hver oppstart."

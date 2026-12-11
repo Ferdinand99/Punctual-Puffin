@@ -1,0 +1,35 @@
+# Punctual Puffin's own interface strings (English, the source). Core strings
+# (sign-in, setup, users, Security, General, the layout) come from vole-kit; a
+# key may live in only one of the two.
+
+[today]
+title = "Today"
+sub = "Your time today."
+
+[login]
+subtitle = "Welcome back. Log in to track your time."
+
+[setup]
+site_name_placeholder = "Our time sheets…"
+tz_after = ". You can change this in Settings."
+
+[users]
+roles_help = "Everyone keeps their own time. Admins can also see and correct everyone’s time and manage users, projects and settings."
+
+[tokens]
+sub = "Puffin has no API tokens."
+scope_read_sub = "Time entries"
+
+[auth]
+all_set = "You’re all set. Your time sheet is ready."
+setup_token_required = "This instance needs a setup token. Open /setup?token=… with the value of PUFFIN_SETUP_TOKEN from the server’s configuration, or use the setup link in the server log (`docker logs`)."
+
+[error]
+back = "Back to Today"
+
+# Texts of the kit's General page
+# (vole_kit::i18n::catalog::GENERAL_PRODUCT_KEYS).
+
+[general]
+sub = "How this instance names itself, where it is reached and how it tells time."
+base_url_help = "Where people reach this instance: used in links and the Home Assistant recipes. If PUFFIN_PUBLIC_URL is set on the server, it replaces this at every start."

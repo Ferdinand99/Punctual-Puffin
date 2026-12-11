@@ -1,0 +1,171 @@
+//! Punctual Puffin: a self-hosted time tracker with location-based entries.
+//!
+//! Sign-in, setup, users, Security and General come from vole-kit. This crate
+//! is the skeleton: the product configuration, the database with its own
+//! migration set, the process configuration, the clock and the router, which
+//! mounts the kit's routers (see [`router`]).
+
+#![forbid(unsafe_code)]
+
+pub mod clock;
+pub mod config;
+pub mod db;
+pub mod product;
+pub mod server;
+
+use std::net::IpAddr;
+use std::path::Path;
+use std::sync::Arc;
+
+use askama::Template;
+use axum::extract::State;
+use axum::middleware::{from_fn, from_fn_with_state, map_response};
+use axum::response::Redirect;
+use axum::routing::get;
+use axum::{Extension, Router};
+use axum_extra::extract::cookie::SignedCookieJar;
+use vole_kit::auth::{CurrentUser, guard, pages as kit_pages};
+use vole_kit::db::settings;
+use vole_kit::http::headers;
+use vole_kit::http::ratelimit::TokenBuckets;
+use vole_kit::http::{ApiResult, HtmlTemplate};
+use vole_kit::i18n::{self, Tr as _};
+use vole_kit::page::PageCtx;
+use vole_kit::state::Core;
+
+use crate::clock::{Clock, SystemClock};
+
+pub use product::{VERSION, install};
+
+/// Why Puffin could not start.
+pub type StartError = Box<dyn std::error::Error + Send + Sync>;
+
+/// A running Puffin: the kit's state and what the zone and workout inputs
+/// share.
+#[derive(Clone)]
+pub struct Puffin {
+    pub core: Core,
+    /// Where "now" comes from (the system clock, or a manual one in tests).
+    pub clock: Arc<dyn Clock>,
+    /// Webhook requests per key.
+    pub hook_budgets: Arc<TokenBuckets<i64>>,
+    /// Webhook requests with an unknown key, per client address.
+    pub hook_fail_budgets: Arc<TokenBuckets<IpAddr>>,
+    /// Wakes the zone ticker when an event arrives.
+    pub zone_wake: Arc<tokio::sync::Notify>,
+}
+
+/// Installs the configuration, opens and migrates the database in
+/// `data_dir` and returns the state. `public_url` (`PUFFIN_PUBLIC_URL`), when
+/// given, is stored in the `base_url` setting, which the kit's same-origin
+/// checks and the Home Assistant recipes read; without one the setting keeps
+/// what the General page saved.
+pub async fn start(data_dir: &Path, public_url: Option<&str>) -> Result<Puffin, StartError> {
+    start_with_clock(data_dir, public_url, Arc::new(SystemClock)).await
+}
+
+/// [`start`] with another clock (tests drive a [`clock::ManualClock`]).
+pub async fn start_with_clock(
+    data_dir: &Path,
+    public_url: Option<&str>,
+    clock: Arc<dyn Clock>,
+) -> Result<Puffin, StartError> {
+    install();
+    std::fs::create_dir_all(data_dir).map_err(|e| {
+        format!(
+            "can't create the data directory {}: {e}",
+            data_dir.display()
+        )
+    })?;
+    let pool = vole_kit::db::build_pool(&data_dir.join(product::DB_FILE));
+    let report = vole_kit::db::migrate(&pool, &data_dir.join("backups")).await?;
+    if !report.applied.is_empty() {
+        tracing::info!(applied = ?report.applied, "database migrated");
+    }
+    let http = reqwest::Client::builder()
+        .user_agent(product::USER_AGENT)
+        .build()?;
+    let core = Core::new(
+        pool,
+        vole_kit::auth::load_or_create_key(data_dir),
+        http,
+        &product::KIT,
+    );
+    if let Some(url) = public_url.map(str::to_string) {
+        core.with_conn(move |c| settings::set(c, settings::BASE_URL, &url))
+            .await?;
+    }
+    Ok(Puffin {
+        core,
+        clock,
+        hook_budgets: Arc::new(TokenBuckets::new()),
+        hook_fail_budgets: Arc::new(TokenBuckets::new()),
+        zone_wake: Arc::new(tokio::sync::Notify::new()),
+    })
+}
+
+/// The whole app: Puffin's pages, the kit's pages, static files and the
+/// health probe, behind the kit's middleware.
+pub fn router(puffin: Puffin) -> Router {
+    let core = puffin.core.clone();
+    // Pages that need a signed-in user: Puffin's own, then the kit's
+    // (settings, users, security). Sign-in guards them all.
+    let protected = Router::new()
+        .route("/", get(today))
+        .route("/settings", get(settings_home))
+        .merge(kit_pages::router())
+        .route_layer(from_fn_with_state(core.clone(), guard::require_auth));
+    // Programs, not browsers: the machine headers on every answer. The hook
+    // endpoints (`/api/hooks/*`) are mounted here by the tasks that add them.
+    let machines = Router::new().layer(map_response(headers::machine));
+    // Sign-in, first-run setup, logout, health and static files.
+    let public = Router::new()
+        .route("/healthz", get(vole_kit::http::healthz))
+        .route("/static/{*path}", get(vole_kit::http::assets::static_asset))
+        .merge(machines)
+        .merge(kit_pages::public_router());
+    protected
+        .merge(public)
+        .fallback(vole_kit::http::error::not_found)
+        .layer(Extension(puffin))
+        .layer(from_fn_with_state(core.clone(), guard::csrf_guard))
+        .layer(from_fn_with_state(core.clone(), vole_kit::i18n::layer))
+        .layer(from_fn(vole_kit::http::error::negotiate))
+        .layer(from_fn(headers::security_headers))
+        .with_state(core)
+}
+
+#[derive(Template)]
+#[template(path = "today.html")]
+struct TodayPage {
+    ctx: PageCtx,
+}
+
+/// `GET /`: "Today", the first page. Empty for now; later tasks fill it with
+/// the running timer, quick-start buttons and the day's entries.
+async fn today(
+    State(core): State<Core>,
+    user: CurrentUser,
+    jar: SignedCookieJar,
+) -> ApiResult<(SignedCookieJar, HtmlTemplate<TodayPage>)> {
+    let (ctx, jar) = PageCtx::build(
+        &core,
+        Some(&user),
+        &jar,
+        i18n::t("today.title"),
+        "today",
+        "",
+    )
+    .await;
+    Ok((jar, HtmlTemplate(TodayPage { ctx })))
+}
+
+/// The Settings nav item: the first tab the user may open (General for
+/// admins, Security for everyone else).
+async fn settings_home(user: CurrentUser) -> Redirect {
+    Redirect::to(if user.is_admin() {
+        "/settings/general"
+    } else {
+        "/settings/security"
+    })
+}

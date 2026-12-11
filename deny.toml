@@ -1,0 +1,19 @@
+# cargo-deny configuration, used by the Audit workflow (advisories only).
+[advisories]
+ignore = [
+    # basic-toml is unmaintained. askama's derive macro uses it at build time to
+    # read askama.toml; it never sees untrusted input. Drop when askama moves off it.
+    { id = "RUSTSEC-2026-0374", reason = "build-time only, via askama_derive; no untrusted input" },
+]
+
+[sources]
+# Crates come from crates.io, with two git exceptions: vole-kit (this project's
+# shared kit, pinned by tag in Cargo.toml) and the deadpool-sqlite fork it uses
+# to get rusqlite 0.41. Remove the fork when the crates.io release supports it.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = [
+    "https://github.com/Ferdinand99/Vigilant-Vole",
+    "https://github.com/Ferdinand99/deadpool",
+]
