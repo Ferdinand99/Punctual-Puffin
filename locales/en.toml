@@ -246,3 +246,4 @@ err_target_uneven = "The target must split into five equal days in whole minutes
 err_target_high = "The target can be at most 120 hours, so that a full day is at most 24 hours."
 err_vacation_days = "Enter a whole number of days from 0 to 366, or leave it empty."
 err_project = "That project does not exist or is archived."
+err_target_full_days = "You have a full day of absence on {day}, and a full day needs a weekly target. Change those days to hours first, or keep a target."

@@ -1456,3 +1456,258 @@ async fn an_unknown_kind_is_refused() {
         AbsenceKind::Sickness
     );
 }
+
+// ---------------------------------------------------------------------------
+// Fix round 2: a full day follows the target in effect on its day
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn holiday_booked_ahead_follows_a_later_target_change() {
+    // The re-review's probe Q1: a July holiday week booked in May at 37,5 h,
+    // then 30 h from June.
+    let clock = Arc::new(ManualClock::new(at("2026-05-06T09:00:00Z")));
+    let app = App::with_clock(clock.clone()).await;
+    let mut alice = Web::new(&app, "alice", "editor").await;
+    let alice_id = uid(&app, "alice").await;
+    alice.post("/settings/me", &[("target", "37,5")]).await;
+    let res = alice
+        .post(
+            "/absences",
+            &[
+                ("kind", "holiday"),
+                ("day", "2026-07-06"),
+                ("to", "2026-07-10"),
+                ("full_day", "true"),
+            ],
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    assert!(
+        absences_of(&app, alice_id)
+            .await
+            .iter()
+            .all(|a| a.minutes == 450)
+    );
+    clock.set(at("2026-06-10T09:00:00Z"));
+    let res = alice.post("/settings/me", &[("target", "30")]).await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    // The full days are now 6 hours: the week is exactly its target.
+    assert!(
+        absences_of(&app, alice_id)
+            .await
+            .iter()
+            .all(|a| a.full_day && a.minutes == 360)
+    );
+    let t = week_totals_of(&app, alice_id, date(2026, 7, 6)).await;
+    assert_eq!((t.holiday_s, t.target_s), (1800 * 60, Some(1800 * 60)));
+    assert_eq!(t.deviation_s, Some(0));
+    let page = alice.get("/entries?week=2026-W28").await;
+    assert!(
+        page.body.contains("counts 30,00 of 30,00 h"),
+        "{}",
+        page.body
+    );
+    assert!(page.body.contains("Full day · 6,00 h"), "{}", page.body);
+    // Nothing is stored for a full day: there is one source.
+    assert_eq!(
+        app.count("SELECT COUNT(*) FROM absences WHERE minutes IS NOT NULL")
+            .await,
+        0
+    );
+    // A note edit changes nothing else.
+    let id = absences_of(&app, alice_id).await[0].id;
+    let res = alice
+        .post(
+            &format!("/absences/{id}"),
+            &[
+                ("kind", "holiday"),
+                ("day", "2026-07-06"),
+                ("full_day", "true"),
+                ("note", "Summer"),
+            ],
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    assert_eq!(absences_of(&app, alice_id).await[0].minutes, 360);
+    let t = week_totals_of(&app, alice_id, date(2026, 7, 6)).await;
+    assert_eq!(t.deviation_s, Some(0));
+}
+
+#[tokio::test]
+async fn a_change_mid_week_covers_the_full_days_of_that_week() {
+    // The re-review's probe Q2: Monday is a full day at 37,5 h, Tuesday to
+    // Friday 6 hours of work, and 30 h is saved on Wednesday.
+    let clock = Arc::new(ManualClock::new(at("2026-03-04T09:00:00Z")));
+    let app = App::with_clock(clock.clone()).await;
+    let mut alice = Web::new(&app, "alice", "editor").await;
+    let alice_id = uid(&app, "alice").await;
+    let praksis = project(&app, "Praksis", true).await;
+    alice.post("/settings/me", &[("target", "37,5")]).await;
+    clock.set(at("2026-06-08T07:00:00Z"));
+    alice.post("/absences", &holiday("2026-06-08")).await;
+    for day in ["2026-06-09", "2026-06-10", "2026-06-11", "2026-06-12"] {
+        work(&app, alice_id, praksis, day, "08:00", "14:00").await;
+    }
+    let before = week_totals_of(&app, alice_id, date(2026, 6, 8)).await;
+    assert_eq!(before.deviation_s, Some(-6 * 3600));
+    clock.set(at("2026-06-10T09:00:00Z"));
+    alice.post("/settings/me", &[("target", "30")]).await;
+    let after = week_totals_of(&app, alice_id, date(2026, 6, 8)).await;
+    assert_eq!(after.deviation_s, Some(0));
+    for path in ["/", "/entries?week=2026-W24"] {
+        let page = alice.get(path).await;
+        assert!(
+            page.body.contains("counts 30,00 of 30,00 h"),
+            "{path}: {}",
+            page.body
+        );
+        assert!(
+            page.body.contains("text-ok\">0,00</span>"),
+            "{path}: {}",
+            page.body
+        );
+    }
+    // The week before keeps 37,5 h.
+    let w23 = alice.get("/entries?week=2026-W23").await;
+    assert!(w23.body.contains("of 37,50 h"), "{}", w23.body);
+}
+
+#[tokio::test]
+async fn a_range_across_a_target_step_gets_each_days_length() {
+    let app = app().await;
+    let mut alice = Web::new(&app, "alice", "editor").await;
+    let alice_id = uid(&app, "alice").await;
+    set_target(&app, alice_id, Some(2250)).await;
+    db(&app, move |c| {
+        org::set_weekly_target(c, alice_id, date(2026, 6, 8), Some(1800))
+    })
+    .await;
+    let res = alice
+        .post(
+            "/absences",
+            &[
+                ("kind", "holiday"),
+                ("day", "2026-06-01"),
+                ("to", "2026-06-12"),
+                ("full_day", "true"),
+            ],
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    let minutes: Vec<i64> = absences_of(&app, alice_id)
+        .await
+        .iter()
+        .map(|a| a.minutes)
+        .collect();
+    assert_eq!(minutes, [450, 450, 450, 450, 450, 360, 360, 360, 360, 360]);
+    for monday in [date(2026, 6, 1), date(2026, 6, 8)] {
+        let t = week_totals_of(&app, alice_id, monday).await;
+        assert_eq!(t.deviation_s, Some(0), "{monday}");
+    }
+    let page = alice.get("/absences?year=2026").await;
+    assert!(page.body.contains("10 of 25 days used"), "{}", page.body);
+}
+
+#[tokio::test]
+async fn clearing_the_target_is_refused_while_full_days_need_it() {
+    let clock = Arc::new(ManualClock::new(at("2026-06-10T09:00:00Z")));
+    let app = App::with_clock(clock.clone()).await;
+    let mut alice = Web::new(&app, "alice", "editor").await;
+    let alice_id = uid(&app, "alice").await;
+    set_target(&app, alice_id, Some(2250)).await;
+    alice.post("/absences", &holiday("2026-07-06")).await;
+    for none in ["", "0"] {
+        let res = alice.post("/settings/me", &[("target", none)]).await;
+        assert_eq!(res.status, StatusCode::UNPROCESSABLE_ENTITY, "{none:?}");
+        assert!(
+            res.body.contains("full day of absence on Jul 6, 2026"),
+            "{}",
+            res.body
+        );
+        assert_eq!(
+            target_at(&app, alice_id, date(2026, 7, 6)).await,
+            Some(2250)
+        );
+    }
+    assert_eq!(app.count("SELECT COUNT(*) FROM member_targets").await, 1);
+    // A full day before this week does not stop it.
+    db(&app, move |c| {
+        c.execute("DELETE FROM absences", [])?;
+        Ok(())
+    })
+    .await;
+    alice.post("/absences", &holiday("2026-06-01")).await;
+    let res = alice.post("/settings/me", &[("target", "")]).await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    assert_eq!(target_at(&app, alice_id, date(2026, 6, 8)).await, None);
+    assert_eq!(
+        target_at(&app, alice_id, date(2026, 6, 1)).await,
+        Some(2250)
+    );
+    assert_eq!(absences_of(&app, alice_id).await[0].minutes, 450);
+}
+
+#[tokio::test]
+async fn a_part_day_after_the_target_was_cleared_keeps_the_balance() {
+    // Targets all year, cleared in October, then 3,75 h holiday in November:
+    // measured by the last target before it.
+    let clock = Arc::new(ManualClock::new(at("2026-10-07T09:00:00Z")));
+    let app = App::with_clock(clock.clone()).await;
+    let mut alice = Web::new(&app, "alice", "editor").await;
+    let alice_id = uid(&app, "alice").await;
+    set_target(&app, alice_id, Some(2250)).await;
+    for day in ["2026-06-01", "2026-06-02", "2026-06-03", "2026-06-04"] {
+        alice.post("/absences", &holiday(day)).await;
+    }
+    let res = alice.post("/settings/me", &[("target", "")]).await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    let res = alice
+        .post(
+            "/absences",
+            &[
+                ("kind", "holiday"),
+                ("day", "2026-11-02"),
+                ("full_day", "false"),
+                ("hours", "3,75"),
+            ],
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    let page = alice.get("/absences?year=2026").await;
+    assert!(page.body.contains("4,5 of 25 days used"), "{}", page.body);
+    assert!(!page.body.contains("Set a weekly target"), "{}", page.body);
+}
+
+#[tokio::test]
+async fn target_steps_must_be_real_mondays() {
+    let app = app().await;
+    Web::new(&app, "alice", "editor").await;
+    let alice_id = uid(&app, "alice").await;
+    for bad in ["2026-6-8", "2026-06-08 00:00", "2026-06-09", "x"] {
+        let res = app
+            .puffin
+            .core
+            .with_conn(move |c| {
+                c.execute(
+                    "INSERT INTO member_targets (user_id, valid_from, weekly_target_min)
+                     VALUES (?1, ?2, 2250)",
+                    rusqlite::params![alice_id, bad],
+                )
+            })
+            .await;
+        assert!(res.is_err(), "{bad}");
+    }
+    // A full day with stored minutes, or a part of a day without, is refused.
+    for (full, minutes) in [("1", "450"), ("0", "NULL")] {
+        let sql = format!(
+            "INSERT INTO absences (org_id, user_id, day, kind, minutes, full_day)
+             VALUES (1, {alice_id}, '2026-06-08', 'holiday', {minutes}, {full})"
+        );
+        let res = app
+            .puffin
+            .core
+            .with_conn(move |c| c.execute_batch(&sql))
+            .await;
+        assert!(res.is_err(), "{full} {minutes}");
+    }
+}

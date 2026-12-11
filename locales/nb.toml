@@ -246,3 +246,4 @@ err_target_uneven = "Målet må deles i fem like dager i hele minutter, for ekse
 err_target_high = "Ukemålet kan være høyst 120 timer, slik at en hel dag er høyst 24 timer."
 err_vacation_days = "Skriv et helt antall dager fra 0 til 366, eller la feltet stå tomt."
 err_project = "Prosjektet finnes ikke eller er arkivert."
+err_target_full_days = "Du har en hel dag fravær {day}, og en hel dag trenger et ukemål. Gjør de dagene om til timer først, eller behold et ukemål."

@@ -76,7 +76,8 @@ CREATE TABLE members (
 CREATE TABLE member_targets (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    valid_from TEXT NOT NULL CHECK (date(valid_from) = valid_from AND strftime('%w', valid_from) = '1'),
+    -- IS, not =: date() of a malformed value is NULL, and a NULL check passes.
+    valid_from TEXT NOT NULL CHECK (date(valid_from) IS valid_from AND strftime('%w', valid_from) IS '1'),
     weekly_target_min INTEGER CHECK (weekly_target_min IS NULL
         OR (weekly_target_min BETWEEN 5 AND 7200 AND weekly_target_min % 5 = 0)),
     UNIQUE (user_id, valid_from)
@@ -177,9 +178,10 @@ CREATE TABLE absences (
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     day TEXT NOT NULL,
     kind TEXT NOT NULL CHECK (kind IN ('holiday', 'sickness')),
-    minutes INTEGER NOT NULL CHECK (minutes BETWEEN 1 AND 1440),
-    -- A full day: counts as one day of the vacation balance, whatever the
-    -- weekly target is later.
+    -- The minutes of a part of a day. A full day stores none: it is a fifth
+    -- of the weekly target in effect on its day, so it follows the target.
+    minutes INTEGER,
+    -- A full day: counts as one day of the vacation balance.
     full_day INTEGER NOT NULL DEFAULT 0 CHECK (full_day IN (0, 1)),
     note TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'ok' CHECK (status IN ('ok', 'needs_review')),
@@ -188,6 +190,8 @@ CREATE TABLE absences (
     updated_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    CHECK ((full_day = 1 AND minutes IS NULL)
+        OR (full_day = 0 AND minutes IS NOT NULL AND minutes BETWEEN 1 AND 1440)),
     CHECK ((status = 'ok') = (review_reason IS NULL))
 );
 CREATE INDEX absences_user_day ON absences(user_id, day);

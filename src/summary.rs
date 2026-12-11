@@ -121,10 +121,9 @@ pub fn totals(
 }
 
 /// How much of the year's vacation is used. A full day counts as one day,
-/// whatever the weekly target was when it was saved (so changing the target
-/// later does not move the balance); a part of a day counts as its minutes
-/// divided by the length of a full day on that day, so half a day counts as
-/// 0,5.
+/// whatever the weekly target (so changing the target does not move the
+/// balance); a part of a day counts as its minutes divided by the length of
+/// a full day on that day, so half a day counts as 0,5.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct VacationBalance {
     /// The person's vacation days for the year.

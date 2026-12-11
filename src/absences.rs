@@ -52,6 +52,9 @@ pub struct Absence {
     /// The local date.
     pub day: civil::Date,
     pub kind: AbsenceKind,
+    /// The minutes: those stored for a part of a day; for a full day a fifth
+    /// of the weekly target in effect on its day (nothing is stored for a
+    /// full day, so it follows the target; 0 if that day has no target).
     pub minutes: i64,
     /// A full day: one day of the vacation balance.
     pub full_day: bool,
@@ -158,7 +161,8 @@ fn absence_row(r: &Row<'_>) -> rusqlite::Result<Absence> {
             .parse()
             .map_err(|e| bad(3, format!("not a date ({day:?}): {e}")))?,
         kind: AbsenceKind::parse(&kind).ok_or_else(|| bad(4, format!("kind {kind:?}")))?,
-        minutes: r.get(5)?,
+        // A full day's minutes come from the weekly target (`resolve`).
+        minutes: r.get::<_, Option<i64>>(5)?.unwrap_or(0),
         full_day: r.get(6)?,
         note: r.get(7)?,
         status: Status::parse(&status).ok_or_else(|| bad(8, format!("status {status:?}")))?,
@@ -169,14 +173,63 @@ fn absence_row(r: &Row<'_>) -> rusqlite::Result<Absence> {
     })
 }
 
+/// Gives every full day its minutes: a fifth of its person's weekly target
+/// in effect on its day.
+fn resolve(conn: &Connection, absences: &mut [Absence]) -> rusqlite::Result<()> {
+    let mut plans: Vec<(i64, TargetPlan)> = Vec::new();
+    for a in absences.iter_mut().filter(|a| a.full_day) {
+        let plan = match plans.iter().position(|(u, _)| *u == a.user_id) {
+            Some(i) => &plans[i].1,
+            None => {
+                plans.push((a.user_id, org::target_plan(conn, a.user_id)?));
+                &plans[plans.len() - 1].1
+            }
+        };
+        a.minutes = plan.day_minutes(a.day).unwrap_or(0);
+    }
+    Ok(())
+}
+
 /// The absence `id` in the organisation `org_id`, if there is one.
 pub fn get(conn: &Connection, org_id: i64, id: i64) -> rusqlite::Result<Option<Absence>> {
-    conn.query_row(
-        &format!("{SELECT} WHERE id = ?1 AND org_id = ?2"),
-        params![id, org_id],
-        absence_row,
-    )
-    .optional()
+    let found = conn
+        .query_row(
+            &format!("{SELECT} WHERE id = ?1 AND org_id = ?2"),
+            params![id, org_id],
+            absence_row,
+        )
+        .optional()?;
+    let mut found: Vec<Absence> = found.into_iter().collect();
+    resolve(conn, &mut found)?;
+    Ok(found.pop())
+}
+
+/// The first full day of `user_id` on or after `from` whose day has no
+/// weekly target: a full day needs one. `None` when there is none.
+pub fn first_full_day_without_target(
+    conn: &Connection,
+    user_id: i64,
+    from: civil::Date,
+) -> rusqlite::Result<Option<civil::Date>> {
+    let plan = org::target_plan(conn, user_id)?;
+    let mut stmt = conn.prepare(
+        "SELECT day FROM absences WHERE user_id = ?1 AND full_day = 1 AND day >= ?2
+          ORDER BY day",
+    )?;
+    let days = stmt
+        .query_map(params![user_id, from.to_string()], |r| {
+            r.get::<_, String>(0)
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for day in days {
+        let d: civil::Date = day
+            .parse()
+            .map_err(|e| bad(0, format!("not a date ({day:?}): {e}")))?;
+        if plan.day_minutes(d).is_none() {
+            return Ok(Some(d));
+        }
+    }
+    Ok(None)
 }
 
 /// The person's absences on the days `from` to `to` (both included), by day.
@@ -191,11 +244,14 @@ pub fn list_range(
         "{SELECT} WHERE user_id = ?1 AND org_id = ?2 AND day >= ?3 AND day <= ?4
           ORDER BY day, id"
     ))?;
-    stmt.query_map(
-        params![user_id, org_id, from.to_string(), to.to_string()],
-        absence_row,
-    )?
-    .collect()
+    let mut found = stmt
+        .query_map(
+            params![user_id, org_id, from.to_string(), to.to_string()],
+            absence_row,
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    resolve(conn, &mut found)?;
+    Ok(found)
 }
 
 /// Whether `d` is a working day: Monday to Friday and not a public holiday.
@@ -203,15 +259,13 @@ pub fn is_workday(cal: HolidayCalendar, d: civil::Date) -> bool {
     period::is_workday(cal, d)
 }
 
-/// The input as it will be stored: the note trimmed and every field checked,
-/// with the minutes of a full day filled in from the weekly target in effect
-/// on its day (`target`). An absence that stays a full day on the same day
-/// keeps its minutes (`before`), so saving a note does not move it.
+/// The input as it will be stored: the note trimmed and every field checked.
+/// A full day stores no minutes (they follow the weekly target), but its day
+/// must have a target (`target`) and be a working day.
 fn checked(
     org: &Org,
     input: &AbsenceInput,
     target: &TargetPlan,
-    before: Option<&Absence>,
 ) -> Result<AbsenceInput, AbsenceError> {
     let note = input.note.trim().to_string();
     if note.chars().count() > MAX_NOTE_CHARS {
@@ -221,23 +275,21 @@ fn checked(
         if !is_workday(org.holiday_calendar, input.day) {
             return Err(AbsenceError::NotWorkday);
         }
-        match before {
-            Some(b) if b.full_day && b.day == input.day => b.minutes,
-            _ => target
-                .day_minutes(input.day)
-                .ok_or(AbsenceError::NeedsHours)?,
-        }
+        target
+            .day_minutes(input.day)
+            .ok_or(AbsenceError::NeedsHours)?;
+        None
     } else {
         let m = input.minutes.ok_or(AbsenceError::NeedsHours)?;
         if !(1..=MAX_DAY_MINUTES).contains(&m) {
             return Err(AbsenceError::InvalidMinutes);
         }
-        m
+        Some(m)
     };
     Ok(AbsenceInput {
         day: input.day,
         kind: input.kind,
-        minutes: Some(minutes),
+        minutes,
         full_day: input.full_day,
         note,
     })
@@ -273,7 +325,8 @@ fn snapshot(a: &Absence) -> Value {
         "user_id": a.user_id,
         "day": a.day.to_string(),
         "kind": a.kind.as_str(),
-        "minutes": a.minutes,
+        // A full day stores no minutes: they follow the weekly target.
+        "minutes": (!a.full_day).then_some(a.minutes),
         "full_day": a.full_day,
         "note": a.note,
         "status": a.status.as_str(),
@@ -359,7 +412,7 @@ pub fn insert(
     }
     write(conn, || {
         let target = org::target_plan(conn, user_id)?;
-        let input = checked(org, input, &target, None)?;
+        let input = checked(org, input, &target)?;
         add(conn, now, actor, org, user_id, &input)
     })
 }
@@ -408,7 +461,6 @@ pub fn insert_range(
                     note: note.to_string(),
                 },
                 &target,
-                None,
             )?;
             ids.push(add(conn, now, actor, org, user_id, &input)?);
         }
@@ -433,10 +485,10 @@ pub fn update(
             return Err(AbsenceError::Forbidden);
         }
         let target = org::target_plan(conn, before.user_id)?;
-        let input = checked(org, input, &target, Some(&before))?;
+        let input = checked(org, input, &target)?;
         let unchanged = before.day == input.day
             && before.kind == input.kind
-            && Some(before.minutes) == input.minutes
+            && (input.full_day || Some(before.minutes) == input.minutes)
             && before.full_day == input.full_day
             && before.note == input.note;
         if unchanged {

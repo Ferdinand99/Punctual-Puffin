@@ -434,16 +434,27 @@ impl TargetPlan {
         self.at(d).map(day_target_minutes).filter(|m| *m > 0)
     }
 
-    /// The length of a full day for measuring an absence on `d`: the day in
-    /// effect on `d`, or else the first one that comes into effect after it.
+    /// The length of a full day for measuring a part of a day on `d`: the
+    /// day in effect on `d`; when there is no target that day, the last one
+    /// before it (the target was cleared), or else the first one after it
+    /// (the target came later).
     pub fn day_minutes_from(&self, d: civil::Date) -> Option<i64> {
-        self.day_minutes(d).or_else(|| {
-            self.steps
-                .iter()
-                .filter(|(from, _)| *from > d)
-                .find_map(|(_, w)| w.filter(|w| *w > 0).map(day_target_minutes))
-                .filter(|m| *m > 0)
-        })
+        let day = |w: &Option<i64>| w.filter(|w| *w > 0).map(day_target_minutes);
+        self.day_minutes(d)
+            .or_else(|| {
+                self.steps
+                    .iter()
+                    .rev()
+                    .filter(|(from, _)| *from <= d)
+                    .find_map(|(_, w)| day(w))
+            })
+            .or_else(|| {
+                self.steps
+                    .iter()
+                    .filter(|(from, _)| *from > d)
+                    .find_map(|(_, w)| day(w))
+            })
+            .filter(|m| *m > 0)
     }
 
     /// Whether some day of calendar year `year` has a target.
@@ -489,43 +500,6 @@ impl TargetPlan {
     }
 }
 
-/// The target for the days `from` to `to` (both included): a fifth of the
-/// weekly target for every Monday to Friday that is not a public holiday in
-/// `cal`. Holidays on a Saturday or Sunday change nothing. Zero when `from`
-/// is after `to`.
-pub fn target_minutes(
-    weekly_target_min: i64,
-    from: civil::Date,
-    to: civil::Date,
-    cal: HolidayCalendar,
-) -> i64 {
-    let mut workdays: i64 = 0;
-    // The holidays of the year being walked, found once per year.
-    let mut holidays: (i16, Vec<civil::Date>) = (i16::MIN, Vec::new());
-    let mut d = from;
-    while d <= to {
-        if !matches!(d.weekday(), Weekday::Saturday | Weekday::Sunday) {
-            let off = match cal {
-                HolidayCalendar::None => false,
-                HolidayCalendar::Norway => {
-                    if holidays.0 != d.year() {
-                        holidays = (d.year(), holidays_no(d.year()));
-                    }
-                    holidays.1.contains(&d)
-                }
-            };
-            if !off {
-                workdays += 1;
-            }
-        }
-        match d.tomorrow() {
-            Ok(next) => d = next,
-            Err(_) => break,
-        }
-    }
-    workdays * weekly_target_min / 5
-}
-
 /// Hours with two decimals, a comma and a real minus sign: `7,50`, `−2,00`.
 /// Rounds to the nearest hundredth; a value that rounds to zero has no sign.
 pub fn fmt_hours(seconds: i64) -> String {
@@ -567,6 +541,18 @@ mod tests {
     use jiff::civil::date;
 
     use super::*;
+
+    /// The target of a fixed weekly target over the days `from` to `to`.
+    fn target_minutes(
+        weekly_target_min: i64,
+        from: civil::Date,
+        to: civil::Date,
+        cal: HolidayCalendar,
+    ) -> i64 {
+        TargetPlan::fixed(Some(weekly_target_min))
+            .minutes(from, to, cal)
+            .unwrap_or(0)
+    }
 
     fn oslo() -> TimeZone {
         TimeZone::get("Europe/Oslo").unwrap()
@@ -1153,7 +1139,9 @@ mod tests {
         assert_eq!(plan.at(date(2026, 9, 7)), None);
         assert_eq!(plan.day_minutes(date(2026, 3, 2)), Some(450));
         assert_eq!(plan.day_minutes_from(date(2025, 12, 1)), Some(450));
-        assert_eq!(plan.day_minutes_from(date(2026, 10, 1)), None);
+        // After the target was cleared: the last one before.
+        assert_eq!(plan.day_minutes_from(date(2026, 10, 1)), Some(360));
+        assert_eq!(TargetPlan::none().day_minutes_from(date(2026, 10, 1)), None);
         let cal = HolidayCalendar::None;
         // A week before and after the change, and a week with none.
         assert_eq!(
@@ -1179,17 +1167,12 @@ mod tests {
         assert!(plan.has_target_in(2026));
         assert!(!plan.has_target_in(2025));
         assert!(!TargetPlan::none().has_target_in(2026));
-        // The fixed plan matches target_minutes.
+        // Easter week 2026 with a fixed plan: three working days.
         let fixed = TargetPlan::fixed(Some(2250));
         let no = HolidayCalendar::Norway;
         assert_eq!(
             fixed.minutes(date(2026, 3, 30), date(2026, 4, 5), no),
-            Some(target_minutes(
-                2250,
-                date(2026, 3, 30),
-                date(2026, 4, 5),
-                no
-            ))
+            Some(1350)
         );
     }
 

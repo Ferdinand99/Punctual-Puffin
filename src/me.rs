@@ -27,6 +27,7 @@ use vole_kit::page::{PageCtx, SettingsTab, TabAccess, flash};
 use vole_kit::state::Core;
 
 use crate::Puffin;
+use crate::absences;
 use crate::audit::{Actor, Subject, record_at};
 use crate::db::write;
 use crate::org::{self, DEFAULT_VACATION_DAYS, ORG_ID, Org};
@@ -139,6 +140,9 @@ pub enum MeError {
     /// The workout project or a pinned one is not the organisation's, or is
     /// archived.
     UnknownProject,
+    /// The target would be cleared while a full day of absence on or after
+    /// this day needs it (the first such day).
+    FullDayNeedsTarget(civil::Date),
     Db(rusqlite::Error),
 }
 
@@ -163,6 +167,7 @@ impl std::fmt::Display for MeError {
             MeError::Target(e) => write!(f, "the weekly target is not valid ({e:?})"),
             MeError::VacationDays => f.write_str("the vacation days are not 0 to 366"),
             MeError::UnknownProject => f.write_str("there is no such project"),
+            MeError::FullDayNeedsTarget(d) => write!(f, "the full day on {d} needs a target"),
             MeError::Db(e) => write!(f, "database error: {e}"),
         }
     }
@@ -261,6 +266,11 @@ pub fn save(
         if target != before.weekly_target_min {
             let monday = period::iso_week(today).monday();
             org::set_weekly_target(conn, user_id, monday, target)?;
+            // A full day is a fifth of the target on its day: it follows a
+            // new target by itself, but it cannot be left without one.
+            if let Some(day) = absences::first_full_day_without_target(conn, user_id, monday)? {
+                return Err(MeError::FullDayNeedsTarget(day));
+            }
         }
         if settings.vacation_days != before.vacation_days {
             org::set_vacation_days(conn, user_id, today.year(), settings.vacation_days)?;
@@ -527,6 +537,10 @@ async fn submit(
                 form.vacation_error = i18n::t("me.err_vacation_days").to_string();
             }
             Err(MeError::UnknownProject) => form.error = i18n::t("me.err_project").to_string(),
+            Err(MeError::FullDayNeedsTarget(day)) => {
+                let day = i18n::fmt_date_in(i18n::current(), day);
+                form.target_error = i18n::tf("me.err_target_full_days", &[("day", &day)]);
+            }
             Err(MeError::Db(e)) => return Err(ApiError::internal(e)),
         }
     }
