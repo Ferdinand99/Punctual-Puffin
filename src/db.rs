@@ -48,7 +48,13 @@ const TS_FORMAT: &str = "%Y-%m-%dT%H:%M:%SZ";
 /// value in another form (a space instead of `T`, an offset, no `Z`) is an
 /// error instead of a silent guess.
 pub fn parse_ts(s: &str) -> rusqlite::Result<Timestamp> {
-    let bad = |why: String| rusqlite::Error::FromSqlConversionFailure(0, Type::Text, why.into());
+    parse_ts_at(s, 0)
+}
+
+/// [`parse_ts`] for the value in column `col` of a row, so that the error names
+/// the column.
+pub fn parse_ts_at(s: &str, col: usize) -> rusqlite::Result<Timestamp> {
+    let bad = |why: String| rusqlite::Error::FromSqlConversionFailure(col, Type::Text, why.into());
     let parsed = jiff::fmt::strtime::parse(TS_FORMAT, s)
         .and_then(|t| t.to_datetime())
         .and_then(|dt| dt.to_zoned(TimeZone::UTC))

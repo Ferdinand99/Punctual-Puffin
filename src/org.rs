@@ -38,10 +38,21 @@ pub fn org(conn: &Connection) -> rusqlite::Result<Org> {
 }
 
 /// Saves the organisation. The time zone is also written to the kit's
-/// `timezone` setting, so the kit's pages and Puffin agree.
+/// `timezone` setting, so the kit's pages and Puffin agree. Both writes are
+/// one unit: a savepoint, so it also works inside the caller's transaction.
+/// Fails with `QueryReturnedNoRows` when there is no organisation `org.id`.
 pub fn update_org(conn: &Connection, org: &Org) -> rusqlite::Result<()> {
-    let tx = conn.unchecked_transaction()?;
-    tx.execute(
+    conn.execute_batch("SAVEPOINT puffin_update_org")?;
+    let done = write_org(conn, org);
+    if done.is_err() {
+        conn.execute_batch("ROLLBACK TO puffin_update_org")?;
+    }
+    conn.execute_batch("RELEASE puffin_update_org")?;
+    done
+}
+
+fn write_org(conn: &Connection, org: &Org) -> rusqlite::Result<()> {
+    let rows = conn.execute(
         "UPDATE organisations
             SET name = ?2, timezone = ?3, admin_sees_all = ?4, max_timer_hours = ?5
           WHERE id = ?1",
@@ -53,8 +64,10 @@ pub fn update_org(conn: &Connection, org: &Org) -> rusqlite::Result<()> {
             org.max_timer_hours
         ],
     )?;
-    settings::set(&tx, settings::TIMEZONE, &org.timezone)?;
-    tx.commit()
+    if rows == 0 {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
+    settings::set(conn, settings::TIMEZONE, &org.timezone)
 }
 
 /// A person who tracks time: the kit's user plus Puffin's per-person settings.
@@ -93,6 +106,11 @@ fn member_row(r: &Row<'_>) -> rusqlite::Result<Member> {
 /// The member row of `user_id`, made at the first visit. Fails when the user
 /// does not exist.
 pub fn ensure_member(conn: &Connection, user_id: i64) -> rusqlite::Result<Member> {
+    // Read first: the row exists on every visit but the first, and a write
+    // would take the database's write lock each time.
+    if let Some(found) = member(conn, user_id)? {
+        return Ok(found);
+    }
     conn.execute(
         "INSERT OR IGNORE INTO members (user_id, org_id) VALUES (?1, ?2)",
         params![user_id, ORG_ID],

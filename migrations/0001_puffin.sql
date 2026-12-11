@@ -121,6 +121,8 @@ CREATE TABLE time_entries (
 );
 CREATE UNIQUE INDEX entries_one_running ON time_entries(user_id) WHERE end_at IS NULL;
 CREATE INDEX entries_user_start ON time_entries(user_id, start_at);
+CREATE INDEX entries_project ON time_entries(project_id);
+CREATE INDEX entries_zone ON time_entries(zone_id);
 CREATE UNIQUE INDEX entries_external ON time_entries(org_id, external_source, external_id)
     WHERE external_id IS NOT NULL;
 
@@ -139,6 +141,7 @@ CREATE TABLE breaks (
     CHECK ((minutes IS NOT NULL AND minutes > 0 AND start_at IS NULL AND end_at IS NULL)
         OR (minutes IS NULL AND start_at IS NOT NULL AND (end_at IS NULL OR end_at > start_at)))
 );
+CREATE INDEX breaks_entry ON breaks(entry_id);
 CREATE UNIQUE INDEX breaks_one_open ON breaks(entry_id) WHERE start_at IS NOT NULL AND end_at IS NULL;
 
 CREATE TABLE absences (
@@ -188,6 +191,8 @@ CREATE UNIQUE INDEX zone_events_dedupe_id ON zone_events(zone_id, event_id)
 CREATE UNIQUE INDEX zone_events_dedupe_at ON zone_events(zone_id, kind, occurred_at)
     WHERE outcome = 'recorded';
 CREATE INDEX zone_events_zone_at ON zone_events(zone_id, occurred_at);
+CREATE INDEX zone_events_user ON zone_events(user_id);
+CREATE INDEX zone_events_occurred ON zone_events(occurred_at);
 
 CREATE TABLE workouts (
     id INTEGER PRIMARY KEY,
@@ -206,6 +211,14 @@ CREATE TABLE workouts (
     last_seen_at TEXT NOT NULL,
     UNIQUE (user_id, dedupe_key)
 );
+CREATE INDEX workouts_entry ON workouts(entry_id);
+
+-- Deleting an entry (by any code path) marks its workout as dismissed before
+-- the link is cleared, so the same workout is never made into an entry again.
+CREATE TRIGGER entries_dismiss_workout BEFORE DELETE ON time_entries
+BEGIN
+    UPDATE workouts SET dismissed = 1 WHERE entry_id = OLD.id;
+END;
 
 CREATE TABLE imports (
     id INTEGER PRIMARY KEY,
@@ -242,6 +255,7 @@ CREATE TABLE audit_log (
     after_json TEXT
 );
 CREATE INDEX audit_subject ON audit_log(subject_kind, subject_id);
+CREATE INDEX audit_subject_user ON audit_log(subject_user_id);
 
 CREATE TABLE exports (
     id INTEGER PRIMARY KEY,

@@ -4,7 +4,7 @@ use jiff::Timestamp;
 use rusqlite::{Connection, params};
 use serde_json::Value;
 
-use crate::db::{parse_ts, ts};
+use crate::db::{parse_ts_at, ts};
 use crate::org::ORG_ID;
 
 /// Who made a change.
@@ -87,31 +87,10 @@ pub struct AuditRow {
     pub after: Option<Value>,
 }
 
-/// Writes a row stamped with the database's clock; returns its id. `before`
-/// and `after` are the values as JSON (`None` = none, e.g. a create has no
-/// before).
-pub fn record(
-    conn: &Connection,
-    actor: Actor,
-    subject_user: Option<i64>,
-    subject: Subject,
-    action: &str,
-    before: Option<&Value>,
-    after: Option<&Value>,
-) -> rusqlite::Result<i64> {
-    record_at(
-        conn,
-        Timestamp::now(),
-        actor,
-        subject_user,
-        subject,
-        action,
-        before,
-        after,
-    )
-}
-
-/// [`record`] with the time given (the app's clock, which tests set).
+/// Writes a row at `at`, which is the app's clock (`Puffin::clock`), never the
+/// wall clock, so that a test driving a manual clock sees its own times.
+/// Returns the row's id. `before` and `after` are the values as JSON (`None` =
+/// none, e.g. a create has no before).
 #[allow(clippy::too_many_arguments)]
 pub fn record_at(
     conn: &Connection,
@@ -164,7 +143,7 @@ pub fn for_subject(conn: &Connection, subject: Subject) -> rusqlite::Result<Vec<
     stmt.query_map(params![subject.kind(), subject.id()], |r| {
         Ok(AuditRow {
             id: r.get(0)?,
-            at: parse_ts(&r.get::<_, String>(1)?)?,
+            at: parse_ts_at(&r.get::<_, String>(1)?, 1)?,
             actor_user_id: r.get(2)?,
             subject_user_id: r.get(3)?,
             subject_kind: r.get(4)?,

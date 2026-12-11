@@ -4,12 +4,16 @@
 mod common;
 
 use common::{App, add_user};
-use punctual_puffin::audit::{Actor, Subject, for_subject, record, record_at};
+use punctual_puffin::audit::{Actor, Subject, for_subject, record_at};
 use punctual_puffin::db::{ReviewReason, Source, Status, parse_ts, ts};
 use punctual_puffin::org::{self, ORG_ID};
 use rusqlite::{Connection, params};
 use serde_json::json;
 use vole_kit::db::settings;
+
+fn t0() -> jiff::Timestamp {
+    "2026-03-29T10:00:00Z".parse().unwrap()
+}
 
 async fn db<T, F>(app: &App, f: F) -> T
 where
@@ -245,12 +249,24 @@ async fn deleting_user_cascades() {
     for u in [alice, bob] {
         db(&app, move |c| org::ensure_member(c, u).map(|_| ())).await;
         app.exec(format!(
-            "INSERT INTO projects (org_id, name) VALUES (1, 'P{u}');
+            "INSERT INTO projects (org_id, name, created_by) VALUES (1, 'P{u}', {u});
              INSERT INTO time_entries (org_id, user_id, project_id, start_at, end_at, source)
                VALUES (1, {u}, last_insert_rowid(), '2026-03-29T08:00:00Z', '2026-03-29T09:00:00Z', 'manual');
              INSERT INTO breaks (entry_id, minutes) VALUES (last_insert_rowid(), 15);
+             INSERT INTO tags (org_id, name) VALUES (1, 'T{u}');
+             INSERT INTO entry_tags (entry_id, tag_id)
+               VALUES ((SELECT id FROM time_entries WHERE user_id = {u}), last_insert_rowid());
+             INSERT INTO imports (org_id, kind, started_by, started_at, file_sha256, status)
+               VALUES (1, 'solidtime', {u}, '2026-03-29T09:00:00Z', 'abc', 'done');
+             INSERT INTO exports (org_id, subject_user_id, requested_by, kind, format, period_from, period_to, needs_review_count, at)
+               VALUES (1, {u}, {u}, 'timesheet', 'csv', '2026-03-01', '2026-03-31', 0, '2026-03-29T09:00:00Z');
              INSERT INTO absences (org_id, user_id, day, kind, minutes) VALUES (1, {u}, '2026-03-30', 'holiday', 450);
              INSERT INTO zones (org_id, user_id, public_id, name) VALUES (1, {u}, 'pz_{u}', 'Z');
+             INSERT INTO tags (org_id, name) VALUES (1, 'Z{u}');
+             INSERT INTO zone_tags (zone_id, tag_id)
+               VALUES ((SELECT id FROM zones WHERE user_id = {u}), last_insert_rowid());
+             INSERT INTO zone_events (zone_id, user_id, kind, occurred_at, received_at, outcome)
+               VALUES ((SELECT id FROM zones WHERE user_id = {u}), {u}, 'enter', '2026-03-29T08:00:00Z', '2026-03-29T08:00:01Z', 'recorded');
              INSERT INTO hook_keys (user_id, kind, key_hash, key_prefix) VALUES ({u}, 'zone', 'h{u}', 'pfh_');
              INSERT INTO workouts (user_id, origin, dedupe_key, start_at, duration_s, activity_type, first_seen_at, last_seen_at)
                VALUES ({u}, 'garmin', 'x:garmin:1', '2026-03-29T07:00:00Z', 1800, 'running', '2026-03-29T09:00:00Z', '2026-03-29T09:00:00Z');
@@ -275,12 +291,27 @@ async fn deleting_user_cascades() {
         "members",
         "pinned_projects",
         "audit_log",
+        "entry_tags",
+        "zone_events",
+        "zone_tags",
+        "exports",
     ] {
         let sql: &'static str = Box::leak(format!("SELECT COUNT(*) FROM {table}").into_boxed_str());
         assert_eq!(app.count(sql).await, 1, "{table}: only bob's row is left");
     }
-    // The project is shared, so it stays.
+    // The project and the import are shared; the person who made them is gone.
     assert_eq!(app.count("SELECT COUNT(*) FROM projects").await, 2);
+    assert_eq!(
+        app.count("SELECT COUNT(*) FROM projects WHERE created_by IS NULL")
+            .await,
+        1
+    );
+    assert_eq!(app.count("SELECT COUNT(*) FROM imports").await, 2);
+    assert_eq!(
+        app.count("SELECT COUNT(*) FROM imports WHERE started_by IS NULL")
+            .await,
+        1
+    );
 }
 
 #[tokio::test]
@@ -345,14 +376,18 @@ async fn member_settings_and_listing() {
     let alice = add_user(&app, "alice", "admin").await;
     let bob = add_user(&app, "bob", "editor").await;
     let carol = add_user(&app, "carol", "editor").await;
+    // Name order differs from id order: dave sorts first, and "Bob B" (by its
+    // display name) sorts after alice.
+    let dave = add_user(&app, "dave", "editor").await;
     app.exec(format!(
-        "UPDATE users SET display_name = 'Bob B' WHERE id = {bob}"
+        "UPDATE users SET display_name = 'Bob B' WHERE id = {bob};
+         UPDATE users SET display_name = 'aaron' WHERE id = {dave};"
     ))
     .await;
     app.exec("INSERT INTO projects (org_id, name) VALUES (1, 'Trening')".to_string())
         .await;
     let (all, bob_row) = db(&app, move |c| {
-        for u in [alice, bob, carol] {
+        for u in [alice, bob, carol, dave] {
             org::ensure_member(c, u)?;
         }
         org::set_weekly_target(c, bob, Some(2250))?;
@@ -365,7 +400,7 @@ async fn member_settings_and_listing() {
     .await;
     assert_eq!(
         all.iter().map(|m| m.user_id).collect::<Vec<_>>(),
-        [alice, bob]
+        [dave, alice, bob]
     );
     assert_eq!(bob_row.display_name, "Bob B");
     assert!(!bob_row.is_admin);
@@ -435,8 +470,9 @@ async fn audit_records_actor_and_diff() {
     let rows = db(&app, move |c| {
         let before = json!({"end": "2026-03-29T09:00:00Z"});
         let after = json!({"end": "2026-03-29T10:00:00Z"});
-        record(
+        record_at(
             c,
+            t0(),
             Actor::User(alice),
             Some(bob),
             Subject::Entry(5),
@@ -444,8 +480,9 @@ async fn audit_records_actor_and_diff() {
             Some(&before),
             Some(&after),
         )?;
-        record(
+        record_at(
             c,
+            t0(),
             Actor::System,
             Some(bob),
             Subject::Entry(5),
@@ -453,8 +490,9 @@ async fn audit_records_actor_and_diff() {
             None,
             None,
         )?;
-        record(
+        record_at(
             c,
+            t0(),
             Actor::User(alice),
             None,
             Subject::Project(5),
@@ -509,8 +547,9 @@ async fn audit_actor_is_cleared_when_the_user_is_deleted() {
     let app = App::new().await;
     let alice = add_user(&app, "alice", "admin").await;
     db(&app, move |c| {
-        record(
+        record_at(
             c,
+            t0(),
             Actor::User(alice),
             None,
             Subject::Tag(1),
@@ -551,4 +590,163 @@ fn ts_drops_fractions_of_a_second() {
     assert_eq!(ts(t), "2026-12-31T23:59:59Z");
     let before_epoch = jiff::Timestamp::from_millisecond(-1500).unwrap();
     assert_eq!(ts(before_epoch), "1969-12-31T23:59:58Z");
+}
+
+#[tokio::test]
+async fn update_org_works_inside_a_transaction_with_an_audit_row() {
+    let app = App::new().await;
+    let alice = add_user(&app, "alice", "admin").await;
+    db(&app, move |c| {
+        let tx = c.transaction()?;
+        let mut o = org::org(&tx)?;
+        let before = json!({"timezone": o.timezone});
+        o.timezone = "Europe/Berlin".into();
+        org::update_org(&tx, &o)?;
+        record_at(
+            &tx,
+            t0(),
+            Actor::User(alice),
+            None,
+            Subject::Org,
+            "update",
+            Some(&before),
+            Some(&json!({"timezone": o.timezone})),
+        )?;
+        tx.commit()?;
+        assert_eq!(org::org(c)?.timezone, "Europe/Berlin");
+        assert_eq!(for_subject(c, Subject::Org)?.len(), 1);
+        assert_eq!(
+            settings::get(c, settings::TIMEZONE)?.as_deref(),
+            Some("Europe/Berlin")
+        );
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn update_org_rolled_back_with_the_caller_leaves_nothing() {
+    let app = App::new().await;
+    db(&app, |c| {
+        let kit_before = settings::get(c, settings::TIMEZONE)?;
+        let tx = c.transaction()?;
+        let mut o = org::org(&tx)?;
+        o.timezone = "Europe/Berlin".into();
+        org::update_org(&tx, &o)?;
+        tx.rollback()?;
+        assert_eq!(org::org(c)?.timezone, "Europe/Oslo");
+        assert_eq!(settings::get(c, settings::TIMEZONE)?, kit_before);
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn update_org_failures_change_nothing() {
+    let app = App::new().await;
+    db(&app, |c| {
+        let mut o = org::org(c)?;
+        let kit_before = settings::get(c, settings::TIMEZONE)?;
+        // No such organisation: an error, and the kit setting is not written.
+        let mut missing = o.clone();
+        missing.id = 99;
+        missing.timezone = "Europe/Berlin".into();
+        assert!(matches!(
+            org::update_org(c, &missing),
+            Err(rusqlite::Error::QueryReturnedNoRows)
+        ));
+        assert_eq!(settings::get(c, settings::TIMEZONE)?, kit_before);
+        // A value the schema rejects: nothing written, and the connection is
+        // left outside any savepoint.
+        o.max_timer_hours = 99;
+        o.timezone = "Europe/Berlin".into();
+        assert!(org::update_org(c, &o).is_err());
+        assert_eq!(org::org(c)?.timezone, "Europe/Oslo");
+        assert_eq!(settings::get(c, settings::TIMEZONE)?, kit_before);
+        assert!(c.is_autocommit());
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn deleting_an_entry_dismisses_its_workout() {
+    let app = App::new().await;
+    let alice = add_user(&app, "alice", "admin").await;
+    app.exec(format!(
+        "INSERT INTO time_entries (org_id, user_id, start_at, end_at, source)
+           VALUES (1, {alice}, '2026-03-29T07:00:00Z', '2026-03-29T07:30:00Z', 'workout');
+         INSERT INTO workouts (user_id, origin, dedupe_key, external_id, start_at, duration_s,
+                               activity_type, entry_id, first_seen_at, last_seen_at)
+           VALUES ({alice}, 'garmin', 'x:garmin:1000000001', '1000000001', '2026-03-29T07:00:00Z', 1800,
+                   'running', last_insert_rowid(), '2026-03-29T08:00:00Z', '2026-03-29T08:00:00Z');
+         INSERT INTO time_entries (org_id, user_id, start_at, end_at, source)
+           VALUES (1, {alice}, '2026-03-30T07:00:00Z', '2026-03-30T07:30:00Z', 'workout');
+         INSERT INTO workouts (user_id, origin, dedupe_key, external_id, start_at, duration_s,
+                               activity_type, entry_id, first_seen_at, last_seen_at)
+           VALUES ({alice}, 'garmin', 'x:garmin:1000000002', '1000000002', '2026-03-30T07:00:00Z', 1800,
+                   'running', last_insert_rowid(), '2026-03-30T08:00:00Z', '2026-03-30T08:00:00Z');
+         DELETE FROM time_entries WHERE start_at LIKE '2026-03-29%';"
+    ))
+    .await;
+    // The deleted entry's workout stays, cut loose and dismissed, so a later
+    // resend of the same Garmin id is not made into an entry again.
+    assert_eq!(
+        app.count(
+            "SELECT COUNT(*) FROM workouts
+              WHERE dedupe_key = 'x:garmin:1000000001' AND dismissed = 1 AND entry_id IS NULL"
+        )
+        .await,
+        1
+    );
+    // The other workout keeps its entry.
+    assert_eq!(
+        app.count(
+            "SELECT COUNT(*) FROM workouts
+              WHERE dedupe_key = 'x:garmin:1000000002' AND dismissed = 0 AND entry_id IS NOT NULL"
+        )
+        .await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_second_start_on_the_same_data_applies_no_migrations() {
+    let app = App::new().await;
+    let names = |app: &App| {
+        let core = app.puffin.core.clone();
+        async move {
+            core.with_conn(|c| {
+                let mut stmt = c.prepare("SELECT name FROM schema_migrations ORDER BY rowid")?;
+                stmt.query_map([], |r| r.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .await
+            .unwrap()
+        }
+    };
+    let first = names(&app).await;
+    assert!(first.iter().any(|n| n == "0001_puffin.sql"));
+    let again = punctual_puffin::start(&app.dir, None).await.unwrap();
+    assert_eq!(
+        again
+            .core
+            .with_conn(
+                |c| c.query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r
+                    .get::<_, i64>(0))
+            )
+            .await
+            .unwrap(),
+        first.len() as i64
+    );
+    assert_eq!(names(&app).await, first);
+}
+
+#[test]
+fn parse_ts_errors_name_the_column() {
+    let err = punctual_puffin::db::parse_ts_at("nope", 4).unwrap_err();
+    assert!(matches!(
+        err,
+        rusqlite::Error::FromSqlConversionFailure(4, _, _)
+    ));
 }
