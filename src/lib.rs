@@ -7,9 +7,11 @@
 
 #![forbid(unsafe_code)]
 
+pub mod audit;
 pub mod clock;
 pub mod config;
 pub mod db;
+pub mod org;
 pub mod product;
 pub mod server;
 

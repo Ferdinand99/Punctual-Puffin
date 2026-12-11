@@ -1,0 +1,554 @@
+//! The schema's constraints, the organisation and member helpers, the audit
+//! log and the stored time form.
+
+mod common;
+
+use common::{App, add_user};
+use punctual_puffin::audit::{Actor, Subject, for_subject, record, record_at};
+use punctual_puffin::db::{ReviewReason, Source, Status, parse_ts, ts};
+use punctual_puffin::org::{self, ORG_ID};
+use rusqlite::{Connection, params};
+use serde_json::json;
+use vole_kit::db::settings;
+
+async fn db<T, F>(app: &App, f: F) -> T
+where
+    F: FnOnce(&mut Connection) -> rusqlite::Result<T> + Send + 'static,
+    T: Send + 'static,
+{
+    app.puffin.core.with_conn(f).await.unwrap()
+}
+
+/// Whether the database rejects the statement.
+async fn rejected(app: &App, sql: String) -> bool {
+    db(app, move |c| Ok(c.execute(&sql, []).is_err())).await
+}
+
+fn entry_sql(user: i64, end: &str, source: &str) -> String {
+    format!(
+        "INSERT INTO time_entries (org_id, user_id, start_at, end_at, source)
+         VALUES (1, {user}, '2026-03-29T08:00:00Z', {end}, '{source}')"
+    )
+}
+
+#[tokio::test]
+async fn one_running_entry_per_person() {
+    let app = App::new().await;
+    let alice = add_user(&app, "alice", "admin").await;
+    let bob = add_user(&app, "bob", "editor").await;
+    app.exec(entry_sql(alice, "NULL", "timer")).await;
+    assert!(rejected(&app, entry_sql(alice, "NULL", "timer")).await);
+    // Another person may run a timer at the same time, and a finished entry
+    // is no obstacle.
+    app.exec(entry_sql(bob, "NULL", "timer")).await;
+    app.exec(entry_sql(alice, "'2026-03-29T09:00:00Z'", "manual"))
+        .await;
+    assert_eq!(app.count("SELECT COUNT(*) FROM time_entries").await, 3);
+}
+
+#[tokio::test]
+async fn end_must_be_after_start() {
+    let app = App::new().await;
+    let alice = add_user(&app, "alice", "admin").await;
+    assert!(rejected(&app, entry_sql(alice, "'2026-03-29T08:00:00Z'", "manual")).await);
+}
+
+async fn entry_with_id(app: &App) -> i64 {
+    let alice = add_user(app, "alice", "admin").await;
+    app.exec(entry_sql(alice, "'2026-03-29T16:00:00Z'", "manual"))
+        .await;
+    app.count("SELECT id FROM time_entries").await
+}
+
+#[tokio::test]
+async fn breaks_need_minutes_or_range() {
+    let app = App::new().await;
+    let e = entry_with_id(&app).await;
+    let ins = |cols: &'static str, vals: &'static str| {
+        rejected(
+            &app,
+            format!("INSERT INTO breaks (entry_id, {cols}) VALUES ({e}, {vals})"),
+        )
+    };
+    assert!(!ins("minutes", "30").await);
+    assert!(
+        !ins(
+            "start_at, end_at",
+            "'2026-03-29T11:00:00Z', '2026-03-29T11:15:00Z'"
+        )
+        .await
+    );
+    // Both forms at once, neither, zero minutes, a range that ends before it
+    // starts, a range with minutes only on one side.
+    assert!(ins("minutes, start_at", "30, '2026-03-29T11:00:00Z'").await);
+    assert!(ins("minutes", "NULL").await);
+    assert!(ins("minutes", "0").await);
+    assert!(ins("minutes", "-5").await);
+    assert!(
+        ins(
+            "start_at, end_at",
+            "'2026-03-29T11:15:00Z', '2026-03-29T11:00:00Z'"
+        )
+        .await
+    );
+    assert!(ins("end_at", "'2026-03-29T11:15:00Z'").await);
+}
+
+#[tokio::test]
+async fn one_open_break_per_entry() {
+    let app = App::new().await;
+    let e = entry_with_id(&app).await;
+    let open =
+        format!("INSERT INTO breaks (entry_id, start_at) VALUES ({e}, '2026-03-29T11:00:00Z')");
+    app.exec(open.clone()).await;
+    assert!(rejected(&app, open).await);
+    // A closed break next to the open one is fine.
+    app.exec(format!(
+        "INSERT INTO breaks (entry_id, start_at, end_at)
+         VALUES ({e}, '2026-03-29T09:00:00Z', '2026-03-29T09:10:00Z')"
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn status_and_reason_go_together() {
+    let app = App::new().await;
+    let alice = add_user(&app, "alice", "admin").await;
+    let ins = |status: &str, reason: &str| {
+        rejected(
+            &app,
+            format!(
+                "INSERT INTO time_entries (org_id, user_id, start_at, end_at, source, status, review_reason)
+                 VALUES (1, {alice}, '2026-03-29T08:00:00Z', '2026-03-29T09:00:00Z', 'zone', '{status}', {reason})"
+            ),
+        )
+    };
+    assert!(ins("needs_review", "NULL").await);
+    assert!(ins("ok", "'auto_closed'").await);
+    assert!(ins("needs_review", "'because'").await);
+    assert!(ins("maybe", "NULL").await);
+    assert!(!ins("needs_review", "'auto_closed'").await);
+    assert!(!ins("ok", "NULL").await);
+}
+
+#[tokio::test]
+async fn source_values_are_checked() {
+    let app = App::new().await;
+    let alice = add_user(&app, "alice", "admin").await;
+    let bad = format!(
+        "INSERT INTO time_entries (org_id, user_id, start_at, end_at, source)
+         VALUES (1, {alice}, '2026-03-29T08:00:00Z', '2026-03-29T09:00:00Z', 'calendar')"
+    );
+    assert!(rejected(&app, bad).await);
+    assert_eq!(Source::ALL.len(), 5);
+    for (i, source) in Source::ALL.iter().enumerate() {
+        let day = i + 1;
+        let ok = format!(
+            "INSERT INTO time_entries (org_id, user_id, start_at, end_at, source)
+             VALUES (1, {alice}, '2026-03-0{day}T08:00:00Z', '2026-03-0{day}T09:00:00Z', '{}')",
+            source.as_str()
+        );
+        app.exec(ok).await;
+    }
+    assert_eq!(app.count("SELECT COUNT(*) FROM time_entries").await, 5);
+}
+
+#[test]
+fn enums_roundtrip_the_schema_strings() {
+    for s in Source::ALL {
+        assert_eq!(Source::parse(s.as_str()), Some(*s));
+    }
+    for s in Status::ALL {
+        assert_eq!(Status::parse(s.as_str()), Some(*s));
+    }
+    for r in ReviewReason::ALL {
+        assert_eq!(ReviewReason::parse(r.as_str()), Some(*r));
+    }
+    assert_eq!(Status::NeedsReview.as_str(), "needs_review");
+    assert_eq!(ReviewReason::StoppedByOther.as_str(), "stopped_by_other");
+    assert_eq!(
+        ReviewReason::PossibleDuplicate.as_str(),
+        "possible_duplicate"
+    );
+    assert_eq!(Source::parse("calendar"), None);
+    assert_eq!(Source::parse("Manual"), None);
+    assert_eq!(ReviewReason::parse(""), None);
+}
+
+#[tokio::test]
+async fn enum_strings_are_accepted_by_the_schema() {
+    let app = App::new().await;
+    let alice = add_user(&app, "alice", "admin").await;
+    for (i, reason) in ReviewReason::ALL.iter().enumerate() {
+        let sql = format!(
+            "INSERT INTO time_entries (org_id, user_id, start_at, end_at, source, status, review_reason)
+             VALUES (1, {alice}, '2026-03-0{d}T08:00:00Z', '2026-03-0{d}T09:00:00Z', 'zone', '{s}', '{r}')",
+            d = i + 1,
+            s = Status::NeedsReview.as_str(),
+            r = reason.as_str()
+        );
+        app.exec(sql).await;
+    }
+    assert_eq!(app.count("SELECT COUNT(*) FROM time_entries").await, 6);
+}
+
+#[tokio::test]
+async fn zone_event_dedupe() {
+    let app = App::new().await;
+    let alice = add_user(&app, "alice", "admin").await;
+    app.exec(format!(
+        "INSERT INTO zones (org_id, user_id, public_id, name) VALUES (1, {alice}, 'pz_aaaaaaaaaaaaaaaa', 'Site')"
+    ))
+    .await;
+    let ev = |kind: &str, at: &str, event_id: &str, outcome: &str| {
+        let sql = format!(
+            "INSERT INTO zone_events (zone_id, user_id, kind, occurred_at, received_at, event_id, outcome)
+             VALUES (1, {alice}, '{kind}', '{at}', '{at}', {event_id}, '{outcome}')"
+        );
+        sql
+    };
+    let rej = |sql: String| rejected(&app, sql);
+    app.exec(ev("enter", "2026-03-29T08:00:00Z", "'e1'", "recorded"))
+        .await;
+    // The same event id again, at another time.
+    assert!(rej(ev("enter", "2026-03-29T08:05:00Z", "'e1'", "recorded")).await);
+    // The same kind at the same time, without an id.
+    assert!(rej(ev("enter", "2026-03-29T08:00:00Z", "NULL", "recorded")).await);
+    // The same event reported twice is logged as duplicates, any number of times.
+    assert!(!rej(ev("enter", "2026-03-29T08:00:00Z", "'e1'", "duplicate")).await);
+    assert!(!rej(ev("enter", "2026-03-29T08:00:00Z", "'e1'", "duplicate")).await);
+    // A leave at the same instant is another event.
+    assert!(!rej(ev("leave", "2026-03-29T08:00:00Z", "'e2'", "recorded")).await);
+    assert!(rej(ev("leave", "2026-03-29T09:00:00Z", "'e3'", "maybe")).await);
+}
+
+#[tokio::test]
+async fn external_id_is_unique_per_source() {
+    let app = App::new().await;
+    let alice = add_user(&app, "alice", "admin").await;
+    let ins = |end: &str, id: &str| {
+        format!(
+            "INSERT INTO time_entries (org_id, user_id, start_at, end_at, source, external_source, external_id)
+             VALUES (1, {alice}, '2026-03-29T08:00:00Z', '{end}', 'import', 'solidtime', '{id}')"
+        )
+    };
+    app.exec(ins("2026-03-29T09:00:00Z", "u1")).await;
+    assert!(rejected(&app, ins("2026-03-29T10:00:00Z", "u1")).await);
+    app.exec(ins("2026-03-29T10:00:00Z", "u2")).await;
+}
+
+#[tokio::test]
+async fn deleting_user_cascades() {
+    let app = App::new().await;
+    let alice = add_user(&app, "alice", "admin").await;
+    let bob = add_user(&app, "bob", "editor").await;
+    for u in [alice, bob] {
+        db(&app, move |c| org::ensure_member(c, u).map(|_| ())).await;
+        app.exec(format!(
+            "INSERT INTO projects (org_id, name) VALUES (1, 'P{u}');
+             INSERT INTO time_entries (org_id, user_id, project_id, start_at, end_at, source)
+               VALUES (1, {u}, last_insert_rowid(), '2026-03-29T08:00:00Z', '2026-03-29T09:00:00Z', 'manual');
+             INSERT INTO breaks (entry_id, minutes) VALUES (last_insert_rowid(), 15);
+             INSERT INTO absences (org_id, user_id, day, kind, minutes) VALUES (1, {u}, '2026-03-30', 'holiday', 450);
+             INSERT INTO zones (org_id, user_id, public_id, name) VALUES (1, {u}, 'pz_{u}', 'Z');
+             INSERT INTO hook_keys (user_id, kind, key_hash, key_prefix) VALUES ({u}, 'zone', 'h{u}', 'pfh_');
+             INSERT INTO workouts (user_id, origin, dedupe_key, start_at, duration_s, activity_type, first_seen_at, last_seen_at)
+               VALUES ({u}, 'garmin', 'x:garmin:1', '2026-03-29T07:00:00Z', 1800, 'running', '2026-03-29T09:00:00Z', '2026-03-29T09:00:00Z');
+             INSERT INTO pinned_projects (user_id, project_id) VALUES ({u}, (SELECT MAX(id) FROM projects));
+             INSERT INTO audit_log (org_id, at, subject_user_id, subject_kind, subject_id, action)
+               VALUES (1, '2026-03-29T09:00:00Z', {u}, 'entry', 1, 'create');"
+        ))
+        .await;
+    }
+    db(&app, move |c| {
+        c.execute("DELETE FROM users WHERE id = ?1", params![alice])
+            .map(|_| ())
+    })
+    .await;
+    for table in [
+        "time_entries",
+        "breaks",
+        "absences",
+        "zones",
+        "hook_keys",
+        "workouts",
+        "members",
+        "pinned_projects",
+        "audit_log",
+    ] {
+        let sql: &'static str = Box::leak(format!("SELECT COUNT(*) FROM {table}").into_boxed_str());
+        assert_eq!(app.count(sql).await, 1, "{table}: only bob's row is left");
+    }
+    // The project is shared, so it stays.
+    assert_eq!(app.count("SELECT COUNT(*) FROM projects").await, 2);
+}
+
+#[tokio::test]
+async fn deleting_a_project_keeps_entries_but_clears_references() {
+    let app = App::new().await;
+    let alice = add_user(&app, "alice", "admin").await;
+    db(&app, move |c| org::ensure_member(c, alice).map(|_| ())).await;
+    app.exec(format!(
+        "INSERT INTO projects (org_id, name) VALUES (1, 'Praksis');
+         UPDATE members SET workout_project_id = last_insert_rowid() WHERE user_id = {alice};
+         INSERT INTO time_entries (org_id, user_id, project_id, start_at, end_at, source)
+           VALUES (1, {alice}, last_insert_rowid(), '2026-03-29T08:00:00Z', '2026-03-29T09:00:00Z', 'manual');
+         DELETE FROM projects;"
+    ))
+    .await;
+    assert_eq!(
+        app.count("SELECT COUNT(*) FROM time_entries WHERE project_id IS NULL")
+            .await,
+        1
+    );
+    assert_eq!(
+        app.count("SELECT COUNT(*) FROM members WHERE workout_project_id IS NULL")
+            .await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn ensure_member_creates_once() {
+    let app = App::new().await;
+    let alice = add_user(&app, "alice", "admin").await;
+    let (a, b, found) = db(&app, move |c| {
+        Ok((
+            org::ensure_member(c, alice)?,
+            org::ensure_member(c, alice)?,
+            org::member(c, alice)?,
+        ))
+    })
+    .await;
+    assert_eq!(a, b);
+    assert_eq!(found, Some(a.clone()));
+    assert_eq!(a.user_id, alice);
+    assert_eq!(a.org_id, ORG_ID);
+    assert_eq!(a.display_name, "alice");
+    assert!(a.is_admin);
+    assert_eq!(a.weekly_target_min, None);
+    assert_eq!(a.workout_project_id, None);
+    assert_eq!(a.vacation_days, None);
+    assert_eq!(app.count("SELECT COUNT(*) FROM members").await, 1);
+}
+
+#[tokio::test]
+async fn member_needs_an_existing_user() {
+    let app = App::new().await;
+    assert!(db(&app, |c| Ok(org::ensure_member(c, 999).is_err())).await);
+    assert_eq!(db(&app, |c| org::member(c, 999)).await, None);
+}
+
+#[tokio::test]
+async fn member_settings_and_listing() {
+    let app = App::new().await;
+    let alice = add_user(&app, "alice", "admin").await;
+    let bob = add_user(&app, "bob", "editor").await;
+    let carol = add_user(&app, "carol", "editor").await;
+    app.exec(format!(
+        "UPDATE users SET display_name = 'Bob B' WHERE id = {bob}"
+    ))
+    .await;
+    app.exec("INSERT INTO projects (org_id, name) VALUES (1, 'Trening')".to_string())
+        .await;
+    let (all, bob_row) = db(&app, move |c| {
+        for u in [alice, bob, carol] {
+            org::ensure_member(c, u)?;
+        }
+        org::set_weekly_target(c, bob, Some(2250))?;
+        org::set_workout_project(c, bob, Some(1))?;
+        org::set_vacation_days(c, bob, Some(25))?;
+        // Not active: left out of the list, but still found by id.
+        c.execute("UPDATE users SET active = 0 WHERE id = ?1", params![carol])?;
+        Ok((org::members(c, ORG_ID)?, org::member(c, bob)?.unwrap()))
+    })
+    .await;
+    assert_eq!(
+        all.iter().map(|m| m.user_id).collect::<Vec<_>>(),
+        [alice, bob]
+    );
+    assert_eq!(bob_row.display_name, "Bob B");
+    assert!(!bob_row.is_admin);
+    assert_eq!(bob_row.weekly_target_min, Some(2250));
+    assert_eq!(bob_row.workout_project_id, Some(1));
+    assert_eq!(bob_row.vacation_days, Some(25));
+    assert_eq!(
+        db(&app, move |c| org::member(c, carol))
+            .await
+            .map(|m| m.user_id),
+        Some(carol)
+    );
+    // The targets are checked, and can be removed.
+    db(&app, move |c| {
+        assert!(org::set_weekly_target(c, bob, Some(10081)).is_err());
+        assert!(org::set_weekly_target(c, bob, Some(-1)).is_err());
+        assert!(org::set_vacation_days(c, bob, Some(367)).is_err());
+        org::set_weekly_target(c, bob, None)?;
+        assert_eq!(org::member(c, bob)?.unwrap().weekly_target_min, None);
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn org_defaults() {
+    let app = App::new().await;
+    let o = db(&app, |c| org::org(c)).await;
+    assert_eq!(o.id, 1);
+    assert_eq!(o.timezone, "Europe/Oslo");
+    assert!(o.admin_sees_all);
+    assert_eq!(o.max_timer_hours, 12);
+}
+
+#[tokio::test]
+async fn update_org_syncs_kit_timezone() {
+    let app = App::new().await;
+    let (o, tz) = db(&app, |c| {
+        let mut o = org::org(c)?;
+        o.timezone = "Europe/Berlin".into();
+        o.name = "Berlin office".into();
+        o.admin_sees_all = false;
+        o.max_timer_hours = 10;
+        org::update_org(c, &o)?;
+        Ok((org::org(c)?, settings::get(c, settings::TIMEZONE)?))
+    })
+    .await;
+    assert_eq!(tz.as_deref(), Some("Europe/Berlin"));
+    assert_eq!(o.timezone, "Europe/Berlin");
+    assert_eq!(o.name, "Berlin office");
+    assert!(!o.admin_sees_all);
+    assert_eq!(o.max_timer_hours, 10);
+}
+
+#[tokio::test]
+async fn org_limits_are_checked() {
+    let app = App::new().await;
+    assert!(rejected(&app, "UPDATE organisations SET max_timer_hours = 0".into()).await);
+    assert!(rejected(&app, "UPDATE organisations SET max_timer_hours = 25".into()).await);
+}
+
+#[tokio::test]
+async fn audit_records_actor_and_diff() {
+    let app = App::new().await;
+    let alice = add_user(&app, "alice", "admin").await;
+    let bob = add_user(&app, "bob", "editor").await;
+    let rows = db(&app, move |c| {
+        let before = json!({"end": "2026-03-29T09:00:00Z"});
+        let after = json!({"end": "2026-03-29T10:00:00Z"});
+        record(
+            c,
+            Actor::User(alice),
+            Some(bob),
+            Subject::Entry(5),
+            "update",
+            Some(&before),
+            Some(&after),
+        )?;
+        record(
+            c,
+            Actor::System,
+            Some(bob),
+            Subject::Entry(5),
+            "auto_close",
+            None,
+            None,
+        )?;
+        record(
+            c,
+            Actor::User(alice),
+            None,
+            Subject::Project(5),
+            "create",
+            None,
+            None,
+        )?;
+        for_subject(c, Subject::Entry(5))
+    })
+    .await;
+    assert_eq!(rows.len(), 2, "only the log of entry 5");
+    let first = &rows[0];
+    assert_eq!(first.actor_user_id, Some(alice));
+    assert_eq!(first.subject_user_id, Some(bob));
+    assert_eq!(first.subject_kind, "entry");
+    assert_eq!(first.subject_id, 5);
+    assert_eq!(first.action, "update");
+    assert_eq!(first.before, Some(json!({"end": "2026-03-29T09:00:00Z"})));
+    assert_eq!(first.after, Some(json!({"end": "2026-03-29T10:00:00Z"})));
+    assert_eq!(rows[1].actor_user_id, None, "the system");
+    assert_eq!(rows[1].before, None);
+    assert_eq!(rows[1].after, None);
+    assert!(rows[0].id < rows[1].id);
+}
+
+#[tokio::test]
+async fn audit_uses_the_given_time_and_org_subject() {
+    let app = App::new().await;
+    let at: jiff::Timestamp = "2026-12-11T10:00:00Z".parse().unwrap();
+    let rows = db(&app, move |c| {
+        record_at(
+            c,
+            at,
+            Actor::System,
+            None,
+            Subject::Org,
+            "update",
+            None,
+            None,
+        )?;
+        for_subject(c, Subject::Org)
+    })
+    .await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].at, at);
+    assert_eq!(rows[0].subject_kind, "org");
+    assert_eq!(rows[0].subject_id, ORG_ID);
+}
+
+#[tokio::test]
+async fn audit_actor_is_cleared_when_the_user_is_deleted() {
+    let app = App::new().await;
+    let alice = add_user(&app, "alice", "admin").await;
+    db(&app, move |c| {
+        record(
+            c,
+            Actor::User(alice),
+            None,
+            Subject::Tag(1),
+            "create",
+            None,
+            None,
+        )?;
+        c.execute("DELETE FROM users WHERE id = ?1", params![alice])?;
+        let rows = for_subject(c, Subject::Tag(1))?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].actor_user_id, None);
+        Ok(())
+    })
+    .await;
+}
+
+#[test]
+fn ts_roundtrip() {
+    let t = parse_ts("2026-03-29T01:30:00Z").unwrap();
+    assert_eq!(ts(t), "2026-03-29T01:30:00Z");
+    assert_eq!(t.as_second(), 1_774_747_800);
+    for bad in [
+        "2026-03-29 01:30:00",
+        "2026-03-29T01:30:00",
+        "2026-03-29T01:30:00+01:00",
+        "2026-03-29T01:30:00.5Z",
+        "2026-3-29T01:30:00Z",
+        "2026-03-29",
+        "",
+    ] {
+        assert!(parse_ts(bad).is_err(), "{bad:?} must not parse");
+    }
+}
+
+#[test]
+fn ts_drops_fractions_of_a_second() {
+    let t: jiff::Timestamp = "2026-12-31T23:59:59.987654321Z".parse().unwrap();
+    assert_eq!(ts(t), "2026-12-31T23:59:59Z");
+    let before_epoch = jiff::Timestamp::from_millisecond(-1500).unwrap();
+    assert_eq!(ts(before_epoch), "1969-12-31T23:59:58Z");
+}
