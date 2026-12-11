@@ -1,0 +1,51 @@
+{% extends "kit/settings_layout.html" %}
+{% import "kit/macros.html" as m %}
+
+{% block settings_content %}
+<link rel="stylesheet" href="/static/puffin.css">
+{% call m::page_header(tr("projects.title"), tr("projects.sub")) %}
+  {{ m::link_button("/settings/projects/new", tr("projects.add"), "primary", "plus") }}
+{% endcall %}
+
+{%- if rows.is_empty() %}
+{{ m::empty_state("box", tr("projects.empty_title"), tr("projects.empty_text"), "/settings/projects/new", tr("projects.add")) }}
+{%- else %}
+<div class="card card-flush">
+  <div class="table-wrap">
+    <table class="table table-stack" id="projects">
+      <thead><tr>
+        <th>{{ tr("projects.name") }}</th>
+        <th>{{ tr("projects.client") }}</th>
+        <th>{{ tr("projects.counts_short") }}</th>
+        <th><span class="vh">{{ tr("common.actions") }}</span></th>
+      </tr></thead>
+      <tbody>
+        {%- for r in rows %}
+        <tr>
+          <td class="td-primary"><span class="pf-project-name"><span class="pf-dot pf-dot-{{ r.project.color }}" aria-hidden="true"></span>{{ r.project.name }}</span>{% if r.project.archived %} <span class="badge">{{ tr("projects.archived") }}</span>{% endif %}</td>
+          <td data-label="{{ tr("projects.client") }}">{{ r.client }}</td>
+          <td data-label="{{ tr("projects.counts_short") }}">{% if r.project.counts_toward_target %}{{ tr("common.yes") }}{% else %}{{ tr("common.no") }}{% endif %}</td>
+          <td class="td-actions">
+            {%- if !r.project.archived %}
+            <form method="post" action="/projects/{{ r.project.id }}/pin" class="toolbar">
+              <input type="hidden" name="pinned" value="{% if r.pinned %}false{% else %}true{% endif %}">
+              <button type="submit" class="btn btn-secondary btn-sm">{% if r.pinned %}{{ tr("projects.unpin") }}{% else %}{{ tr("projects.pin") }}{% endif %}</button>
+            </form>
+            {%- endif %}
+            <a class="btn btn-secondary btn-sm" href="/settings/projects/{{ r.project.id }}">{{ m::icon("pencil") }}<span>{{ tr("common.edit") }}</span></a>
+          </td>
+        </tr>
+        {%- endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{%- endif %}
+
+{%- if show_archived %}
+<p class="section-foot"><a href="/settings/projects">{{ tr("projects.hide_archived") }}</a></p>
+{%- else if has_archived %}
+<p class="section-foot"><a href="/settings/projects?archived=1">{{ tr("projects.show_archived") }}</a></p>
+{%- endif %}
+<p class="section-foot">{{ tr("projects.foot") }}</p>
+{% endblock %}

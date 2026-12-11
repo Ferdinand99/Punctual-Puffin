@@ -133,6 +133,7 @@ pub static KIT: KitConfig = KitConfig {
         ],
         settings_tabs: &[
             SettingsTab::GENERAL,
+            crate::projects::TAB,
             SettingsTab::USERS,
             SettingsTab::SECURITY,
         ],
