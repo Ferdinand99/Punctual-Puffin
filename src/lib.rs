@@ -17,6 +17,7 @@ pub mod product;
 pub mod projects;
 pub mod server;
 pub mod summary;
+pub mod zones;
 
 use std::net::IpAddr;
 use std::path::Path;

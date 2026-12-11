@@ -1700,6 +1700,7 @@ dependencies = [
  "axum-extra",
  "clap",
  "jiff",
+ "rand 0.10.5",
  "reqwest",
  "rusqlite",
  "rust-embed",
