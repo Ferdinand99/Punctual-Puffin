@@ -1,19 +1,17 @@
 {% extends "kit/layout.html" %}
 {% import "kit/macros.html" as m %}
+{% import "partials/pf.html" as pf %}
 
 {% block content %}
 <link rel="stylesheet" href="/static/puffin.css">
 <link rel="stylesheet" href="/static/timesheet.css">
-<header class="page-head pf-head">
-  <h1 class="page-title pf-title"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#alert"></use></svg><span>{{ tr("timesheet.confirm_title") }}</span></h1>
-  <p class="page-sub">{{ tr1("timesheet.confirm_sub", "period", period_label) }}</p>
-</header>
+{{ pf::head("alert", tr("timesheet.confirm_title"), tr1("timesheet.confirm_sub", "period", period_label)) }}
 
 {%- if !other_name.is_empty() %}
 {{ m::callout("info", tr1("people.viewing", "name", other_name)) }}
 {%- endif %}
 
-<div class="card pf-sheet-confirm" id="confirm">
+<div class="pf-listcard pf-sheet-confirm" id="confirm">
   {%- if needs_review > 0 %}
   {{ m::callout("warning", trn("timesheet.confirm_review", needs_review)) }}
   {%- endif %}

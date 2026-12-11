@@ -1,40 +1,43 @@
 {% extends "kit/layout.html" %}
 {% import "kit/macros.html" as m %}
+{% import "partials/pf.html" as pf %}
 
 {% block content %}
 <link rel="stylesheet" href="/static/puffin.css">
 <link rel="stylesheet" href="/static/timesheet.css">
-<header class="page-head pf-head">
-  <h1 class="page-title pf-title"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#download"></use></svg><span>{{ tr("timesheet.title") }}</span></h1>
-  <p class="page-sub">{% if other_name.is_empty() %}{{ tr("timesheet.sub") }}{% else %}{{ tr1("timesheet.sub_other", "name", other_name) }}{% endif %}</p>
-</header>
+{%- if other_name.is_empty() %}
+{{ pf::head("download", tr("timesheet.title"), tr("timesheet.sub")) }}
+{%- else %}
+{{ pf::head("download", tr("timesheet.title"), tr1("timesheet.sub_other", "name", other_name)) }}
+{%- endif %}
 
-<div class="card pf-bar pf-sheet-bar">
+<div class="pf-bar">
   <nav class="pf-pills" aria-label="{{ tr("timesheet.period_nav") }}">
-    <a class="btn btn-secondary btn-sm" href="{{ prev_href }}">{{ m::icon("chevron-left") }}<span>{{ tr("timesheet.prev") }}</span></a>
+    <a class="btn btn-secondary btn-sm btn-icon" href="{{ prev_href }}" aria-label="{{ tr("timesheet.prev") }}" data-tip="{{ tr("timesheet.prev") }}">{{ m::icon("chevron-left") }}</a>
+    <span class="pf-pill-current num" aria-current="page">{{ period_label }}</span>
+    <a class="btn btn-secondary btn-sm btn-icon" href="{{ next_href }}" aria-label="{{ tr("timesheet.next") }}" data-tip="{{ tr("timesheet.next") }}">{{ m::icon("chevron-right") }}</a>
     <a class="btn btn-secondary btn-sm" href="{{ week_href }}"><span>{{ tr("timesheet.this_week") }}</span></a>
     <a class="btn btn-secondary btn-sm" href="{{ month_href }}"><span>{{ tr("timesheet.this_month") }}</span></a>
-    <a class="btn btn-secondary btn-sm" href="{{ next_href }}"><span>{{ tr("timesheet.next") }}</span>{{ m::icon("chevron-right") }}</a>
   </nav>
   <form class="pf-sheet-period" method="get" action="/timesheet">
     {%- if !user_field.is_empty() %}
     <input type="hidden" name="user" value="{{ user_field }}">
     {%- endif %}
-    <label class="pf-sheet-field"><span class="label">{{ tr("timesheet.from") }}</span><input type="date" name="from" value="{{ from }}" required></label>
-    <label class="pf-sheet-field"><span class="label">{{ tr("timesheet.to") }}</span><input type="date" name="to" value="{{ to }}" required></label>
+    <label class="pf-sheet-field"><span class="pf-person-label">{{ tr("timesheet.from") }}</span><input type="date" name="from" value="{{ from }}" required></label>
+    <label class="pf-sheet-field"><span class="pf-person-label">{{ tr("timesheet.to") }}</span><input type="date" name="to" value="{{ to }}" required></label>
     {{ m::button(tr("timesheet.show"), "secondary", "", "submit", "sm") }}
   </form>
   {%- if let Some(p) = picker %}
-  <form class="pf-person pf-picker" method="get" action="/timesheet">
+  <form class="pf-person" method="get" action="/timesheet">
     <input type="hidden" name="from" value="{{ from }}">
     <input type="hidden" name="to" value="{{ to }}">
-    <label class="label" for="f-user">{{ tr("people.show") }}</label>
+    <label class="pf-person-label" for="f-user"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#user"></use></svg><span>{{ tr("people.show") }}</span></label>
     <select id="f-user" name="user">
       {%- for c in p.people %}
       <option value="{{ c.id }}"{% if c.selected %} selected{% endif %}>{{ c.name }}</option>
       {%- endfor %}
     </select>
-    {{ m::button(tr("people.go"), "secondary", "", "submit", "sm") }}
+    <button type="submit" class="btn btn-secondary btn-sm"><span>{{ tr("people.go") }}</span></button>
   </form>
   {%- endif %}
 </div>
@@ -58,7 +61,7 @@
 {{ m::callout("warning", tr1("timesheet.warn_conflict", "days", conflict_days.join(", "))) }}
 {%- endif %}
 
-<section class="card pf-sheet-download" aria-labelledby="download-title">
+<section class="pf-listcard pf-sheet-download" aria-labelledby="download-title">
   <div class="pf-sheet-download-text">
     <h2 class="section-title" id="download-title">{{ tr("timesheet.download_title") }} · <span class="num">{{ period_label }}</span></h2>
     <p class="section-sub">{{ tr("timesheet.download_sub") }}{% if !target_line.is_empty() %} {{ target_line }}{% endif %}</p>
@@ -85,9 +88,9 @@
         <tr>
           <th scope="col">{{ tr("sheet.col_date") }}</th>
           <th scope="col">{{ tr("sheet.col_activity") }}</th>
-          <th scope="col">{{ tr("sheet.col_from") }}</th>
-          <th scope="col">{{ tr("sheet.col_to") }}</th>
-          <th scope="col">{{ tr("sheet.col_break") }}</th>
+          <th scope="col" class="pf-sheet-time">{{ tr("sheet.col_from") }}</th>
+          <th scope="col" class="pf-sheet-time">{{ tr("sheet.col_to") }}</th>
+          <th scope="col" class="pf-sheet-time">{{ tr("sheet.col_break") }}</th>
           <th scope="col" class="num">{{ tr("sheet.col_hours") }}</th>
           <th scope="col">{{ tr("sheet.col_note") }}</th>
         </tr>
@@ -97,7 +100,7 @@
         {%- if d.rows.is_empty() %}
         <tr class="pf-sheet-empty">
           <th scope="row">{{ d.label }}</th>
-          <td>&ndash;</td><td></td><td></td><td></td>
+          <td>&ndash;</td><td class="pf-sheet-time"></td><td class="pf-sheet-time"></td><td class="pf-sheet-time"></td>
           <td class="num">0,00</td>
           <td>{% if d.holiday %}<span class="badge">{{ tr("timesheet.holiday") }}</span>{% else %}<span class="text-muted">{{ tr("timesheet.empty_day") }}</span>{% endif %}</td>
         </tr>
@@ -108,9 +111,9 @@
           <th scope="row" rowspan="{{ d.rows.len() + 1 }}">{{ d.label }}{% if d.holiday %}<br><span class="badge">{{ tr("timesheet.holiday") }}</span>{% endif %}{% if d.conflict %}<br><span class="badge pf-badge-review">{{ tr("timesheet.conflict_badge") }}</span>{% endif %}</th>
           {%- endif %}
           <td>{{ r.activity }}</td>
-          <td class="num">{{ r.from }}</td>
-          <td class="num">{{ r.to }}</td>
-          <td class="num">{{ r.pause }}</td>
+          <td class="num pf-sheet-time">{{ r.from }}</td>
+          <td class="num pf-sheet-time">{{ r.to }}</td>
+          <td class="num pf-sheet-time">{{ r.pause }}</td>
           <td class="num">{{ r.hours }}</td>
           <td>
             {%- if !r.text.is_empty() %}<span class="pf-sheet-text">{{ r.text }}</span>{% endif %}
@@ -119,7 +122,7 @@
         </tr>
         {%- endfor %}
         <tr class="pf-sheet-sum">
-          <td>{{ tr("timesheet.day_total") }}</td><td></td><td></td><td></td>
+          <td>{{ tr("timesheet.day_total") }}</td><td class="pf-sheet-time"></td><td class="pf-sheet-time"></td><td class="pf-sheet-time"></td>
           <td class="num">{{ d.total }}</td>
           <td></td>
         </tr>
