@@ -1,11 +1,14 @@
 -- Puffin's schema. Every stored time is UTC text `YYYY-MM-DDTHH:MM:SSZ`;
 -- days without a time (absences) are local dates `YYYY-MM-DD`. The users table
 -- is vole-kit's.
+--
+-- Every `id` is AUTOINCREMENT: the audit log points at rows by id, so an id
+-- must never be given again after its row is deleted.
 
 -- The organisation: one row, id 1. Its time zone is used for display, day
 -- limits and weeks.
 CREATE TABLE organisations (
-    id INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,
     timezone TEXT NOT NULL DEFAULT 'Europe/Oslo',
     admin_sees_all INTEGER NOT NULL DEFAULT 1,
@@ -16,7 +19,7 @@ CREATE TABLE organisations (
 INSERT INTO organisations (id, name) VALUES (1, 'Punctual Puffin');
 
 CREATE TABLE clients (
-    id INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     org_id INTEGER NOT NULL REFERENCES organisations(id),
     name TEXT NOT NULL COLLATE NOCASE,
     archived INTEGER NOT NULL DEFAULT 0,
@@ -25,7 +28,7 @@ CREATE TABLE clients (
 );
 
 CREATE TABLE projects (
-    id INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     org_id INTEGER NOT NULL REFERENCES organisations(id),
     client_id INTEGER REFERENCES clients(id) ON DELETE SET NULL,
     name TEXT NOT NULL,
@@ -42,14 +45,14 @@ CREATE TABLE projects (
 
 -- Kept for import; not in the UI.
 CREATE TABLE tasks (
-    id INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
     name TEXT NOT NULL,
     done INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE tags (
-    id INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     org_id INTEGER NOT NULL REFERENCES organisations(id),
     name TEXT NOT NULL COLLATE NOCASE,
     UNIQUE (org_id, name)
@@ -73,7 +76,7 @@ CREATE TABLE pinned_projects (
 );
 
 CREATE TABLE zones (
-    id INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     org_id INTEGER NOT NULL REFERENCES organisations(id),
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     public_id TEXT NOT NULL UNIQUE,                       -- 'pz_' + 16 base62, named in the Home Assistant recipe
@@ -94,7 +97,7 @@ CREATE TABLE zone_tags (
 );
 
 CREATE TABLE time_entries (
-    id INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     org_id INTEGER NOT NULL REFERENCES organisations(id),
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     project_id INTEGER REFERENCES projects(id) ON DELETE SET NULL,
@@ -133,7 +136,7 @@ CREATE TABLE entry_tags (
 );
 
 CREATE TABLE breaks (
-    id INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     entry_id INTEGER NOT NULL REFERENCES time_entries(id) ON DELETE CASCADE,
     start_at TEXT,
     end_at TEXT,
@@ -145,7 +148,7 @@ CREATE INDEX breaks_entry ON breaks(entry_id);
 CREATE UNIQUE INDEX breaks_one_open ON breaks(entry_id) WHERE start_at IS NOT NULL AND end_at IS NULL;
 
 CREATE TABLE absences (
-    id INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     org_id INTEGER NOT NULL REFERENCES organisations(id),
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     day TEXT NOT NULL,
@@ -164,7 +167,7 @@ CREATE TABLE absences (
 CREATE INDEX absences_user_day ON absences(user_id, day);
 
 CREATE TABLE hook_keys (
-    id INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     kind TEXT NOT NULL CHECK (kind IN ('zone', 'workout')),
     label TEXT NOT NULL DEFAULT '',
@@ -176,7 +179,7 @@ CREATE TABLE hook_keys (
 );
 
 CREATE TABLE zone_events (
-    id INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     zone_id INTEGER NOT NULL REFERENCES zones(id) ON DELETE CASCADE,
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     key_id INTEGER REFERENCES hook_keys(id) ON DELETE SET NULL,
@@ -195,7 +198,7 @@ CREATE INDEX zone_events_user ON zone_events(user_id);
 CREATE INDEX zone_events_occurred ON zone_events(occurred_at);
 
 CREATE TABLE workouts (
-    id INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     origin TEXT NOT NULL CHECK (origin IN ('garmin', 'health', 'other')),
     dedupe_key TEXT NOT NULL,
@@ -221,7 +224,7 @@ BEGIN
 END;
 
 CREATE TABLE imports (
-    id INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     org_id INTEGER NOT NULL REFERENCES organisations(id),
     kind TEXT NOT NULL CHECK (kind IN ('solidtime')),
     started_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
@@ -243,7 +246,7 @@ CREATE TABLE import_map (
 
 -- Who changed what. actor_user_id NULL = the system.
 CREATE TABLE audit_log (
-    id INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     org_id INTEGER NOT NULL,
     at TEXT NOT NULL,
     actor_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
@@ -258,7 +261,7 @@ CREATE INDEX audit_subject ON audit_log(subject_kind, subject_id);
 CREATE INDEX audit_subject_user ON audit_log(subject_user_id);
 
 CREATE TABLE exports (
-    id INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     org_id INTEGER NOT NULL,
     subject_user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
     requested_by INTEGER REFERENCES users(id) ON DELETE SET NULL,

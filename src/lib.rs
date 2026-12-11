@@ -7,10 +7,12 @@
 
 #![forbid(unsafe_code)]
 
+pub mod access;
 pub mod audit;
 pub mod clock;
 pub mod config;
 pub mod db;
+pub mod entries;
 pub mod org;
 pub mod period;
 pub mod product;
@@ -23,20 +25,14 @@ use std::net::IpAddr;
 use std::path::Path;
 use std::sync::Arc;
 
-use askama::Template;
-use axum::extract::State;
 use axum::middleware::{from_fn, from_fn_with_state, map_response};
 use axum::response::Redirect;
 use axum::routing::get;
 use axum::{Extension, Router};
-use axum_extra::extract::cookie::SignedCookieJar;
 use vole_kit::auth::{CurrentUser, guard, pages as kit_pages};
 use vole_kit::db::settings;
 use vole_kit::http::headers;
 use vole_kit::http::ratelimit::TokenBuckets;
-use vole_kit::http::{ApiResult, HtmlTemplate};
-use vole_kit::i18n::{self, Tr as _};
-use vole_kit::page::PageCtx;
 use vole_kit::state::Core;
 
 use crate::clock::{Clock, SystemClock};
@@ -117,8 +113,8 @@ pub fn router(puffin: Puffin) -> Router {
     // Pages that need a signed-in user: Puffin's own, then the kit's
     // (settings, users, security). Sign-in guards them all.
     let protected = Router::new()
-        .route("/", get(today))
         .route("/settings", get(settings_home))
+        .merge(entries::pages::router())
         .merge(projects::router())
         .merge(kit_pages::router())
         .route_layer(from_fn_with_state(core.clone(), guard::require_auth));
@@ -156,31 +152,6 @@ where
     S: Clone + Send + Sync + 'static,
 {
     routes.layer(map_response(headers::machine))
-}
-
-#[derive(Template)]
-#[template(path = "today.html")]
-struct TodayPage {
-    ctx: PageCtx,
-}
-
-/// `GET /`: "Today", the first page. Empty for now; later tasks fill it with
-/// the running timer, quick-start buttons and the day's entries.
-async fn today(
-    State(core): State<Core>,
-    user: CurrentUser,
-    jar: SignedCookieJar,
-) -> ApiResult<(SignedCookieJar, HtmlTemplate<TodayPage>)> {
-    let (ctx, jar) = PageCtx::build(
-        &core,
-        Some(&user),
-        &jar,
-        i18n::t("today.title"),
-        "today",
-        "",
-    )
-    .await;
-    Ok((jar, HtmlTemplate(TodayPage { ctx })))
 }
 
 /// The Settings nav item: the first tab the user may open (General for

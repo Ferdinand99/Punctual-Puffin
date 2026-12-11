@@ -1,0 +1,92 @@
+{% extends "kit/layout.html" %}
+{% import "kit/macros.html" as m %}
+
+{% block content %}
+<link rel="stylesheet" href="/static/puffin.css">
+{% call m::page_header(title.as_str(), tr("entries.form_sub"), back_href.as_str(), tr("entries.title")) %}
+  {%- if let Some(i) = info %}
+  <form method="post" action="{{ i.delete_action }}" data-confirm="{{ tr("entries.delete_q") }}" data-confirm-destructive="true">
+    {{ m::button(tr("entries.delete"), "danger", "trash") }}
+  </form>
+  {%- endif %}
+{% endcall %}
+
+{%- if let Some(i) = info %}
+{%- if !i.review.is_empty() || !i.source.is_empty() %}
+<p class="pf-badges">
+  {%- if !i.review.is_empty() %}<span class="badge pf-badge-review">{{ tr("entries.needs_review") }}: {{ i.review }}</span>{% endif %}
+  {%- if !i.source.is_empty() %}<span class="badge">{{ i.source }}</span>{% endif %}
+  {%- if i.locked %}<span class="badge">{{ tr("entries.locked") }}</span>{% endif %}
+</p>
+{%- endif %}
+{%- endif %}
+
+<form class="form form-narrow" method="post" action="{{ form.action() }}">
+  <div class="card">
+    {%- if !form.error.is_empty() %}
+    {{ m::callout("danger", form.error) }}
+    {%- endif %}
+    <div class="field-row">
+      {{ m::field_text("date", tr("entries.date"), form.date, "date", "", "", true) }}
+      {{ m::field_text("start", tr("entries.start"), form.start, "time", "", "", true) }}
+    </div>
+    <div class="field-row">
+      {{ m::field_text("end_date", tr("entries.end_date"), form.end_date, "date", "", tr("entries.end_date_help")) }}
+      {{ m::field_text("end", tr("entries.end"), form.end, "time", "", "") }}
+    </div>
+    {{ m::field_text("duration", tr("entries.duration"), form.duration, "text", "7:30", tr("entries.duration_help")) }}
+    {%- if form.running %}
+    <p class="help">{{ tr("entries.running_help") }}</p>
+    {%- endif %}
+    <div class="field">
+      <label class="label" for="f-project_id">{{ tr("entries.project") }}</label>
+      <select id="f-project_id" name="project_id">
+        <option value="">{{ tr("entries.no_project") }}</option>
+        {%- for p in projects %}
+        <option value="{{ p.id }}"{% if p.selected %} selected{% endif %}>{{ p.name }}</option>
+        {%- endfor %}
+      </select>
+    </div>
+    {{ m::field_text("description", tr("entries.description"), form.description) }}
+  </div>
+  <div class="form-actions">
+    {{ m::link_button(back_href.as_str(), tr("common.cancel"), "secondary") }}
+    {{ m::button(tr("common.save")) }}
+  </div>
+</form>
+
+{%- if let Some(i) = info %}
+<section class="section" aria-labelledby="breaks-title">
+  {% call m::section_head(tr("breaks.title"), tr1("breaks.net", "hours", i.net), "breaks-title") %}{% endcall %}
+  {%- if !breaks.is_empty() %}
+  <ul class="list" role="list">
+    {%- for b in breaks %}
+    <li class="list-row">
+      <span class="list-main"><span class="list-title num">{{ b.label }}</span></span>
+      <span class="list-trail">
+        <form method="post" action="{{ b.delete_action }}">
+          <button type="submit" class="btn btn-danger btn-sm" aria-label="{{ tr1("breaks.delete_one", "label", b.label) }}">{{ m::icon("trash") }}<span>{{ tr("common.delete") }}</span></button>
+        </form>
+      </span>
+    </li>
+    {%- endfor %}
+  </ul>
+  {%- endif %}
+  <form class="form form-narrow" method="post" action="{{ i.breaks_action }}">
+    <div class="card">
+      {%- if !break_form.error.is_empty() %}
+      {{ m::callout("danger", break_form.error) }}
+      {%- endif %}
+      <div class="field-row">
+        {{ m::field_text("start", tr("breaks.from"), break_form.start, "time", "", "", false, "off", "", "-break") }}
+        {{ m::field_text("end", tr("breaks.to"), break_form.end, "time", "", "", false, "off", "", "-break") }}
+      </div>
+      {{ m::field_text("minutes", tr("breaks.minutes"), break_form.minutes, "text", "30", tr("breaks.minutes_help"), false, "off", "", "-break") }}
+    </div>
+    <div class="form-actions">
+      {{ m::button(tr("breaks.add"), "secondary", "plus") }}
+    </div>
+  </form>
+</section>
+{%- endif %}
+{% endblock %}

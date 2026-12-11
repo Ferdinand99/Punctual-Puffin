@@ -1,11 +1,93 @@
 {% extends "kit/layout.html" %}
 {% import "kit/macros.html" as m %}
 
-{% block head %}
-  <link rel="stylesheet" href="/static/puffin.css">
-{% endblock %}
-
 {% block content %}
-{% call m::page_header(tr("today.title"), tr("today.sub")) %}
+<link rel="stylesheet" href="/static/puffin.css">
+{% call m::page_header(tr("today.title"), date_label.as_str()) %}
+  {{ m::link_button(add_href.as_str(), tr("entries.add"), "secondary", "plus") }}
 {% endcall %}
+
+{%- if let Some(run) = running %}
+<section class="card pf-timer" aria-labelledby="timer-title">
+  <div class="pf-timer-head">
+    <span class="pf-dot{% if !run.color.is_empty() %} pf-dot-{{ run.color }}{% else %} pf-dot-none{% endif %}" aria-hidden="true"></span>
+    <div class="pf-timer-text">
+      <h2 class="card-title" id="timer-title"><a href="{{ run.href }}">{{ run.project }}</a></h2>
+      <p class="card-sub">{{ tr1("timer.since", "time", run.since) }}{% if !run.description.is_empty() %} · {{ run.description }}{% endif %}</p>
+    </div>
+    <span class="pf-timer-elapsed num" title="{{ tr("timer.elapsed") }}">{{ run.elapsed }}</span>
+  </div>
+  {%- if run.on_break %}
+  <p class="pf-on-break">{{ m::icon("pause", "icon-sm") }} {{ tr("timer.on_break") }}</p>
+  {%- endif %}
+  <div class="pf-timer-actions">
+    <form method="post" action="/timer/break">
+      <button type="submit" class="btn btn-secondary btn-lg btn-block pf-big">
+        {%- if run.on_break %}{{ m::icon("play") }}<span>{{ tr("timer.resume") }}</span>{% else %}{{ m::icon("pause") }}<span>{{ tr("timer.pause") }}</span>{% endif -%}
+      </button>
+    </form>
+    <form method="post" action="/timer/stop">
+      <button type="submit" class="btn btn-primary btn-lg btn-block pf-big">{{ m::icon("check-circle") }}<span>{{ tr("timer.stop") }}</span></button>
+    </form>
+  </div>
+</section>
+{%- endif %}
+
+<section class="section" aria-labelledby="quick-title">
+  {% call m::section_head(tr("today.quick_title"), tr("today.quick_sub"), "quick-title") %}{% endcall %}
+  <div class="pf-quick" id="quick-start">
+    {%- for p in pinned %}
+    <form method="post" action="/timer/start">
+      <input type="hidden" name="project_id" value="{{ p.id }}">
+      <button type="submit" class="btn btn-secondary btn-lg btn-block pf-big"><span class="pf-dot pf-dot-{{ p.color }}" aria-hidden="true"></span><span>{{ p.name }}</span></button>
+    </form>
+    {%- endfor %}
+    <form method="post" action="/timer/start">
+      <button type="submit" class="btn btn-secondary btn-lg btn-block pf-big">{{ m::icon("play") }}<span>{{ tr("timer.start_no_project") }}</span></button>
+    </form>
+  </div>
+  {%- if pinned.is_empty() %}
+  <p class="section-foot">{{ tr("today.pin_hint") }} <a href="/settings/projects">{{ tr("projects.title") }}</a></p>
+  {%- endif %}
+  {%- if !projects.is_empty() %}
+  <details class="disclosure pf-start-other">
+    <summary>{{ tr("today.start_other") }}{{ m::icon("chevron-down") }}</summary>
+    <div class="disclosure-body">
+      <form class="form" method="post" action="/timer/start">
+        <div class="field">
+          <label class="label" for="f-start-project">{{ tr("entries.project") }}</label>
+          <select id="f-start-project" name="project_id">
+            <option value="">{{ tr("entries.no_project") }}</option>
+            {%- for p in projects %}
+            <option value="{{ p.id }}">{{ p.name }}</option>
+            {%- endfor %}
+          </select>
+        </div>
+        {{ m::field_text("description", tr("entries.description"), "", "text", "", "", false, "off", "", "-start") }}
+        {{ m::button(tr("timer.start"), "primary", "play") }}
+      </form>
+    </div>
+  </details>
+  {%- endif %}
+</section>
+
+<section class="section" aria-labelledby="day-title">
+  {% call m::section_head(tr("today.entries_title"), "", "day-title") %}
+    <span class="num pf-hours">{{ tr1("today.day_total", "hours", day_total) }}</span>
+  {% endcall %}
+  {%- if rows.is_empty() %}
+  <p class="list-empty">{{ tr("today.empty") }}</p>
+  {%- else %}
+  <ul class="list" role="list">
+    {%- for r in rows %}
+    {% include "partials/entry_row.html" %}
+    {%- endfor %}
+  </ul>
+  {%- endif %}
+</section>
+
+<a class="card pf-strip" href="{{ strip.href }}">
+  <span class="pf-strip-title">{{ strip.title }}</span>
+  {% include "partials/week_strip.html" %}
+</a>
 {% endblock %}

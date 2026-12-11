@@ -193,26 +193,6 @@ fn validate(conn: &Connection, input: &ZoneInput) -> Result<(String, Vec<i64>), 
     Ok((name.to_string(), tags))
 }
 
-/// Runs `f` as one unit: a savepoint, so it also works inside the caller's
-/// transaction. On any error (from `f` or from the release) everything `f`
-/// wrote is undone, the savepoint is closed and the first error is returned.
-fn in_savepoint<T>(
-    conn: &Connection,
-    f: impl FnOnce() -> Result<T, ZoneError>,
-) -> Result<T, ZoneError> {
-    conn.execute_batch("SAVEPOINT puffin_zone")?;
-    let done = f().and_then(|value| {
-        conn.execute_batch("RELEASE puffin_zone")?;
-        Ok(value)
-    });
-    if done.is_err() {
-        // Best effort: the error the caller needs is the first one.
-        let _ = conn.execute_batch("ROLLBACK TO puffin_zone");
-        let _ = conn.execute_batch("RELEASE puffin_zone");
-    }
-    done
-}
-
 const BASE62: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 
 /// A new public id: `pz_` + 16 base62 characters from the OS-seeded random
@@ -269,7 +249,7 @@ pub fn insert(
     user_id: i64,
     input: &ZoneInput,
 ) -> Result<i64, ZoneError> {
-    in_savepoint(conn, || {
+    crate::db::write(conn, || {
         let (name, tags) = validate(conn, input)?;
         let public_id = loop {
             // 62^16 ids: a clash is all but impossible, but cheap to rule out.
@@ -328,7 +308,7 @@ pub fn update(
     id: i64,
     input: &ZoneInput,
 ) -> Result<(), ZoneError> {
-    in_savepoint(conn, || {
+    crate::db::write(conn, || {
         let before = get(conn, id)?.ok_or(ZoneError::NotFound)?;
         let (name, tags) = validate(conn, input)?;
         conn.execute(
@@ -382,7 +362,7 @@ pub fn delete(
     actor: Actor,
     id: i64,
 ) -> Result<Deleted, ZoneError> {
-    in_savepoint(conn, || {
+    crate::db::write(conn, || {
         let before = get(conn, id)?.ok_or(ZoneError::NotFound)?;
         let used: bool = conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM zone_events WHERE zone_id = ?1)

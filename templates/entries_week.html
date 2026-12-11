@@ -1,0 +1,43 @@
+{% extends "kit/layout.html" %}
+{% import "kit/macros.html" as m %}
+
+{% block content %}
+<link rel="stylesheet" href="/static/puffin.css">
+{% call m::page_header(title.as_str(), tr("entries.week_sub")) %}
+  {{ m::link_button("/entries/new", tr("entries.add"), "primary", "plus") }}
+{% endcall %}
+
+<nav class="toolbar pf-week-nav" aria-label="{{ tr("entries.week_nav") }}">
+  <a class="btn btn-secondary btn-sm" href="{{ prev_href }}">{{ m::icon("chevron-left") }}<span>{{ tr("entries.prev_week") }}</span></a>
+  {%- if !is_this_week %}
+  <a class="btn btn-secondary btn-sm" href="{{ this_week_href }}"><span>{{ tr("entries.this_week") }}</span></a>
+  {%- endif %}
+  <a class="btn btn-secondary btn-sm" href="{{ next_href }}"><span>{{ tr("entries.next_week") }}</span>{{ m::icon("chevron-right") }}</a>
+</nav>
+
+<div class="card pf-strip">
+  <span class="pf-strip-title">{{ tr("entries.week_total") }}</span>
+  {% include "partials/week_strip.html" %}
+</div>
+
+{%- for day in days %}
+<section class="section pf-day" aria-label="{{ day.label }}">
+  <div class="section-head">
+    <div>
+      <h2 class="section-title">{{ day.label }}{% if day.holiday %} <span class="badge">{{ tr("entries.holiday") }}</span>{% endif %}</h2>
+    </div>
+    <div class="toolbar">
+      <span class="num pf-hours">{{ day.total }}</span>
+      <a class="btn btn-plain btn-sm btn-icon" href="{{ day.add_href }}" aria-label="{{ tr1("entries.add_on", "day", day.label) }}" data-tip="{{ tr("entries.add") }}">{{ m::icon("plus") }}</a>
+    </div>
+  </div>
+  {%- if !day.rows.is_empty() %}
+  <ul class="list" role="list">
+    {%- for r in day.rows %}
+    {% include "partials/entry_row.html" %}
+    {%- endfor %}
+  </ul>
+  {%- endif %}
+</section>
+{%- endfor %}
+{% endblock %}

@@ -1,0 +1,8 @@
+{#- The week's sums (Today, the week). Expects `strip`: entries::pages::WeekStrip. -#}
+<span class="pf-strip-sums">
+  <span class="num">{{ tr1("entries.logged", "hours", strip.total) }}</span>
+  {%- if !strip.target.is_empty() %}
+  <span class="num">{{ tr2("entries.of_target", "hours", strip.counted, "target", strip.target) }}</span>
+  <span class="num {{ strip.deviation_class }}">{{ strip.deviation }}</span>
+  {%- endif %}
+</span>

@@ -24,7 +24,7 @@ use vole_kit::state::Core;
 
 use crate::Puffin;
 use crate::audit::{Actor, Subject, record_at};
-use crate::db::ts;
+use crate::db::{ts, write};
 use crate::org::ORG_ID;
 
 /// The colours a project can have, in the order the form shows them. Each has
@@ -152,22 +152,6 @@ pub fn get(conn: &Connection, org_id: i64, id: i64) -> rusqlite::Result<Option<P
     .optional()
 }
 
-/// Runs `f` as one unit that also works inside the caller's transaction (a
-/// savepoint, like `org::update_org`): all of it is kept or none of it.
-fn atomically<T>(
-    conn: &Connection,
-    name: &str,
-    f: impl FnOnce() -> Result<T, ProjectError>,
-) -> Result<T, ProjectError> {
-    conn.execute_batch(&format!("SAVEPOINT {name}"))?;
-    let done = f();
-    if done.is_err() {
-        conn.execute_batch(&format!("ROLLBACK TO {name}"))?;
-    }
-    conn.execute_batch(&format!("RELEASE {name}"))?;
-    done
-}
-
 /// The input as it will be stored: name trimmed, and every field checked.
 /// The client must be one of the organisation's and not archived, except the
 /// one the project already has (`current_client`), which stays selectable.
@@ -223,7 +207,7 @@ pub fn insert(
     org_id: i64,
     input: &ProjectInput,
 ) -> Result<i64, ProjectError> {
-    atomically(conn, "puffin_project_insert", || {
+    write(conn, || {
         let input = checked(conn, org_id, input, None)?;
         conn.execute(
             "INSERT INTO projects
@@ -265,7 +249,7 @@ pub fn update(
     id: i64,
     input: &ProjectInput,
 ) -> Result<(), ProjectError> {
-    atomically(conn, "puffin_project_update", || {
+    write(conn, || {
         let before = get(conn, org_id, id)?.ok_or(ProjectError::NotFound)?;
         let input = checked(conn, org_id, input, before.client_id)?;
         conn.execute(
@@ -307,7 +291,7 @@ pub fn set_archived(
     id: i64,
     archived: bool,
 ) -> Result<(), ProjectError> {
-    atomically(conn, "puffin_project_archive", || {
+    write(conn, || {
         let before = get(conn, org_id, id)?.ok_or(ProjectError::NotFound)?;
         if before.archived == archived {
             return Ok(());
@@ -343,7 +327,7 @@ pub fn pin(
     project_id: i64,
     pinned: bool,
 ) -> Result<(), ProjectError> {
-    atomically(conn, "puffin_project_pin", || {
+    write(conn, || {
         if get(conn, org_id, project_id)?.is_none() {
             return Err(ProjectError::NotFound);
         }
