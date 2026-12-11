@@ -1,7 +1,7 @@
 {#- One absence in a list (Today, the week, the absence page). Expects `a`: absences::AbsenceRow. -#}
 <li>
   <a class="list-row pf-entry" href="{{ a.href }}">
-    <span class="pf-dot {% if a.holiday %}pf-dot-teal{% else %}pf-dot-violet{% endif %}" aria-hidden="true"></span>
+    <span class="pf-tile {% if a.holiday %}pf-dot-teal{% else %}pf-dot-violet{% endif %}" aria-hidden="true"><svg class="icon"><use href="/static/icons.svg#{% if a.holiday %}sun{% else %}heart{% endif %}"></use></svg></span>
     <span class="list-main">
       <span class="list-title list-title-wrap">{{ a.kind }}</span>
       <span class="list-sub"><span class="num">{{ a.day }}</span>{% if !a.note.is_empty() %} · {{ a.note }}{% endif %}</span>

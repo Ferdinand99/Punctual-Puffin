@@ -1,66 +1,55 @@
 {% extends "kit/layout.html" %}
 {% import "kit/macros.html" as m %}
+{% import "partials/pf.html" as pf %}
 
 {% block content %}
 <link rel="stylesheet" href="/static/puffin.css">
-{% call m::page_header(title.as_str(), tr("entries.week_sub")) %}
-  {%- if can_edit %}
-  {{ m::link_button(add_href.as_str(), tr("entries.add"), "primary", "plus") }}
-  {%- endif %}
-{% endcall %}
+{{ pf::head("calendar", title.as_str(), tr("entries.week_sub")) }}
 
-{%- if let Some(p) = picker %}
-<form class="toolbar pf-picker" method="get" action="/entries">
-  <input type="hidden" name="week" value="{{ week_field }}">
-  <label class="label" for="f-user">{{ tr("people.show") }}</label>
-  <select id="f-user" name="user">
-    {%- for c in p.people %}
-    <option value="{{ c.id }}"{% if c.selected %} selected{% endif %}>{{ c.name }}</option>
-    {%- endfor %}
-  </select>
-  {{ m::button(tr("people.go"), "secondary", "", "submit", "sm") }}
-</form>
-{%- endif %}
+<div class="pf-bar">
+  <nav class="pf-pills" aria-label="{{ tr("entries.week_nav") }}">
+    <a class="btn btn-secondary btn-sm" href="{{ prev_href }}">{{ m::icon("chevron-left") }}<span>{{ tr("entries.prev_week") }}</span></a>
+    {%- if !is_this_week %}
+    <a class="btn btn-secondary btn-sm" href="{{ this_week_href }}"><span>{{ tr("entries.this_week") }}</span></a>
+    {%- endif %}
+    <a class="btn btn-secondary btn-sm" href="{{ next_href }}"><span>{{ tr("entries.next_week") }}</span>{{ m::icon("chevron-right") }}</a>
+  </nav>
+  {%- if let Some(p) = picker %}
+  {{ pf::picker(p, "/entries", "week", week_field.as_str()) }}
+  {%- endif %}
+  {%- if can_edit %}
+  <div class="pf-bar-end">{{ m::link_button(add_href.as_str(), tr("entries.add"), "primary", "plus") }}</div>
+  {%- endif %}
+</div>
 {%- if !other_name.is_empty() %}
 {{ m::callout("info", tr1("people.viewing", "name", other_name)) }}
 {%- endif %}
 
-<nav class="toolbar pf-week-nav" aria-label="{{ tr("entries.week_nav") }}">
-  <a class="btn btn-secondary btn-sm" href="{{ prev_href }}">{{ m::icon("chevron-left") }}<span>{{ tr("entries.prev_week") }}</span></a>
-  {%- if !is_this_week %}
-  <a class="btn btn-secondary btn-sm" href="{{ this_week_href }}"><span>{{ tr("entries.this_week") }}</span></a>
-  {%- endif %}
-  <a class="btn btn-secondary btn-sm" href="{{ next_href }}"><span>{{ tr("entries.next_week") }}</span>{{ m::icon("chevron-right") }}</a>
-</nav>
-
-<div class="card pf-strip">
-  <span class="pf-strip-title">{{ tr("entries.week_total") }}</span>
-  {% include "partials/week_strip.html" %}
-</div>
-
-{%- for day in days %}
-<section class="section pf-day" aria-label="{{ day.label }}">
-  <div class="section-head">
-    <div>
-      <h2 class="section-title">{{ day.label }}{% if day.holiday %} <span class="badge">{{ tr("entries.holiday") }}</span>{% endif %}</h2>
-    </div>
-    <div class="toolbar">
+<div class="pf-listcard">
+  <div class="pf-listcard-head pf-strip">
+    <span class="pf-strip-title">{{ tr("entries.week_total") }}</span>
+    {% include "partials/week_strip.html" %}
+  </div>
+  {%- for day in days %}
+  <section class="pf-day" aria-labelledby="day-{{ loop.index }}">
+    <div class="pf-day-head">
+      <h2 class="pf-day-title" id="day-{{ loop.index }}">{{ day.label }}{% if day.holiday %} <span class="badge">{{ tr("entries.holiday") }}</span>{% endif %}</h2>
       <span class="num pf-hours">{{ day.total }}</span>
       {%- if can_edit %}
       <a class="btn btn-plain btn-sm btn-icon" href="{{ day.add_href }}" aria-label="{{ tr1("entries.add_on", "day", day.label) }}" data-tip="{{ tr("entries.add") }}">{{ m::icon("plus") }}</a>
       {%- endif %}
     </div>
-  </div>
-  {%- if !day.rows.is_empty() || !day.absences.is_empty() %}
-  <ul class="list" role="list">
-    {%- for a in day.absences %}
-    {% include "partials/absence_row.html" %}
-    {%- endfor %}
-    {%- for r in day.rows %}
-    {% include "partials/entry_row.html" %}
-    {%- endfor %}
-  </ul>
-  {%- endif %}
-</section>
-{%- endfor %}
+    {%- if !day.rows.is_empty() || !day.absences.is_empty() %}
+    <ul class="list pf-rows" role="list">
+      {%- for a in day.absences %}
+      {% include "partials/absence_row.html" %}
+      {%- endfor %}
+      {%- for r in day.rows %}
+      {% include "partials/entry_row.html" %}
+      {%- endfor %}
+    </ul>
+    {%- endif %}
+  </section>
+  {%- endfor %}
+</div>
 {% endblock %}

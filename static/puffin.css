@@ -1,8 +1,10 @@
 /* Punctual Puffin's own touches on the family design system (style.css is the
-   kit's). The family's purple stays the interactive colour (links, focus,
-   buttons) on every page, the kit's included; the puffin's red-orange marks
-   Puffin's own things. Red-orange text on a light background fails contrast
-   at the brand tone, so text uses a deeper one there (same tokens as site/). */
+   kit's). The brand tokens (--brand and friends) are the puffin's red-orange
+   on every page, the kit's included (static/puffin-brand.css, added to the
+   kit's sheets by src/shell.rs). Red-orange text on a light background fails
+   contrast at the brand tone, so text uses a deeper one there (same tokens as
+   site/). The pages follow the layout of the Hedgerow web vault: a title with
+   its picture, a bar of controls, and the lists in one card each. */
 :root {
   --accent: #e8402a;
   --accent-text: light-dark(#c4301b, #ff6a52);
@@ -165,25 +167,6 @@
   flex-wrap: wrap;
   gap: var(--sp-3);
 }
-.pf-week-nav {
-  margin-bottom: var(--sp-3);
-}
-
-/* The person picker (administrators). */
-.pf-picker {
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--sp-2);
-  margin-bottom: var(--sp-3);
-}
-.pf-picker .label {
-  margin: 0;
-}
-.pf-picker select {
-  width: auto;
-  min-width: 12rem;
-}
-
 /* Needs a look. */
 .pf-review {
   align-items: flex-start;
@@ -197,7 +180,284 @@
 }
 .pf-review-actions {
   display: flex;
+  flex: 0 1 auto;
   flex-wrap: wrap;
   gap: var(--sp-2);
   justify-content: flex-end;
+}
+/* The text keeps its room; the buttons go under it when the row is narrow. */
+.pf-review {
+  flex-wrap: wrap;
+}
+.pf-review .list-main {
+  flex: 1 1 14rem;
+  min-width: 0;
+}
+@media (max-width: 720px) {
+  .pf-review-actions {
+    flex: 1 1 100%;
+    justify-content: flex-start;
+    padding-inline-start: calc(32px + var(--sp-3));
+  }
+}
+
+/* The layout of the Hedgerow web vault ------------------------------------ */
+
+/* Closer together than the kit's sections: the bar belongs to its list. */
+.main:has(.pf-head),
+.settings-content:has(> .pf-head) {
+  gap: var(--sp-5);
+}
+
+/* The title with the picture of its side-menu entry. */
+.pf-title {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  font-size: 1.625rem;
+  letter-spacing: -0.02em;
+}
+.pf-title .icon {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  color: var(--brand);
+}
+
+/* The bar above a list: whose time, the period, filters, and "Add" at the
+   end. */
+.pf-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2) var(--sp-3);
+  padding: var(--sp-3) var(--sp-4);
+  border: 1px solid var(--line);
+  border-radius: var(--r-lg);
+  background: var(--card);
+  box-shadow: var(--shadow-card);
+}
+.pf-bar:not(:has(*)) {
+  display: none;
+}
+.pf-bar-end {
+  display: flex;
+  gap: var(--sp-2);
+  margin-inline-start: auto;
+}
+.pf-pills {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2);
+}
+.pf-pill-current {
+  display: inline-flex;
+  align-items: center;
+  min-height: 32px;
+  padding: 0 12px;
+  border-radius: var(--r-full);
+  background: var(--brand-fill);
+  color: var(--brand-text);
+  font-size: 0.8125rem;
+  font-weight: 600;
+}
+.pf-person {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2);
+  margin: 0;
+}
+.pf-person-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 0.875rem;
+  font-weight: 500;
+}
+.pf-person-label .icon {
+  width: 16px;
+  height: 16px;
+}
+.pf-person select {
+  width: auto;
+  min-width: 12rem;
+}
+.chip.pf-chip-on {
+  background: var(--brand-fill);
+  box-shadow: none;
+  color: var(--brand-text);
+  font-weight: 600;
+}
+
+/* A list in a card: a head with the sums, groups (a day, a week) with a
+   small heading, and rows that light up under the pointer. */
+.pf-listcard {
+  min-width: 0;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: var(--r-lg);
+  background: var(--card);
+  box-shadow: var(--shadow-card);
+}
+.pf-listcard > .list,
+.pf-day > .list {
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+.pf-listcard > .list-empty {
+  margin: 0;
+  padding: var(--sp-6) var(--sp-4);
+}
+.pf-listcard-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2) var(--sp-4);
+  margin: 0;
+  padding: var(--sp-3) var(--sp-4);
+  border-bottom: 1px solid var(--line);
+}
+.pf-listcard-head:last-child {
+  border-bottom: 0;
+}
+.pf-listcard-title {
+  margin: 0;
+  font-size: 0.9375rem;
+  font-weight: 600;
+}
+.pf-day + .pf-day {
+  border-top: 1px solid var(--line);
+}
+.pf-day-head {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2) var(--sp-3);
+  min-height: 44px;
+  padding: var(--sp-1) var(--sp-2) var(--sp-1) var(--sp-4);
+  background: var(--bg-2);
+  color: var(--muted);
+}
+.pf-day-head .pf-hours {
+  margin-inline-start: auto;
+  color: var(--text);
+  font-size: 0.875rem;
+}
+.pf-day-head form {
+  margin: 0;
+  margin-inline-start: auto;
+}
+.pf-day-title {
+  margin: 0;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+.pf-rows .list-row {
+  min-height: 3.5rem;
+}
+.pf-rows .list-trail .pf-hours {
+  min-width: 3.5rem;
+  color: var(--text);
+  text-align: end;
+}
+
+/* The picture at the start of a row: the project's colour as a tint. */
+.pf-tile {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--pf-dot, var(--pal-gray)) 18%, transparent);
+  color: var(--pf-dot, var(--pal-gray));
+}
+.pf-tile .icon {
+  width: 18px;
+  height: 18px;
+}
+.pf-tile-none {
+  background: var(--fill);
+  color: var(--muted);
+}
+.pf-review .pf-tile {
+  margin-top: 2px;
+}
+
+/* A form's card spaces its fields like the kit's .form-card. */
+.form > .card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-5);
+}
+
+/* Tables in a list card (projects, people); a row's buttons side by side. */
+.pf-listcard .td-actions > form {
+  display: inline-flex;
+  margin-inline-end: var(--sp-2);
+  vertical-align: middle;
+}
+.pf-listcard .table th {
+  color: var(--muted);
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+@media (hover: hover) and (pointer: fine) {
+  .pf-listcard .table tbody tr:hover {
+    background: var(--hover);
+  }
+}
+
+/* The week and the vacation side by side under Today's list. */
+.pf-strips {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr));
+  gap: var(--sp-3);
+}
+.pf-strips .pf-strip,
+.pf-listcard-head.pf-strip {
+  margin-top: 0;
+}
+.pf-strip-title {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+}
+.pf-strip-title .icon {
+  width: 18px;
+  height: 18px;
+  color: var(--brand);
+}
+@media (hover: hover) and (pointer: fine) {
+  a.pf-strip:hover {
+    background: var(--hover);
+  }
+}
+
+/* Phones: the bar's parts each take a line, "Add" at full width. */
+@media (max-width: 720px) {
+  .pf-title {
+    font-size: 1.375rem;
+  }
+  .pf-bar {
+    padding: var(--sp-3);
+  }
+  .pf-person {
+    flex: 1 1 100%;
+  }
+  .pf-person select {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+  .pf-bar-end {
+    flex: 1 1 100%;
+  }
+  .pf-bar-end .btn {
+    flex: 1 1 auto;
+  }
 }
