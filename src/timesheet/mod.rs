@@ -64,6 +64,10 @@ pub struct Timesheet {
     /// Days with a full day of absence and logged work as well. Allowed, but
     /// worth a second look before the sheet is handed in.
     pub conflict_days: Vec<civil::Date>,
+    /// Days with a full day of absence on what is now a public holiday (the
+    /// calendar was switched on after it was booked): the day is not part
+    /// of the target, but the absence still counts, as in `summary`.
+    pub holiday_absence_days: Vec<civil::Date>,
     /// The vacation balance of each calendar year the period touches.
     pub vacation: Vec<VacationYear>,
     pub signature: bool,
@@ -77,10 +81,11 @@ impl Timesheet {
         self.needs_review > 0 || self.running > 0
     }
 
-    /// Whether the person should be asked before an export: a draft, or a
-    /// day with both a full day of absence and work.
+    /// Whether the person should be asked before an export: a draft, a
+    /// day with both a full day of absence and work, or a full day of
+    /// absence on a public holiday.
     pub fn needs_confirm(&self) -> bool {
-        self.is_draft() || !self.conflict_days.is_empty()
+        self.is_draft() || !self.conflict_days.is_empty() || !self.holiday_absence_days.is_empty()
     }
 }
 
@@ -93,6 +98,9 @@ pub struct WeekBlock {
     pub last: civil::Date,
     /// Monday to Friday inside the period (5 for a whole week).
     pub weekdays_in_period: u8,
+    /// Of those, the public holidays in the organisation's calendar (they
+    /// are not part of the target).
+    pub holidays_in_period: u8,
     /// The weekly target in effect on the week's first day in the period.
     pub weekly_target_min: Option<i64>,
     /// Monday to Friday always; Saturday and Sunday only with rows.
@@ -116,12 +124,19 @@ pub struct DayBlock {
     pub holiday: bool,
     /// A full day of absence and logged work on the same day.
     pub conflict: bool,
+    /// A full day of absence on a public holiday.
+    pub holiday_absence: bool,
 }
 
 impl DayBlock {
     /// What the day adds toward the target: counted work and absence.
     pub fn sum_s(&self) -> i64 {
         self.work_s + self.absence_s
+    }
+
+    /// Work was logged, but none of it counts toward the target.
+    pub fn only_uncounted(&self) -> bool {
+        self.work_s == 0 && self.absence_s == 0 && self.other_s > 0
     }
 }
 
@@ -191,13 +206,19 @@ pub struct Unchecked {
     pub running: bool,
 }
 
-/// The vacation balance of one calendar year.
+/// The vacation balance of one calendar year at the end of the period (or
+/// at the end of the year, for a year the period goes past).
 #[derive(Debug, Clone, PartialEq)]
 pub struct VacationYear {
     pub year: i16,
+    /// The last day counted: holiday after it is planned, not used.
+    pub as_of: civil::Date,
     pub total_days: i64,
-    /// `None` when the year has no weekly target to measure it with.
+    /// Holiday up to `as_of`; `None` when the year has no weekly target to
+    /// measure it with.
     pub balance: Option<VacationBalance>,
+    /// Holiday booked after `as_of` in the same year, in days.
+    pub planned_days: f64,
 }
 
 /// Why a period is not accepted.
@@ -300,7 +321,8 @@ fn clock_times(v: &EntryView, tz: &jiff::tz::TimeZone) -> (String, String) {
     let to = match e.end {
         None => String::new(),
         Some(end) if period::local_date(end, tz) != period::local_date(e.start, tz) => {
-            format!("{} (+1)", period::fmt_hm(end, tz))
+            // A no-break space: the marker stays with its time.
+            format!("{}\u{a0}(+1)", period::fmt_hm(end, tz))
         }
         Some(end) => period::fmt_hm(end, tz),
     };
@@ -437,6 +459,7 @@ pub fn build(
     // Days and weeks.
     let mut weeks: Vec<WeekBlock> = Vec::new();
     let mut conflict_days = Vec::new();
+    let mut holiday_absence_days = Vec::new();
     for d in days_of(from, to) {
         let week = period::iso_week(d);
         if weeks.last().is_none_or(|w| w.week != week) {
@@ -445,6 +468,7 @@ pub fn build(
                 first: d,
                 last: d,
                 weekdays_in_period: 0,
+                holidays_in_period: 0,
                 weekly_target_min: plan.at(d),
                 days: Vec::new(),
                 totals: summary::totals(&[], &[], &TargetPlan::none(), d, d, cal),
@@ -454,6 +478,9 @@ pub fn build(
         block.last = d;
         if !is_weekend(d) {
             block.weekdays_in_period += 1;
+            if period::is_holiday(cal, d) {
+                block.holidays_in_period += 1;
+            }
         }
         let day_rows = rows.remove(&d).unwrap_or_default();
         if is_weekend(d) && day_rows.is_empty() {
@@ -468,14 +495,20 @@ pub fn build(
         if conflict {
             conflict_days.push(d);
         }
+        let holiday = period::is_holiday(cal, d);
+        let holiday_absence = full_absence && holiday;
+        if holiday_absence {
+            holiday_absence_days.push(d);
+        }
         block.days.push(DayBlock {
             date: d,
             rows: day_rows,
             work_s: day.counted_s,
             other_s: day.other_s,
             absence_s: day.holiday_s + day.sickness_s,
-            holiday: period::is_holiday(cal, d),
+            holiday,
             conflict,
+            holiday_absence,
         });
     }
     for w in &mut weeks {
@@ -504,21 +537,25 @@ pub fn build(
             .then_with(|| a.name.cmp(&b.name))
     });
 
-    // The vacation balance of each year the period touches.
+    // The vacation balance of each year the period touches, at the end of
+    // the period: holiday booked after it is planned, not used.
     let mut vacation = Vec::new();
     for year in from.year()..=to.year() {
-        let lines = summary::absence_lines(
-            conn,
-            org.id,
-            user_id,
-            civil::date(year, 1, 1),
-            civil::date(year, 12, 31),
-        )?;
+        let year_end = civil::date(year, 12, 31);
+        let as_of = to.min(year_end);
+        let lines =
+            summary::absence_lines(conn, org.id, user_id, civil::date(year, 1, 1), year_end)?;
+        let (used, later): (Vec<AbsenceLine>, Vec<AbsenceLine>) =
+            lines.into_iter().partition(|l| l.date <= as_of);
         let total_days = org::vacation_days(conn, user_id, year)?;
+        let planned_days = summary::vacation_balance(total_days, &plan, year, &later)
+            .map_or(0.0, |b| b.used_days());
         vacation.push(VacationYear {
             year,
+            as_of,
             total_days,
-            balance: summary::vacation_balance(total_days, &plan, year, &lines),
+            balance: summary::vacation_balance(total_days, &plan, year, &used),
+            planned_days,
         });
     }
 
@@ -536,6 +573,7 @@ pub fn build(
         running,
         unchecked,
         conflict_days,
+        holiday_absence_days,
         vacation,
         signature: opts.signature,
         generated_at: now.to_zoned(tz),
@@ -650,12 +688,7 @@ pub struct SumLine {
 /// The sums of a week (`partial`: the weekdays of a partial week) or of the
 /// whole period: work, holiday, sickness, sum, and with a target the target
 /// and the deviation; other work when there is some.
-pub fn sum_lines(
-    lang: Lang,
-    totals: &Totals,
-    partial: Option<u8>,
-    whole_period: bool,
-) -> Vec<SumLine> {
+pub fn sum_lines(lang: Lang, totals: &Totals, days: Option<TargetDays>) -> Vec<SumLine> {
     let line = |label: String, seconds: i64, strong: bool| SumLine {
         label,
         value: period::fmt_hours(seconds),
@@ -677,14 +710,9 @@ pub fn sum_lines(
         line(tx(lang, "sheet.sum_total").into(), totals.sum_s(), true),
     ];
     if let (Some(target), Some(dev)) = (totals.target_s, totals.deviation_s) {
-        let label = match (whole_period, partial) {
-            (true, _) => tx(lang, "sheet.period_target").to_string(),
-            (false, Some(days)) => txf(
-                lang,
-                "sheet.sum_target_partial",
-                &[("days", &days.to_string())],
-            ),
-            (false, None) => tx(lang, "sheet.sum_target").to_string(),
+        let label = match days {
+            None => tx(lang, "sheet.period_target").to_string(),
+            Some(d) => target_label(lang, d),
         };
         out.push(line(label, target, false));
         out.push(SumLine {
@@ -704,25 +732,77 @@ pub fn sum_lines(
     out
 }
 
-/// The partial-week day count for [`sum_lines`]: `None` for a whole week.
-pub fn partial_days(w: &WeekBlock) -> Option<u8> {
-    (w.weekdays_in_period < 5).then_some(w.weekdays_in_period)
+/// The days of a week the target is made of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TargetDays {
+    /// Monday to Friday inside the period.
+    pub weekdays: u8,
+    /// Of those, public holidays (not part of the target).
+    pub holidays: u8,
 }
 
-/// `Ferie 2026: brukt 3,5 av 25 dager, igjen 21,5.`, or `None` when the
-/// year has no weekly target to measure it with.
-pub fn vacation_line(lang: Lang, v: &VacationYear) -> Option<String> {
+/// The target days of a week, for [`sum_lines`].
+pub fn target_days(w: &WeekBlock) -> TargetDays {
+    TargetDays {
+        weekdays: w.weekdays_in_period,
+        holidays: w.holidays_in_period,
+    }
+}
+
+/// `Ukemål`, `Ukemål (3 av 5 dager)`, `Ukemål (1 av 5 dager, 1 helligdag)`
+/// or, for a whole week with a holiday, `Ukemål (4 dager, 1 helligdag)`: the
+/// days counted are the working days the target is made of.
+pub fn target_label(lang: Lang, d: TargetDays) -> String {
+    let work = d.weekdays.saturating_sub(d.holidays).to_string();
+    let holidays = i18n::tn_in(lang, "sheet.holidays", i64::from(d.holidays));
+    match (d.weekdays >= 5, d.holidays > 0) {
+        (true, false) => tx(lang, "sheet.sum_target").to_string(),
+        (true, true) => txf(
+            lang,
+            "sheet.sum_target_holidays",
+            &[("days", &work), ("holidays", &holidays)],
+        ),
+        (false, false) => txf(lang, "sheet.sum_target_partial", &[("days", &work)]),
+        (false, true) => txf(
+            lang,
+            "sheet.sum_target_partial_holidays",
+            &[("days", &work), ("holidays", &holidays)],
+        ),
+    }
+}
+
+/// `Ferie 2026 per 13.12.2026: brukt 3,5, igjen 21,5 av 25 dager.` and,
+/// when holiday is booked later in the year, `Planlagt senere: 2 dager.`;
+/// `None` when the year has no weekly target to measure it with. `date` is
+/// `as_of` written the way the caller writes dates.
+pub fn vacation_line(lang: Lang, v: &VacationYear, date: &str) -> Option<String> {
     let b = v.balance?;
-    Some(txf(
+    let mut line = txf(
         lang,
         "sheet.vacation",
         &[
             ("year", &v.year.to_string()),
+            ("date", date),
             ("used", &summary::fmt_days(b.used_days())),
             ("total", &v.total_days.to_string()),
             ("left", &summary::fmt_days(b.left_days())),
         ],
-    ))
+    );
+    if v.planned_days > 0.0 {
+        line.push(' ');
+        // "1 dag", but "0,5 dager" and "1,5 dager".
+        let key = if v.planned_days == 1.0 {
+            "sheet.vacation_planned_one"
+        } else {
+            "sheet.vacation_planned"
+        };
+        line.push_str(&txf(
+            lang,
+            key,
+            &[("planned", &summary::fmt_days(v.planned_days))],
+        ));
+    }
+    Some(line)
 }
 
 /// A file name part from a display name: lower case ASCII letters and

@@ -60,6 +60,9 @@
 {%- if !conflict_days.is_empty() %}
 {{ m::callout("warning", tr1("timesheet.warn_conflict", "days", conflict_days.join(", "))) }}
 {%- endif %}
+{%- if !holiday_absence_days.is_empty() %}
+{{ m::callout("warning", tr1("timesheet.warn_holiday_absence", "days", holiday_absence_days.join(", "))) }}
+{%- endif %}
 
 <section class="pf-listcard pf-sheet-download" aria-labelledby="download-title">
   <div class="pf-sheet-download-text">
@@ -108,7 +111,7 @@
         {%- for r in d.rows %}
         <tr{% if r.absence %} class="pf-sheet-absence"{% endif %}>
           {%- if loop.first %}
-          <th scope="row" rowspan="{{ d.rows.len() + 1 }}">{{ d.label }}{% if d.holiday %}<br><span class="badge">{{ tr("timesheet.holiday") }}</span>{% endif %}{% if d.conflict %}<br><span class="badge pf-badge-review">{{ tr("timesheet.conflict_badge") }}</span>{% endif %}</th>
+          <th scope="row" rowspan="{{ d.rows.len() + 1 }}">{{ d.label }}{% if d.holiday %}<br><span class="badge">{{ tr("timesheet.holiday") }}</span>{% endif %}{% if d.conflict %}<br><span class="badge pf-badge-review">{{ tr("timesheet.conflict_badge") }}</span>{% endif %}{% if d.holiday_absence %}<br><span class="badge pf-badge-review">{{ tr("sheet.holiday_absence") }}</span>{% endif %}</th>
           {%- endif %}
           <td>{{ r.activity }}</td>
           <td class="num pf-sheet-time">{{ r.from }}</td>
@@ -124,7 +127,7 @@
         <tr class="pf-sheet-sum">
           <td>{{ tr("timesheet.day_total") }}</td><td class="pf-sheet-time"></td><td class="pf-sheet-time"></td><td class="pf-sheet-time"></td>
           <td class="num">{{ d.total }}</td>
-          <td></td>
+          <td>{% if d.only_uncounted %}<span class="text-muted">{{ tr("sheet.not_counted_day") }}</span>{% endif %}</td>
         </tr>
         {%- endif %}
       </tbody>
@@ -151,6 +154,7 @@
   {%- for v in vacation %}
   <p class="pf-sheet-vacation">{{ v }}</p>
   {%- endfor %}
+  <p class="pf-sheet-vacation pf-sheet-footnote">{{ tr("sheet.footnote") }}</p>
 </section>
 
 <section class="pf-listcard" aria-labelledby="projects-title">

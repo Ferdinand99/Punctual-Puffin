@@ -15,8 +15,8 @@ use jiff::civil;
 use vole_kit::i18n::{self, Lang};
 
 use super::{
-    DayBlock, Mark, Row, Timesheet, WeekBlock, kind_text, note_text, partial_days, project_text,
-    sum_lines, vacation_line, week_title,
+    DayBlock, Mark, Row, Timesheet, WeekBlock, kind_text, note_text, project_text, sum_lines,
+    target_days, vacation_line, week_title,
 };
 use crate::period;
 use crate::summary::Totals;
@@ -118,7 +118,15 @@ fn run(text: &str, look: Look) -> String {
         if i > 0 {
             out.push_str("<w:br/>");
         }
-        out.push_str(&format!("<w:t xml:space=\"preserve\">{}</w:t>", esc(line)));
+        // A tab is its own element in WordprocessingML.
+        for (j, piece) in line.split('\t').enumerate() {
+            if j > 0 {
+                out.push_str("<w:tab/>");
+            }
+            if !piece.is_empty() || line.is_empty() {
+                out.push_str(&format!("<w:t xml:space=\"preserve\">{}</w:t>", esc(piece)));
+            }
+        }
     }
     out.push_str("</w:r>");
     out
@@ -193,6 +201,8 @@ enum Keep {
     All,
     /// The head with the first row, and each day's rows with its sum.
     Days,
+    /// As `Days`, and the last row with what follows (a week's sums).
+    DaysThenNext,
 }
 
 fn table(widths: &[u32], rows: &[(Kind, Vec<Cell>)], keep: Keep) -> String {
@@ -210,6 +220,7 @@ fn table(widths: &[u32], rows: &[(Kind, Vec<Cell>)], keep: Keep) -> String {
         let keep_next = match keep {
             Keep::All => i + 1 < rows.len(),
             Keep::Days => *kind != Kind::Sum,
+            Keep::DaysThenNext => *kind != Kind::Sum || i + 1 == rows.len(),
         };
         out.push_str("<w:tr><w:trPr><w:cantSplit/>");
         if *kind == Kind::Head {
@@ -256,8 +267,8 @@ const MARGIN: u32 = 1134;
 const TEXT_W: u32 = PAGE_W - 2 * MARGIN;
 
 /// Dato | Aktivitet | Fra | Til | Pause | Timer | Merknad, about
-/// 12/24/8/8/8/8/32 %.
-const WEEK_COLS: [u32; 7] = [1157, 2313, 771, 771, 771, 771, 3084];
+/// 12/22/8/10/8/8/32 % ("Til" holds `02:00 (+1)` on one line).
+const WEEK_COLS: [u32; 7] = [1157, 2120, 771, 964, 771, 771, 3084];
 /// The sums under a week and for the period.
 const SUM_COLS: [u32; 2] = [3855, 1542];
 /// Prosjekt | Timer | Teller mot ukemålet.
@@ -384,7 +395,7 @@ fn document_xml(ts: &Timesheet) -> String {
     }
 
     body.push_str(&heading(t("sheet.period_title")));
-    body.push_str(&sums_table(&ts.totals, None, true));
+    body.push_str(&sums_table(&ts.totals, None));
     body.push_str(&gap());
 
     body.push_str(&heading(t("sheet.projects_title")));
@@ -392,10 +403,23 @@ fn document_xml(ts: &Timesheet) -> String {
     body.push_str(&gap());
 
     for v in &ts.vacation {
-        if let Some(line) = vacation_line(Lang::NB, v) {
+        if let Some(line) = vacation_line(Lang::NB, v, &period::fmt_date_nb(v.as_of)) {
             body.push_str(&plain(&line));
         }
     }
+
+    // How the hours are counted (rows may look a minute off).
+    body.push_str(&text_para(
+        t("sheet.footnote"),
+        Look {
+            size: Some(16),
+            ..Look::default()
+        },
+        Place {
+            before: 120,
+            ..Place::default()
+        },
+    ));
 
     if ts.signature {
         body.push_str(&text_para(
@@ -437,9 +461,18 @@ fn week_xml(w: &WeekBlock) -> String {
     for d in &w.days {
         day_rows(d, &mut rows);
     }
-    out.push_str(&table(&WEEK_COLS, &rows, Keep::Days));
-    out.push_str(&gap());
-    out.push_str(&sums_table(&w.totals, partial_days(w), false));
+    // The week's sums never stand alone at the top of a page: the last day
+    // and the gap keep with them.
+    out.push_str(&table(&WEEK_COLS, &rows, Keep::DaysThenNext));
+    out.push_str(&para(
+        "",
+        Place {
+            after: 60,
+            keep_next: true,
+            ..Place::default()
+        },
+    ));
+    out.push_str(&sums_table(&w.totals, Some(target_days(w))));
     out.push_str(&gap());
     out
 }
@@ -526,11 +559,16 @@ fn day_rows(d: &DayBlock, rows: &mut Vec<(Kind, Vec<Cell>)>) {
         rows.push((Kind::Plain, cells));
     }
     let mut notes = Vec::new();
-    if d.holiday {
+    if d.holiday_absence {
+        notes.push(t("sheet.holiday_absence"));
+    } else if d.holiday {
         notes.push(t("sheet.public_holiday"));
     }
     if d.conflict {
         notes.push(t("sheet.conflict"));
+    }
+    if d.only_uncounted() {
+        notes.push(t("sheet.not_counted_day"));
     }
     rows.push((
         Kind::Sum,
@@ -546,10 +584,10 @@ fn day_rows(d: &DayBlock, rows: &mut Vec<(Kind, Vec<Cell>)>) {
     ));
 }
 
-/// The sums under a week (`partial`: the weekdays of a partial week) or for
-/// the whole period.
-fn sums_table(totals: &Totals, partial: Option<u8>, whole_period: bool) -> String {
-    let rows: Vec<(Kind, Vec<Cell>)> = sum_lines(Lang::NB, totals, partial, whole_period)
+/// The sums under a week (with its target days) or for the whole period
+/// (`None`).
+fn sums_table(totals: &Totals, days: Option<super::TargetDays>) -> String {
+    let rows: Vec<(Kind, Vec<Cell>)> = sum_lines(Lang::NB, totals, days)
         .into_iter()
         .map(|l| {
             (

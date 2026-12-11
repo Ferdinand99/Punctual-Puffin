@@ -96,6 +96,12 @@
   gap: var(--sp-3);
   padding: var(--sp-4);
 }
+.pf-sheet-confirm .pf-sheet-vacation {
+  padding: 0;
+}
+.pf-sheet-footnote {
+  font-size: 0.8125rem;
+}
 .pf-sheet-confirm-actions {
   display: flex;
   flex-wrap: wrap;
@@ -126,4 +132,7 @@
   .pf-sheet-table th {
     padding-inline: 10px;
   }
+}
+.pf-sheet-sum .text-muted {
+  font-weight: 400;
 }

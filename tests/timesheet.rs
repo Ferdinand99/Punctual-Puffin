@@ -117,17 +117,9 @@ async fn work_with(
         end: Some(end),
         tag_ids: Vec::new(),
     };
+    // As the system: test data may lie after today (no end-of-today check).
     db(app, move |c| {
-        Ok(entries::insert(
-            c,
-            t0(),
-            Actor::User(user),
-            ORG_ID,
-            user,
-            &input,
-            Source::Manual,
-        )
-        .unwrap())
+        Ok(entries::insert(c, t0(), Actor::System, ORG_ID, user, &input, Source::Manual).unwrap())
     })
     .await
 }
@@ -606,7 +598,7 @@ async fn the_vacation_balance_is_on_the_sheet() {
     assert_eq!(ts.vacation.len(), 1);
     let xml = plain(&document_xml(&docx::render(&ts)));
     assert!(
-        xml.contains("Ferie 2026: brukt 2,5 av 25 dager, igjen 22,5."),
+        xml.contains("Ferie 2026 per 13.12.2026: brukt 2,5, igjen 22,5 av 25 dager."),
         "{xml}"
     );
 }
@@ -716,14 +708,14 @@ async fn docx_warns_on_unchecked() {
     let ts = sheet(&app, alice, from, to, Options::default()).await;
     assert_eq!(ts.needs_review, 1);
     let doc = document_xml(&docx::render(&ts));
-    assert!(plain(&doc).contains("Utkast: 1 oppføring er ikke sjekket ennå."));
+    assert!(plain(&doc).contains("Utkast: Perioden har 1 oppføring eller fravær som må sjekkes."));
     assert!(doc.contains("w:color w:val=\"C00000\""));
 
     flag(&app, second, "possible_duplicate").await;
     let ts = sheet(&app, alice, from, to, Options::default()).await;
     assert!(
         plain(&document_xml(&docx::render(&ts)))
-            .contains("Utkast: 2 oppføringer er ikke sjekket ennå.")
+            .contains("Utkast: Perioden har 2 oppføringer og fravær som må sjekkes.")
     );
 }
 
@@ -786,7 +778,12 @@ async fn export_asks_before_unchecked() {
     let ask = web.get(&format!("/timesheet.docx?{q}")).await;
     assert_eq!(ask.status, StatusCode::OK);
     assert!(ask.header("content-type").starts_with("text/html"));
-    assert!(ask.body.contains("5 entries need a look"), "{}", ask.body);
+    assert!(
+        ask.body
+            .contains("The period has 5 entries and absences that need a look."),
+        "{}",
+        ask.body
+    );
     for label in [
         "Possible duplicate",
         "late",
@@ -810,11 +807,17 @@ async fn export_asks_before_unchecked() {
     let (status, headers, bytes) = get_raw(&web, &format!("/timesheet.docx?{q}&confirm=1")).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(headers[header::CONTENT_TYPE], DOCX);
-    assert!(plain(&document_xml(&bytes)).contains("Utkast: 5 oppføringer er ikke sjekket ennå."));
+    assert!(
+        plain(&document_xml(&bytes))
+            .contains("Utkast: Perioden har 5 oppføringer og fravær som må sjekkes.")
+    );
 
     // The page warns too, with a way to the list.
     let page = web.get(&format!("/timesheet?{q}")).await;
-    assert!(page.body.contains("5 entries in this period need a look."));
+    assert!(
+        page.body
+            .contains("This period has 5 entries and absences that need a look.")
+    );
 }
 
 #[tokio::test]
@@ -1006,7 +1009,7 @@ async fn the_page_shows_weeks_sums_and_projects() {
         "Download Word",
         "name=\"signature\"",
         "action=\"/timesheet.docx\"",
-        "Holiday 2026: 1 of 25 days used, 24 left.",
+        "Holiday 2026 as of Dec 13, 2026: 1 used, 24 left of 25 days.",
         "Weekly target: 37,50 h per week",
         "/timesheet?from=2026-11-30&#38;to=2026-12-06",
         "/timesheet?from=2026-12-01&#38;to=2026-12-31",
@@ -1114,6 +1117,7 @@ async fn write_sample_docx() {
     let late = work(&app, alice, Some(praksis), "2026-12-09", "08:00", "15:20").await;
     flag(&app, late, "late_event").await;
     absent(&app, alice, date(2026, 12, 10), AbsenceKind::Holiday, None).await;
+    absent(&app, alice, date(2026, 12, 21), AbsenceKind::Holiday, None).await;
     work(&app, alice, Some(trening), "2026-12-05", "10:00", "11:00").await;
     let ts = sheet(
         &app,
@@ -1124,4 +1128,447 @@ async fn write_sample_docx() {
     )
     .await;
     std::fs::write(path, docx::render(&ts)).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Fix round 1 (review): the vacation balance at the end of the period, the
+// target days, a full day on a holiday, HEAD, XML that parses
+// ---------------------------------------------------------------------------
+
+/// Every number on the sheet agrees with every other one and with
+/// `summary::load_range`: the period, each week, each day and each row.
+async fn invariants(app: &App, ts: &Timesheet, user: i64) {
+    let (from, to) = (ts.from, ts.to);
+    let stored = db(app, move |c| {
+        let o = org::org(c)?;
+        summary::load_range(c, &o, user, from, to)
+    })
+    .await;
+    assert_eq!(ts.totals, stored, "period totals");
+    let (mut counted, mut other, mut absence) = (0, 0, 0);
+    let mut target: Option<i64> = None;
+    for w in &ts.weeks {
+        let (f, l) = (w.first, w.last);
+        let week = db(app, move |c| {
+            let o = org::org(c)?;
+            summary::load_range(c, &o, user, f, l)
+        })
+        .await;
+        assert_eq!(w.totals, week, "week {}", w.week);
+        assert_eq!(w.days.iter().map(|d| d.work_s).sum::<i64>(), week.counted_s);
+        assert_eq!(w.days.iter().map(|d| d.other_s).sum::<i64>(), week.other_s);
+        assert_eq!(
+            w.days.iter().map(|d| d.absence_s).sum::<i64>(),
+            week.holiday_s + week.sickness_s
+        );
+        for d in &w.days {
+            let rows: i64 = d
+                .rows
+                .iter()
+                .map(|r| match r {
+                    Row::Work { seconds, marks, .. } if !marks.contains(&Mark::Running) => *seconds,
+                    Row::Work { .. } => 0,
+                    Row::Absence { seconds, .. } => *seconds,
+                })
+                .sum();
+            assert_eq!(
+                rows,
+                d.work_s + d.other_s + d.absence_s,
+                "rows of {}",
+                d.date
+            );
+        }
+        counted += week.counted_s;
+        other += week.other_s;
+        absence += week.holiday_s + week.sickness_s;
+        if let Some(t) = week.target_s {
+            target = Some(target.unwrap_or(0) + t);
+        }
+    }
+    assert_eq!(counted, stored.counted_s);
+    assert_eq!(other, stored.other_s);
+    assert_eq!(absence, stored.holiday_s + stored.sickness_s);
+    assert_eq!(target, stored.target_s, "the week targets add up");
+    let projects: i64 = ts.projects.iter().map(|p| p.seconds).sum();
+    assert_eq!(projects, stored.counted_s + stored.other_s);
+    assert_eq!(ts.weeks.first().unwrap().first, from);
+    assert_eq!(ts.weeks.last().unwrap().last, to);
+}
+
+#[tokio::test]
+async fn vacation_is_counted_to_the_end_of_the_period() {
+    let app = app().await;
+    let mut web = Web::new(&app, "alice", "editor").await;
+    let alice = uid(&app, "alice").await;
+    set_target(&app, alice, date(2025, 1, 6), Some(2250)).await;
+    absent(&app, alice, date(2026, 11, 30), AbsenceKind::Holiday, None).await;
+    absent(&app, alice, date(2026, 12, 21), AbsenceKind::Holiday, None).await;
+    absent(
+        &app,
+        alice,
+        date(2026, 12, 22),
+        AbsenceKind::Holiday,
+        Some(225),
+    )
+    .await;
+    let ts = sheet(
+        &app,
+        alice,
+        date(2026, 11, 30),
+        date(2026, 12, 6),
+        Options::default(),
+    )
+    .await;
+    let v = &ts.vacation[0];
+    assert_eq!(v.as_of, date(2026, 12, 6));
+    assert_eq!(v.balance.unwrap().used_days(), 1.0);
+    assert_eq!(v.planned_days, 1.5);
+    let xml = plain(&document_xml(&docx::render(&ts)));
+    assert!(
+        xml.contains(
+            "Ferie 2026 per 06.12.2026: brukt 1, igjen 24 av 25 dager. Planlagt senere: 1,5 dager."
+        ),
+        "{xml}"
+    );
+    // Nothing planned later: no second sentence.
+    let after = sheet(
+        &app,
+        alice,
+        date(2026, 12, 21),
+        date(2026, 12, 27),
+        Options::default(),
+    )
+    .await;
+    let xml = plain(&document_xml(&docx::render(&after)));
+    assert!(
+        xml.contains("Ferie 2026 per 27.12.2026: brukt 2,5, igjen 22,5 av 25 dager."),
+        "{xml}"
+    );
+    assert!(!xml.contains("Planlagt senere"));
+    // The page and the confirm page say the same.
+    let q = "from=2026-11-30&to=2026-12-06";
+    let want =
+        "Holiday 2026 as of Dec 6, 2026: 1 used, 24 left of 25 days. Planned later: 1,5 days.";
+    let page = web.get(&format!("/timesheet?{q}")).await;
+    assert!(page.body.contains(want), "{}", page.body);
+    let praksis = project(&app, "Praksis", true).await;
+    let id = work(&app, alice, Some(praksis), "2026-12-01", "08:00", "12:00").await;
+    flag(&app, id, "late_event").await;
+    let ask = web.get(&format!("/timesheet.docx?{q}")).await;
+    assert!(ask.header("content-type").starts_with("text/html"));
+    assert!(ask.body.contains(want), "{}", ask.body);
+}
+
+#[tokio::test]
+async fn the_target_label_counts_working_days_and_names_holidays() {
+    let app = app().await;
+    let alice = add_user(&app, "alice", "editor").await;
+    set_target(&app, alice, date(2025, 1, 6), Some(2250)).await;
+    // From New Year's Day 2026 (a Thursday): one working day in its week.
+    let ts = sheet(
+        &app,
+        alice,
+        date(2026, 1, 1),
+        date(2026, 1, 4),
+        Options::default(),
+    )
+    .await;
+    assert_eq!(ts.weeks[0].holidays_in_period, 1);
+    let xml = plain(&document_xml(&docx::render(&ts)));
+    assert!(
+        xml.contains("Ukemål (1 av 5 dager, 1 helligdag)7,50"),
+        "{xml}"
+    );
+    // Easter week 2026 as a whole week: Maundy Thursday and Good Friday.
+    let ts = sheet(
+        &app,
+        alice,
+        date(2026, 3, 30),
+        date(2026, 4, 5),
+        Options::default(),
+    )
+    .await;
+    let xml = plain(&document_xml(&docx::render(&ts)));
+    assert!(
+        xml.contains("Ukemål (3 dager, 2 helligdager)22,50"),
+        "{xml}"
+    );
+    // A whole week without a holiday has the plain label.
+    let ts = sheet(
+        &app,
+        alice,
+        date(2026, 12, 7),
+        date(2026, 12, 13),
+        Options::default(),
+    )
+    .await;
+    let xml = plain(&document_xml(&docx::render(&ts)));
+    assert!(xml.contains("Ukemål37,50"), "{xml}");
+}
+
+#[tokio::test]
+async fn a_year_boundary_sheet_adds_up() {
+    let app = app().await;
+    let alice = add_user(&app, "alice", "editor").await;
+    set_target(&app, alice, date(2025, 1, 6), Some(2250)).await;
+    let praksis = project(&app, "Praksis", true).await;
+    work(&app, alice, Some(praksis), "2026-12-21", "08:00", "15:30").await;
+    work(&app, alice, Some(praksis), "2026-12-28", "08:00", "16:00").await;
+    work(&app, alice, Some(praksis), "2026-12-31", "22:00", "02:00").await;
+    work(&app, alice, Some(praksis), "2027-01-01", "10:00", "12:00").await;
+    work(&app, alice, Some(praksis), "2027-01-02", "10:00", "11:00").await;
+    absent(&app, alice, date(2026, 12, 29), AbsenceKind::Holiday, None).await;
+    absent(&app, alice, date(2027, 1, 4), AbsenceKind::Holiday, None).await;
+    let ts = sheet(
+        &app,
+        alice,
+        date(2026, 12, 21),
+        date(2027, 1, 10),
+        Options::default(),
+    )
+    .await;
+    let weeks: Vec<(i16, i8)> = ts
+        .weeks
+        .iter()
+        .map(|w| (w.week.year(), w.week.week()))
+        .collect();
+    assert_eq!(weeks, vec![(2026, 52), (2026, 53), (2027, 1)]);
+    assert_eq!(ts.totals.target_s, Some(97 * H + 1800));
+    assert_eq!(day(&ts, date(2026, 12, 31)).unwrap().work_s, 4 * H);
+    invariants(&app, &ts, alice).await;
+    let xml = plain(&document_xml(&docx::render(&ts)));
+    for want in [
+        "Uke 53 (28.12.2026–03.01.2027)",
+        "Uke 1 (04.01.–10.01.2027)",
+        "22:0002:00\u{a0}(+1)4,00",
+        "Ukemål (4 dager, 1 helligdag)30,00",
+        "Ferie 2026 per 31.12.2026: brukt 1, igjen 24 av 25 dager.",
+        "Ferie 2027 per 10.01.2027: brukt 1, igjen 24 av 25 dager.",
+    ] {
+        assert!(xml.contains(want), "{want}: {xml}");
+    }
+}
+
+#[tokio::test]
+async fn sheets_add_up_over_dst_and_period_edges() {
+    let app = app().await;
+    let alice = add_user(&app, "alice", "editor").await;
+    set_target(&app, alice, date(2025, 1, 6), Some(2250)).await;
+    let praksis = project(&app, "Praksis", true).await;
+    let annet = project(&app, "Annet", false).await;
+    // Spring forward: 01:30-03:30 on the clock is one hour.
+    work(&app, alice, Some(praksis), "2026-03-29", "01:30", "03:30").await;
+    work(&app, alice, Some(praksis), "2026-03-29", "23:30", "23:59").await;
+    let ts = sheet(
+        &app,
+        alice,
+        date(2026, 3, 29),
+        date(2026, 3, 29),
+        Options::default(),
+    )
+    .await;
+    assert_eq!(day(&ts, date(2026, 3, 29)).unwrap().work_s, H + 29 * 60);
+    invariants(&app, &ts, alice).await;
+    // Entries at the edges of a week belong to the day they start.
+    work(&app, alice, Some(praksis), "2026-12-06", "22:00", "02:00").await;
+    work(&app, alice, Some(praksis), "2026-12-13", "22:00", "02:00").await;
+    work(&app, alice, Some(praksis), "2026-12-14", "00:00", "01:00").await;
+    work(&app, alice, Some(praksis), "2026-12-07", "00:00", "01:00").await;
+    work(&app, alice, Some(annet), "2026-12-08", "16:00", "17:00").await;
+    work(&app, alice, None, "2026-12-09", "16:00", "17:15").await;
+    absent(
+        &app,
+        alice,
+        date(2026, 12, 8),
+        AbsenceKind::Sickness,
+        Some(180),
+    )
+    .await;
+    let ts = sheet(
+        &app,
+        alice,
+        date(2026, 12, 7),
+        date(2026, 12, 13),
+        Options::default(),
+    )
+    .await;
+    assert_eq!(ts.totals.counted_s, 5 * H);
+    invariants(&app, &ts, alice).await;
+}
+
+#[tokio::test]
+async fn a_full_day_on_a_later_holiday_counts_as_summary_does_and_says_so() {
+    // The calendar is off when the full day is booked on Christmas Day, and
+    // switched on afterwards.
+    let app = app().await;
+    let mut web = Web::new(&app, "alice", "editor").await;
+    let alice = uid(&app, "alice").await;
+    set_target(&app, alice, date(2025, 1, 6), Some(2250)).await;
+    app.exec("UPDATE organisations SET holiday_calendar = 'none'".into())
+        .await;
+    absent(&app, alice, date(2026, 12, 25), AbsenceKind::Holiday, None).await;
+    app.exec("UPDATE organisations SET holiday_calendar = 'no'".into())
+        .await;
+    let ts = sheet(
+        &app,
+        alice,
+        date(2026, 12, 21),
+        date(2026, 12, 27),
+        Options::default(),
+    )
+    .await;
+    invariants(&app, &ts, alice).await;
+    assert_eq!(ts.totals.target_s, Some(30 * H));
+    assert_eq!(ts.totals.holiday_s, 7 * H + 1800);
+    assert_eq!(ts.holiday_absence_days, vec![date(2026, 12, 25)]);
+    assert!(ts.needs_confirm());
+    let xml = plain(&document_xml(&docx::render(&ts)));
+    assert!(
+        xml.contains("Sum dag7,50Helligdag – teller ikke mot målet (fraværet er med i summen)"),
+        "{xml}"
+    );
+    let q = "from=2026-12-21&to=2026-12-27";
+    let page = web.get(&format!("/timesheet?{q}")).await;
+    assert!(
+        page.body
+            .contains("Full day of absence on a public holiday")
+    );
+    let ask = web.get(&format!("/timesheet.docx?{q}")).await;
+    assert!(ask.header("content-type").starts_with("text/html"));
+    assert!(ask.body.contains("Full day of absence on a public holiday"));
+}
+
+#[tokio::test]
+async fn a_day_with_only_uncounted_work_says_so() {
+    let app = app().await;
+    let alice = add_user(&app, "alice", "editor").await;
+    let annet = project(&app, "Annet", false).await;
+    work(&app, alice, Some(annet), "2026-12-08", "08:00", "09:15").await;
+    let ts = sheet(
+        &app,
+        alice,
+        date(2026, 12, 7),
+        date(2026, 12, 13),
+        Options::default(),
+    )
+    .await;
+    assert!(day(&ts, date(2026, 12, 8)).unwrap().only_uncounted());
+    let xml = plain(&document_xml(&docx::render(&ts)));
+    assert!(xml.contains("Sum dag0,00(ikke tellende)"), "{xml}");
+    assert!(xml.contains("Timer regnes på sekundet; klokkeslett vises avrundet ned til minuttet."));
+}
+
+#[tokio::test]
+async fn a_head_request_is_not_an_export() {
+    let app = app().await;
+    let mut web = Web::new(&app, "alice", "editor").await;
+    let res = web
+        .send(
+            Request::head("/timesheet.docx?from=2026-12-07&to=2026-12-13")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK);
+    assert_eq!(app.count("SELECT count(*) FROM exports").await, 0);
+    assert_eq!(
+        app.count("SELECT count(*) FROM audit_log WHERE subject_kind = 'export'")
+            .await,
+        0
+    );
+    let (status, _, _) = get_raw(&web, "/timesheet.docx?from=2026-12-07&to=2026-12-13").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(app.count("SELECT count(*) FROM exports").await, 1);
+}
+
+#[tokio::test]
+async fn worst_case_text_gives_well_formed_xml() {
+    let app = app().await;
+    let web = Web::new(&app, "alice", "editor").await;
+    let alice = uid(&app, "alice").await;
+    app.exec(format!(
+        "UPDATE users SET display_name = 'Åse \"<b>&amp;</b>\" Ødegård 😀 ''x''\r\nZ' WHERE id = {alice}"
+    ))
+    .await;
+    set_target(&app, alice, date(2025, 1, 6), Some(2250)).await;
+    let tricky = db(&app, |c| {
+        Ok(projects::insert(
+            c,
+            t0(),
+            Actor::System,
+            ORG_ID,
+            &ProjectInput {
+                name: "<Praksis> & \"Co\" ]]> ÆØÅ 🧪".into(),
+                color: "teal".into(),
+                client_id: None,
+                counts_toward_target: true,
+            },
+        )
+        .unwrap())
+    })
+    .await;
+    let long: String = "Lang tekst æøå <&> 🙂 "
+        .repeat(90)
+        .chars()
+        .take(1990)
+        .collect();
+    work_with(
+        &app,
+        alice,
+        Some(tricky),
+        "2026-12-07",
+        "08:00",
+        "15:30",
+        "a\u{1}b\u{7}c\u{b}d\u{c}e]]>&<\"'\ttab\nline2\r\nline3 \u{feff}\u{200b} 𝔘",
+    )
+    .await;
+    work_with(
+        &app,
+        alice,
+        Some(tricky),
+        "2026-12-08",
+        "08:00",
+        "15:30",
+        &long,
+    )
+    .await;
+    work_with(
+        &app,
+        alice,
+        Some(tricky),
+        "2026-12-09",
+        "08:00",
+        "15:30",
+        &"x".repeat(1500),
+    )
+    .await;
+    let (status, headers, bytes) = get_raw(
+        &web,
+        "/timesheet.docx?from=2026-12-07&to=2026-12-13&signature=true",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers[header::CONTENT_DISPOSITION],
+        "attachment; filename=\"timeliste-ase-b-amp-b-odegard-x-z-2026-12-07-2026-12-13.docx\""
+    );
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes.clone())).unwrap();
+    let names: Vec<String> = (0..zip.len())
+        .map(|i| zip.by_index(i).unwrap().name().unwrap().into_owned())
+        .collect();
+    assert_eq!(names.len(), 9, "{names:?}");
+    for name in &names {
+        let mut text = String::new();
+        zip.by_name(name)
+            .unwrap()
+            .read_to_string(&mut text)
+            .unwrap();
+        roxmltree::Document::parse(&text).unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
+    let xml = document_xml(&bytes);
+    assert!(xml.contains("&lt;Praksis&gt; &amp; &quot;Co&quot; ]]&gt; ÆØÅ 🧪"));
+    assert!(!xml.contains('\u{1}') && !xml.contains('\u{b}') && !xml.contains('\t'));
+    assert!(xml.contains(
+        "e]]&gt;&amp;&lt;&quot;&apos;</w:t><w:tab/><w:t xml:space=\"preserve\">tab</w:t><w:br/>"
+    ));
 }

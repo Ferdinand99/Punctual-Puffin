@@ -21,6 +21,9 @@
   {%- if !conflict_days.is_empty() %}
   {{ m::callout("warning", tr1("timesheet.confirm_conflict", "days", conflict_days.join(", "))) }}
   {%- endif %}
+  {%- if !holiday_absence_days.is_empty() %}
+  {{ m::callout("warning", tr1("timesheet.warn_holiday_absence", "days", holiday_absence_days.join(", "))) }}
+  {%- endif %}
 
   {%- if !items.is_empty() %}
   <h2 class="section-title">{{ tr("timesheet.confirm_list") }}</h2>
@@ -38,6 +41,10 @@
     </table>
   </div>
   {%- endif %}
+
+  {%- for v in vacation %}
+  <p class="pf-sheet-vacation">{{ v }}</p>
+  {%- endfor %}
 
   <div class="form-actions pf-sheet-confirm-actions">
     {%- if needs_review > 0 || running > 0 %}

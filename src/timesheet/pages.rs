@@ -14,7 +14,7 @@
 
 use askama::Template;
 use axum::extract::State;
-use axum::http::{HeaderValue, Uri, header};
+use axum::http::{HeaderValue, Method, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get as on_get;
 use axum::{Extension, Router};
@@ -30,7 +30,7 @@ use vole_kit::state::Core;
 
 use super::{
     Options, PeriodError, Row, SumLine, Timesheet, build, check_period, docx, file_name, kind_text,
-    mark_text, partial_days, project_text, sum_lines, vacation_line, week_title,
+    mark_text, project_text, sum_lines, target_days, vacation_line, week_title,
 };
 use crate::Puffin;
 use crate::access::{self, Picker, Shown};
@@ -157,6 +157,10 @@ pub struct DayView {
     pub total: String,
     pub holiday: bool,
     pub conflict: bool,
+    /// A full day of absence on a public holiday.
+    pub holiday_absence: bool,
+    /// Work was logged, but none of it counts.
+    pub only_uncounted: bool,
 }
 
 /// One week.
@@ -204,6 +208,7 @@ struct SheetPage {
     needs_review: usize,
     running: usize,
     conflict_days: Vec<String>,
+    holiday_absence_days: Vec<String>,
     review_href: String,
     /// The person's id when it is not the viewer (a hidden field), else empty.
     user_field: String,
@@ -220,6 +225,8 @@ struct ConfirmPage {
     running: usize,
     items: Vec<UncheckedView>,
     conflict_days: Vec<String>,
+    holiday_absence_days: Vec<String>,
+    vacation: Vec<String>,
     review_href: String,
     back_href: String,
     download_href: String,
@@ -291,6 +298,16 @@ fn row_view(r: &Row) -> RowView {
     }
 }
 
+/// The vacation lines in the person's language, each as of its date.
+fn vacation_lines(sheet: &Timesheet) -> Vec<String> {
+    let lang = i18n::current();
+    sheet
+        .vacation
+        .iter()
+        .filter_map(|v| vacation_line(lang, v, &i18n::fmt_date_in(lang, v.as_of)))
+        .collect()
+}
+
 fn weeks_view(sheet: &Timesheet) -> Vec<WeekView> {
     let lang = i18n::current();
     sheet
@@ -307,9 +324,11 @@ fn weeks_view(sheet: &Timesheet) -> Vec<WeekView> {
                     total: period::fmt_hours(d.sum_s()),
                     holiday: d.holiday,
                     conflict: d.conflict,
+                    holiday_absence: d.holiday_absence,
+                    only_uncounted: d.only_uncounted(),
                 })
                 .collect(),
-            sums: sum_lines(lang, &w.totals, partial_days(w), false),
+            sums: sum_lines(lang, &w.totals, Some(target_days(w))),
         })
         .collect()
 }
@@ -426,7 +445,7 @@ async fn page(
             month_href: sheet_href("/timesheet", month_from, month_to, &user_q),
             target_line,
             weeks: weeks_view(&sheet),
-            period_sums: sum_lines(lang, &sheet.totals, None, true),
+            period_sums: sum_lines(lang, &sheet.totals, None),
             projects: sheet
                 .projects
                 .iter()
@@ -437,14 +456,15 @@ async fn page(
                 })
                 .collect(),
             projects_total: period::fmt_hours(projects_total),
-            vacation: sheet
-                .vacation
-                .iter()
-                .filter_map(|v| vacation_line(lang, v))
-                .collect(),
+            vacation: vacation_lines(&sheet),
             needs_review: sheet.needs_review,
             running: sheet.running,
             conflict_days: sheet.conflict_days.iter().map(|d| day_label(*d)).collect(),
+            holiday_absence_days: sheet
+                .holiday_absence_days
+                .iter()
+                .map(|d| day_label(*d))
+                .collect(),
             review_href: format!("/review{}", shown.query('?')),
             user_field: if shown.is_other() {
                 shown.user_id.to_string()
@@ -509,6 +529,7 @@ async fn download(
     Extension(puffin): Extension<Puffin>,
     user: CurrentUser,
     jar: SignedCookieJar,
+    method: Method,
     uri: Uri,
 ) -> ApiResult<Response> {
     let now = puffin.clock.now();
@@ -544,6 +565,12 @@ async fn download(
             running: sheet.running,
             items: unchecked_view(&sheet),
             conflict_days: sheet.conflict_days.iter().map(|d| day_label(*d)).collect(),
+            holiday_absence_days: sheet
+                .holiday_absence_days
+                .iter()
+                .map(|d| day_label(*d))
+                .collect(),
+            vacation: vacation_lines(&sheet),
             review_href: format!("/review{}", shown.query('?')),
             back_href: sheet_href("/timesheet", sheet.from, sheet.to, &user_q),
             download_href,
@@ -555,8 +582,11 @@ async fn download(
     let bytes = docx::render(&sheet);
     let name = file_name(&sheet);
     let (person, org_id, viewer) = (shown.user_id, org.id, user.id);
-    core.with_conn(move |c| log_export(c, now, viewer, org_id, &sheet, person))
-        .await?;
+    // A HEAD request hands out no file, so it is not an export.
+    if method != Method::HEAD {
+        core.with_conn(move |c| log_export(c, now, viewer, org_id, &sheet, person))
+            .await?;
+    }
     let disposition = HeaderValue::from_str(&format!("attachment; filename=\"{name}\""))
         .map_err(ApiError::internal)?;
     Ok((
