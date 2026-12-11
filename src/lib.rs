@@ -12,8 +12,10 @@ pub mod clock;
 pub mod config;
 pub mod db;
 pub mod org;
+pub mod period;
 pub mod product;
 pub mod server;
+pub mod summary;
 
 use std::net::IpAddr;
 use std::path::Path;
