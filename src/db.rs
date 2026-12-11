@@ -36,10 +36,14 @@ pub static MIGRATIONS: MigrationSet = MigrationSet {
 
 /// The stored form of a time: UTC, whole seconds, `YYYY-MM-DDTHH:MM:SSZ`.
 pub fn ts(t: Timestamp) -> String {
+    whole_seconds(t).strftime(TS_FORMAT).to_string()
+}
+
+/// `t` rounded down to the whole second: the instant [`ts`] stores.
+pub fn whole_seconds(t: Timestamp) -> Timestamp {
     // Round down (as_second truncates towards zero, which differs before 1970).
     let floor = t.as_second() - i64::from(t.subsec_nanosecond() < 0);
-    let whole = Timestamp::from_second(floor).unwrap_or(t);
-    whole.strftime(TS_FORMAT).to_string()
+    Timestamp::from_second(floor).unwrap_or(t)
 }
 
 const TS_FORMAT: &str = "%Y-%m-%dT%H:%M:%SZ";
