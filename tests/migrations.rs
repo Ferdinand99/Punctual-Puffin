@@ -62,21 +62,28 @@ fn a_database_from_the_first_schema_upgrades_to_the_fresh_one() {
          VALUES (1, 1, '2026-12-03T07:00:00Z', '2026-12-03T15:00:00Z', 'manual');",
     )
     .unwrap();
+    let before = jiff::Timestamp::now().as_second();
     let applied = apply_migrations_with(&mut old, &MIGRATIONS).unwrap();
+    let after = jiff::Timestamp::now().as_second();
     assert_eq!(applied, vec!["0002_zone_reconcile.sql".to_string()]);
 
     let mut fresh = open();
     apply_migrations_with(&mut fresh, &MIGRATIONS).unwrap();
     assert_eq!(schema(&old), schema(&fresh));
 
-    // Existing zones make entries from when they were made; existing zone
-    // entries belong to the stay that starts where they start.
+    // Existing zones make entries from the upgrade on (an earlier version
+    // may have linked, switched or archived them since they were made);
+    // existing zone entries belong to the stay that starts where they start.
     let since: String = old
         .query_row("SELECT active_since FROM zones WHERE id = 1", [], |r| {
             r.get(0)
         })
         .unwrap();
-    assert_eq!(since, "2026-12-01T08:00:00Z");
+    let since: jiff::Timestamp = since.parse().unwrap();
+    assert!(
+        (before..=after).contains(&since.as_second()),
+        "{since} is not the time of the upgrade"
+    );
     let starts: Vec<Option<String>> = old
         .prepare("SELECT zone_start_at FROM time_entries ORDER BY id")
         .unwrap()

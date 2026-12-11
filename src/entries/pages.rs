@@ -1485,7 +1485,9 @@ async fn timer_stop(
 }
 
 /// The Pause and Resume button posts what it showed (`action=start` or
-/// `end`), so a page that is out of date never does the opposite.
+/// `end`), so a page that is out of date never does the opposite. A post
+/// without one (a page cached from before) changes nothing and asks for a
+/// reload.
 async fn timer_break(
     State(core): State<Core>,
     Extension(puffin): Extension<Puffin>,
@@ -1499,7 +1501,7 @@ async fn timer_break(
     let button = match form_value(&body, "action").as_deref() {
         Some("start") => breaks::BreakButton::Start,
         Some("end") => breaks::BreakButton::End,
-        _ => return Ok(to_today(jar, "error", "timer.break_none")),
+        _ => return Ok(to_today(jar, "error", "timer.break_stale")),
     };
     let done = core
         .with_conn(move |c| {
