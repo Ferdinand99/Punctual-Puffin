@@ -8,7 +8,7 @@ use jiff::civil;
 use rusqlite::Connection;
 
 use crate::org::{self, Org};
-use crate::period::{self, HolidayCalendar};
+use crate::period::{self, HolidayCalendar, TargetPlan};
 
 /// What kind of absence a day is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,13 +79,14 @@ impl Totals {
 }
 
 /// The totals for the days `from` to `to` (both included); lines on other
-/// days are ignored. The target is a fifth of the weekly target for every
-/// Monday to Friday in the period that is not a public holiday in `cal`, so a
-/// partial week gets a partial target. Work logged on a holiday still counts.
+/// days are ignored. The target is a fifth of the weekly target in effect on
+/// each Monday to Friday in the period that is not a public holiday in
+/// `cal`, so a partial week gets a partial target and a week in which the
+/// target changes is exact per day. Work logged on a holiday still counts.
 pub fn totals(
     work: &[WorkLine],
     absences: &[AbsenceLine],
-    weekly_target_min: Option<i64>,
+    target: &TargetPlan,
     from: civil::Date,
     to: civil::Date,
     cal: HolidayCalendar,
@@ -106,7 +107,7 @@ pub fn totals(
             AbsenceKind::Sickness => sickness_s += a.minutes * 60,
         }
     }
-    let target_s = weekly_target_min.map(|w| period::target_minutes(w, from, to, cal) * 60);
+    let target_s = target.minutes(from, to, cal).map(|m| m * 60);
     let mut t = Totals {
         counted_s,
         other_s,
@@ -122,23 +123,22 @@ pub fn totals(
 /// How much of the year's vacation is used. A full day counts as one day,
 /// whatever the weekly target was when it was saved (so changing the target
 /// later does not move the balance); a part of a day counts as its minutes
-/// divided by the length of a full day, so half a day counts as 0,5.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// divided by the length of a full day on that day, so half a day counts as
+/// 0,5.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct VacationBalance {
     /// The person's vacation days for the year.
     pub total_days: i64,
     /// Full days of holiday in the year.
     pub full_days: i64,
-    /// Holiday minutes in the year on absences that are not full days.
-    pub partial_min: i64,
-    /// Minutes in a full day (weekly target / 5); always above zero.
-    pub day_min: i64,
+    /// The parts of days, in days.
+    pub partial_days: f64,
 }
 
 impl VacationBalance {
     /// Days used.
     pub fn used_days(&self) -> f64 {
-        self.full_days as f64 + self.partial_min as f64 / self.day_min as f64
+        self.full_days as f64 + self.partial_days
     }
 
     /// Days left; negative when more is taken than the year allows.
@@ -147,22 +147,23 @@ impl VacationBalance {
     }
 }
 
-/// The vacation balance for calendar year `year`: only holiday absences dated
-/// in that year count, never sickness. `None` when the person has no weekly
-/// target (or one too small to give a day any length): then a day cannot be
-/// measured, and the caller shows that a target is needed instead of a
+/// The vacation balance for calendar year `year` with `total_days` (that
+/// year's days): only holiday absences dated in that year count, never
+/// sickness. A part of a day is measured by the day in effect on its date
+/// (or, if there was no target yet, the first one after it). `None` when no
+/// day of the year has a weekly target, or a part of a day cannot be
+/// measured: the caller then shows that a target is needed instead of a
 /// balance that looks full.
 pub fn vacation_balance(
     total_days: i64,
-    weekly_target_min: Option<i64>,
+    target: &TargetPlan,
     year: i16,
     absences: &[AbsenceLine],
 ) -> Option<VacationBalance> {
-    let day_min = period::day_target_minutes(weekly_target_min?);
-    if day_min <= 0 {
+    if !target.has_target_in(year) {
         return None;
     }
-    let (mut full_days, mut partial_min) = (0, 0);
+    let (mut full_days, mut partial_days) = (0, 0.0);
     for a in absences
         .iter()
         .filter(|a| a.kind == AbsenceKind::Holiday && a.date.year() == year)
@@ -170,14 +171,14 @@ pub fn vacation_balance(
         if a.full_day {
             full_days += 1;
         } else {
-            partial_min += a.minutes;
+            let day = target.day_minutes_from(a.date)?;
+            partial_days += a.minutes as f64 / day as f64;
         }
     }
     Some(VacationBalance {
         total_days,
         full_days,
-        partial_min,
-        day_min,
+        partial_days,
     })
 }
 
@@ -211,7 +212,7 @@ pub fn load_range(
     to: civil::Date,
 ) -> rusqlite::Result<Totals> {
     let tz = period::tz_of(org);
-    let target = org::member(conn, user_id)?.and_then(|m| m.weekly_target_min);
+    let target = org::target_plan(conn, user_id)?;
     let (start, _) = period::day_bounds(from, &tz);
     let (_, end) = period::day_bounds(to, &tz);
     // `now` only matters for a running entry, and those are left out.
@@ -230,7 +231,7 @@ pub fn load_range(
     Ok(totals(
         &work,
         &absences,
-        target,
+        &target,
         from,
         to,
         org.holiday_calendar,
@@ -291,7 +292,14 @@ mod tests {
             minutes: 450,
             full_day: false,
         }];
-        let t = totals(&w, &a, Some(2250), from, to, HolidayCalendar::None);
+        let t = totals(
+            &w,
+            &a,
+            &TargetPlan::fixed(Some(2250)),
+            from,
+            to,
+            HolidayCalendar::None,
+        );
         assert_eq!(t.counted_s, 30 * H);
         assert_eq!(t.other_s, 2 * H);
         assert_eq!(t.holiday_s, 7 * H + 1800);
@@ -311,16 +319,37 @@ mod tests {
             .iter()
             .map(|&(m, d)| work((2026, m, d), Some(1), true, 7 * H + 1800))
             .collect();
-        let t = totals(&w, &[], Some(2250), from, to, HolidayCalendar::Norway);
+        let t = totals(
+            &w,
+            &[],
+            &TargetPlan::fixed(Some(2250)),
+            from,
+            to,
+            HolidayCalendar::Norway,
+        );
         assert_eq!(t.target_s, Some(22 * H + 1800));
         assert_eq!(t.deviation_s, Some(0));
         // Working on Good Friday as well gives a plus.
         let mut more = w.clone();
         more.push(work((2026, 4, 3), Some(1), true, 2 * H));
-        let t = totals(&more, &[], Some(2250), from, to, HolidayCalendar::Norway);
+        let t = totals(
+            &more,
+            &[],
+            &TargetPlan::fixed(Some(2250)),
+            from,
+            to,
+            HolidayCalendar::Norway,
+        );
         assert_eq!(t.deviation_s, Some(2 * H));
         // Without the calendar the same week is 15 hours short.
-        let t = totals(&w, &[], Some(2250), from, to, HolidayCalendar::None);
+        let t = totals(
+            &w,
+            &[],
+            &TargetPlan::fixed(Some(2250)),
+            from,
+            to,
+            HolidayCalendar::None,
+        );
         assert_eq!(t.deviation_s, Some(-15 * H));
     }
 
@@ -328,7 +357,14 @@ mod tests {
     fn work_without_project_is_other() {
         let (from, to) = week();
         let w = [work(WEEK_FROM, None, true, 3 * H)];
-        let t = totals(&w, &[], Some(2250), from, to, HolidayCalendar::None);
+        let t = totals(
+            &w,
+            &[],
+            &TargetPlan::fixed(Some(2250)),
+            from,
+            to,
+            HolidayCalendar::None,
+        );
         assert_eq!((t.counted_s, t.other_s), (0, 3 * H));
         assert_eq!(t.deviation_s, Some(-(37 * H + 1800)));
     }
@@ -350,7 +386,14 @@ mod tests {
                 full_day: false,
             },
         ];
-        let t = totals(&[], &a, Some(2250), from, to, HolidayCalendar::None);
+        let t = totals(
+            &[],
+            &a,
+            &TargetPlan::fixed(Some(2250)),
+            from,
+            to,
+            HolidayCalendar::None,
+        );
         assert_eq!((t.sickness_s, t.holiday_s), (8 * H + 1800, 0));
         assert_eq!(t.sum_s(), 8 * H + 1800);
     }
@@ -361,7 +404,14 @@ mod tests {
         let w: Vec<_> = (7..=11)
             .map(|d| work((2026, 12, d), Some(7), true, 7 * H + 1800))
             .collect();
-        let t = totals(&w, &[], Some(2250), from, to, HolidayCalendar::None);
+        let t = totals(
+            &w,
+            &[],
+            &TargetPlan::fixed(Some(2250)),
+            from,
+            to,
+            HolidayCalendar::None,
+        );
         assert_eq!(t.counted_s, 37 * H + 1800);
         assert_eq!(t.deviation_s, Some(0));
     }
@@ -370,7 +420,14 @@ mod tests {
     fn no_target_means_no_deviation() {
         let (from, to) = week();
         let w = [work(WEEK_FROM, Some(1), true, H)];
-        let t = totals(&w, &[], None, from, to, HolidayCalendar::None);
+        let t = totals(
+            &w,
+            &[],
+            &TargetPlan::fixed(None),
+            from,
+            to,
+            HolidayCalendar::None,
+        );
         assert_eq!((t.target_s, t.deviation_s), (None, None));
         assert_eq!(t.counted_s, H);
     }
@@ -384,7 +441,14 @@ mod tests {
             work((2026, 12, 8), Some(1), true, 9 * H), // before the range
             work((2026, 12, 9), Some(1), true, 8 * H),
         ];
-        let t = totals(&w, &[], Some(2250), from, to, HolidayCalendar::None);
+        let t = totals(
+            &w,
+            &[],
+            &TargetPlan::fixed(Some(2250)),
+            from,
+            to,
+            HolidayCalendar::None,
+        );
         assert_eq!(t.counted_s, 8 * H);
         assert_eq!(t.target_s, Some(22 * H + 1800));
         assert_eq!(t.deviation_s, Some(8 * H - (22 * H + 1800)));
@@ -418,7 +482,7 @@ mod tests {
         let t = totals(
             &lines,
             &[],
-            None,
+            &TargetPlan::none(),
             w13.monday(),
             w13.days()[6],
             HolidayCalendar::None,
@@ -461,7 +525,7 @@ mod tests {
             mk(3, 450, true),
             mk(4, 225, false),
         ];
-        let b = vacation_balance(25, Some(2250), 2026, &lines).unwrap();
+        let b = vacation_balance(25, &TargetPlan::fixed(Some(2250)), 2026, &lines).unwrap();
         assert_eq!(b.used_days(), 3.5);
         assert_eq!(b.left_days(), 21.5);
         assert_eq!(b.total_days, 25);
@@ -483,7 +547,7 @@ mod tests {
             mk(3, 450, true),
             mk(4, 180, false),
         ];
-        let b = vacation_balance(25, Some(1800), 2026, &lines).unwrap();
+        let b = vacation_balance(25, &TargetPlan::fixed(Some(1800)), 2026, &lines).unwrap();
         assert_eq!(b.used_days(), 3.5);
         assert_eq!(b.left_days(), 21.5);
     }
@@ -500,7 +564,14 @@ mod tests {
                 full_day: true,
             })
             .collect();
-        let t = totals(&[], &a, Some(2250), from, to, HolidayCalendar::None);
+        let t = totals(
+            &[],
+            &a,
+            &TargetPlan::fixed(Some(2250)),
+            from,
+            to,
+            HolidayCalendar::None,
+        );
         assert_eq!(t.deviation_s, Some(0));
         assert_eq!(period::fmt_hours(t.deviation_s.unwrap()), "0,00");
     }
@@ -539,7 +610,7 @@ mod tests {
                 full_day: false,
             },
         ];
-        let b = vacation_balance(25, Some(2250), 2026, &lines).unwrap();
+        let b = vacation_balance(25, &TargetPlan::fixed(Some(2250)), 2026, &lines).unwrap();
         assert_eq!(b.used_days(), 2.0);
         assert_eq!(b.left_days(), 23.0);
     }
@@ -553,15 +624,24 @@ mod tests {
             full_day: false,
         }];
         assert_eq!(
-            vacation_balance(0, Some(2250), 2026, &lines)
+            vacation_balance(0, &TargetPlan::fixed(Some(2250)), 2026, &lines)
                 .unwrap()
                 .left_days(),
             -1.0
         );
         // Without a weekly target a day has no length: no balance, not a full one.
-        assert_eq!(vacation_balance(25, None, 2026, &lines), None);
-        assert_eq!(vacation_balance(25, Some(0), 2026, &lines), None);
-        assert_eq!(vacation_balance(25, Some(4), 2026, &lines), None);
+        assert_eq!(
+            vacation_balance(25, &TargetPlan::fixed(None), 2026, &lines),
+            None
+        );
+        assert_eq!(
+            vacation_balance(25, &TargetPlan::fixed(Some(0)), 2026, &lines),
+            None
+        );
+        assert_eq!(
+            vacation_balance(25, &TargetPlan::fixed(Some(4)), 2026, &lines),
+            None
+        );
     }
 
     #[test]

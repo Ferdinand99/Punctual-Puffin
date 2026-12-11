@@ -10,8 +10,8 @@
     {%- if !form.error.is_empty() %}
     {{ m::callout("danger", form.error) }}
     {%- endif %}
-    {{ m::field_text("target", tr("me.target"), form.target, "text", "37,5", tr("me.target_help"), false, "off", form.target_error) }}
-    {{ m::field_text("vacation_days", tr("me.vacation_days"), form.vacation_days, "text", default_days.to_string(), tr1("me.vacation_days_help", "days", default_days), false, "off", form.vacation_error) }}
+    {{ m::field_text("target", tr("me.target"), form.target, "text", "37,5", tr1("me.target_help", "week", week), false, "off", form.target_error) }}
+    {{ m::field_text("vacation_days", tr1("me.vacation_days", "year", year), form.vacation_days, "text", default_days.to_string(), tr2("me.vacation_days_help", "days", default_days, "year", year), false, "off", form.vacation_error) }}
     <div class="field">
       <label class="label" for="f-workout_project_id">{{ tr("me.workout_project") }}</label>
       <select id="f-workout_project_id" name="workout_project_id" aria-describedby="f-workout_project_id-help">

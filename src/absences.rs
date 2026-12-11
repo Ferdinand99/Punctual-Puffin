@@ -30,8 +30,8 @@ use crate::Puffin;
 use crate::access::{self, Want};
 use crate::audit::{Actor, Subject, record_at};
 use crate::db::{ReviewReason, Status, ts, write};
-use crate::org::{self, Member, ORG_ID, Org};
-use crate::period::{self, HolidayCalendar};
+use crate::org::{self, Member, Org};
+use crate::period::{self, HolidayCalendar, TargetPlan};
 use crate::summary::{self, AbsenceKind, AbsenceLine};
 
 /// The longest note, in characters.
@@ -88,9 +88,13 @@ pub struct AbsenceInput {
 pub enum AbsenceError {
     /// A full day needs a weekly target, and a part of a day needs its hours.
     NeedsHours,
-    /// The day would have more than 24 hours of absence, or a second full day.
-    DayOverfull,
-    /// Not used yet: the pages answer "not found" for other people's absences.
+    /// The day would have more than 24 hours of absence.
+    DayOverfull(civil::Date),
+    /// A full day shares its day with no other absence: the day already has
+    /// a full day, or the full day would join other absence on it.
+    DayTaken(civil::Date),
+    /// The member given is not the person the absence is for (the pages
+    /// answer "not found" for other people's absences before this).
     Forbidden,
     NotFound,
     /// The minutes are not 1 to 1440.
@@ -115,7 +119,8 @@ impl std::fmt::Display for AbsenceError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             AbsenceError::NeedsHours => f.write_str("the hours are needed"),
-            AbsenceError::DayOverfull => f.write_str("the day is full"),
+            AbsenceError::DayOverfull(d) => write!(f, "{d} would have over 24 hours of absence"),
+            AbsenceError::DayTaken(d) => write!(f, "{d} has a full day or other absence"),
             AbsenceError::Forbidden => f.write_str("not allowed"),
             AbsenceError::NotFound => f.write_str("there is no such absence"),
             AbsenceError::InvalidMinutes => f.write_str("the minutes are not 1 to 1440"),
@@ -195,33 +200,17 @@ pub fn list_range(
 
 /// Whether `d` is a working day: Monday to Friday and not a public holiday.
 pub fn is_workday(cal: HolidayCalendar, d: civil::Date) -> bool {
-    !matches!(
-        d.weekday(),
-        civil::Weekday::Saturday | civil::Weekday::Sunday
-    ) && !period::is_holiday(cal, d)
-}
-
-/// The minutes of a full day for `member`: a fifth of the weekly target.
-fn full_day_minutes(member: &Member) -> Result<i64, AbsenceError> {
-    let day = member
-        .weekly_target_min
-        .map(period::day_target_minutes)
-        .filter(|m| *m > 0)
-        .ok_or(AbsenceError::NeedsHours)?;
-    if day > MAX_DAY_MINUTES {
-        return Err(AbsenceError::DayOverfull);
-    }
-    Ok(day)
+    period::is_workday(cal, d)
 }
 
 /// The input as it will be stored: the note trimmed and every field checked,
-/// with the minutes of a full day filled in. An absence that stays a full
-/// day on the same day keeps its minutes (`before`), so saving a note does
-/// not move it to a weekly target that changed since.
+/// with the minutes of a full day filled in from the weekly target in effect
+/// on its day (`target`). An absence that stays a full day on the same day
+/// keeps its minutes (`before`), so saving a note does not move it.
 fn checked(
     org: &Org,
     input: &AbsenceInput,
-    member: &Member,
+    target: &TargetPlan,
     before: Option<&Absence>,
 ) -> Result<AbsenceInput, AbsenceError> {
     let note = input.note.trim().to_string();
@@ -234,7 +223,9 @@ fn checked(
         }
         match before {
             Some(b) if b.full_day && b.day == input.day => b.minutes,
-            _ => full_day_minutes(member)?,
+            _ => target
+                .day_minutes(input.day)
+                .ok_or(AbsenceError::NeedsHours)?,
         }
     } else {
         let m = input.minutes.ok_or(AbsenceError::NeedsHours)?;
@@ -252,8 +243,9 @@ fn checked(
     })
 }
 
-/// Refuses a day that would get more than 24 hours of absence or a second
-/// full day. `except` is the absence being changed.
+/// Refuses a day where a full day would share the day with other absence
+/// (either one being the full day), or that would get more than 24 hours of
+/// absence. `except` is the absence being changed.
 fn check_day(
     conn: &Connection,
     org_id: i64,
@@ -261,15 +253,17 @@ fn check_day(
     input: &AbsenceInput,
     except: Option<i64>,
 ) -> Result<(), AbsenceError> {
-    let (sum, full): (i64, bool) = conn.query_row(
-        "SELECT COALESCE(SUM(minutes), 0), COALESCE(MAX(full_day), 0) FROM absences
+    let (count, sum, full): (i64, i64, bool) = conn.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(minutes), 0), COALESCE(MAX(full_day), 0) FROM absences
           WHERE user_id = ?1 AND org_id = ?2 AND day = ?3 AND id IS NOT ?4",
         params![user_id, org_id, input.day.to_string(), except],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
-    let minutes = input.minutes.unwrap_or(0);
-    if (full && input.full_day) || sum + minutes > MAX_DAY_MINUTES {
-        return Err(AbsenceError::DayOverfull);
+    if count > 0 && (full || input.full_day) {
+        return Err(AbsenceError::DayTaken(input.day));
+    }
+    if sum + input.minutes.unwrap_or(0) > MAX_DAY_MINUTES {
+        return Err(AbsenceError::DayOverfull(input.day));
     }
     Ok(())
 }
@@ -350,7 +344,7 @@ fn add(
 }
 
 /// Adds an absence for `user_id` (whose member row is `member`) and returns
-/// its id. A full day is a fifth of the weekly target.
+/// its id. A full day is a fifth of the weekly target in effect on its day.
 pub fn insert(
     conn: &Connection,
     now: Timestamp,
@@ -364,14 +358,15 @@ pub fn insert(
         return Err(AbsenceError::Forbidden);
     }
     write(conn, || {
-        let input = checked(org, input, member, None)?;
+        let target = org::target_plan(conn, user_id)?;
+        let input = checked(org, input, &target, None)?;
         add(conn, now, actor, org, user_id, &input)
     })
 }
 
 /// Adds a full day of `kind` on every working day from `from` to `to` (both
 /// included) and returns the ids. All of them are added, or none: a day that
-/// already has a full day refuses the whole range.
+/// already has any absence refuses the whole range, and the error names it.
 #[allow(clippy::too_many_arguments)]
 pub fn insert_range(
     conn: &Connection,
@@ -400,6 +395,7 @@ pub fn insert_range(
         return Err(AbsenceError::NoWorkdays);
     }
     write(conn, || {
+        let target = org::target_plan(conn, user_id)?;
         let mut ids = Vec::with_capacity(days.len());
         for day in &days {
             let input = checked(
@@ -411,7 +407,7 @@ pub fn insert_range(
                     full_day: true,
                     note: note.to_string(),
                 },
-                member,
+                &target,
                 None,
             )?;
             ids.push(add(conn, now, actor, org, user_id, &input)?);
@@ -436,7 +432,8 @@ pub fn update(
         if member.user_id != before.user_id {
             return Err(AbsenceError::Forbidden);
         }
-        let input = checked(org, input, member, Some(&before))?;
+        let target = org::target_plan(conn, before.user_id)?;
+        let input = checked(org, input, &target, Some(&before))?;
         let unchanged = before.day == input.day
             && before.kind == input.kind
             && Some(before.minutes) == input.minutes
@@ -534,10 +531,15 @@ impl VacationView {
     }
 }
 
-/// The vacation balance of `member` for `year`, with the year's absences.
-pub fn vacation_view(member: &Member, year: i16, absences: &[AbsenceLine]) -> VacationView {
-    let total = member.vacation_days_or_default();
-    match summary::vacation_balance(total, member.weekly_target_min, year, absences) {
+/// The vacation balance for `year` with that year's `total` days, the weekly
+/// target over time and the year's absences.
+pub fn vacation_view(
+    total: i64,
+    target: &TargetPlan,
+    year: i16,
+    absences: &[AbsenceLine],
+) -> VacationView {
+    match summary::vacation_balance(total, target, year, absences) {
         Some(b) => VacationView {
             year,
             used: summary::fmt_days(b.used_days()),
@@ -559,12 +561,14 @@ pub fn vacation_view(member: &Member, year: i16, absences: &[AbsenceLine]) -> Va
 pub fn load_vacation(
     conn: &Connection,
     org_id: i64,
-    member: &Member,
+    user_id: i64,
     year: i16,
 ) -> rusqlite::Result<VacationView> {
     let (from, to) = year_bounds(year);
-    let lines = summary::absence_lines(conn, org_id, member.user_id, from, to)?;
-    Ok(vacation_view(member, year, &lines))
+    let lines = summary::absence_lines(conn, org_id, user_id, from, to)?;
+    let total = org::vacation_days(conn, user_id, year)?;
+    let target = org::target_plan(conn, user_id)?;
+    Ok(vacation_view(total, &target, year, &lines))
 }
 
 fn year_bounds(year: i16) -> (civil::Date, civil::Date) {
@@ -624,6 +628,9 @@ pub struct AbsenceForm {
     /// The last day of a range (add only); empty for one day.
     pub to: String,
     pub kind: AbsenceKind,
+    /// The form sent a kind that is not one (shown as an error, never
+    /// guessed).
+    pub bad_kind: bool,
     pub full_day: bool,
     pub hours: String,
     pub note: String,
@@ -660,6 +667,7 @@ impl AbsenceForm {
             day: day.to_string(),
             to: String::new(),
             kind: AbsenceKind::Holiday,
+            bad_kind: false,
             full_day: true,
             hours: String::new(),
             note: String::new(),
@@ -673,6 +681,7 @@ impl AbsenceForm {
             day: a.day.to_string(),
             to: String::new(),
             kind: a.kind,
+            bad_kind: false,
             full_day: a.full_day,
             hours: if a.full_day {
                 String::new()
@@ -720,17 +729,21 @@ fn truthy(v: &str) -> bool {
     matches!(v.trim(), "true" | "on" | "1" | "yes")
 }
 
-/// What the form says on top of `base`. The full-day switch sends nothing
-/// when it is off; the page sends a hidden `false` before it, so a form
-/// without the field at all keeps `base`'s value.
+/// What the form says on top of `base`. A field the form leaves out keeps
+/// `base`'s value. The full-day switch sends nothing when it is off; the
+/// page sends a hidden `false` before it, so the page's own form always says
+/// which. A client that leaves `full_day` out gets `base`'s value, which for
+/// a new absence is a full day: anything other than this page (a webhook, an
+/// import) must not reuse this reader. A `kind` that is not one is an error,
+/// not a guess.
 fn read_form(body: &[u8], base: AbsenceForm) -> AbsenceForm {
     let field = |key: &str| form_value(body, key).map(|v| v.trim().to_string());
+    let kind = field("kind").map(|k| AbsenceKind::parse(&k));
     AbsenceForm {
         day: field("day").unwrap_or(base.day),
         to: field("to").unwrap_or(base.to),
-        kind: field("kind")
-            .and_then(|k| AbsenceKind::parse(&k))
-            .unwrap_or(base.kind),
+        kind: kind.flatten().unwrap_or(base.kind),
+        bad_kind: matches!(kind, Some(None)),
         full_day: field("full_day").map_or(base.full_day, |v| truthy(&v)),
         hours: field("hours").unwrap_or(base.hours),
         note: form_value(body, "note").unwrap_or(base.note),
@@ -765,6 +778,9 @@ enum Request {
 
 /// The request the form makes, or the catalog key of what is wrong.
 fn request_of(form: &AbsenceForm) -> Result<Request, &'static str> {
+    if form.bad_kind {
+        return Err("absences.err_kind");
+    }
     let day = parse_day(&form.day).ok_or("absences.err_day")?;
     let to = if form.to.is_empty() {
         None
@@ -796,18 +812,24 @@ fn request_of(form: &AbsenceForm) -> Result<Request, &'static str> {
     }))
 }
 
-/// The catalog key of a mistake the person can fix; `None` for the rest.
-fn error_key(e: &AbsenceError) -> Option<&'static str> {
-    Some(match e {
+/// The message of a mistake the person can fix; `None` for the rest. A day
+/// that is taken or full is named, so a refused range says which day.
+fn error_text(e: &AbsenceError) -> Option<String> {
+    let day_text = |key: &'static str, d: &civil::Date| {
+        i18n::tf(key, &[("day", &i18n::fmt_date_in(i18n::current(), *d))])
+    };
+    let key = match e {
+        AbsenceError::DayOverfull(d) => return Some(day_text("absences.err_day_overfull", d)),
+        AbsenceError::DayTaken(d) => return Some(day_text("absences.err_day_taken", d)),
         AbsenceError::NeedsHours => "absences.err_needs_hours",
-        AbsenceError::DayOverfull => "absences.err_day_overfull",
         AbsenceError::InvalidMinutes => "absences.err_hours",
         AbsenceError::NotWorkday => "absences.err_not_workday",
         AbsenceError::NoteTooLong => "absences.err_note_long",
         AbsenceError::BadRange => "absences.err_range",
         AbsenceError::NoWorkdays => "absences.err_no_workdays",
         AbsenceError::NotFound | AbsenceError::Forbidden | AbsenceError::Db(_) => return None,
-    })
+    };
+    Some(i18n::t(key).to_string())
 }
 
 fn fatal(e: AbsenceError) -> ApiError {
@@ -839,16 +861,28 @@ async fn render_list(
 ) -> ApiResult<(SignedCookieJar, HtmlTemplate<ListPage>)> {
     let uid = user.id;
     let org_id = org.id;
-    let (absences, member) = core
+    let form_day = parse_day(&form.day);
+    let (absences, target, total) = core
         .with_conn(move |c| {
-            let member = org::ensure_member(c, uid)?;
+            org::ensure_member(c, uid)?;
             let (from, to) = year_bounds(year);
-            Ok((list_range(c, org_id, uid, from, to)?, member))
+            Ok((
+                list_range(c, org_id, uid, from, to)?,
+                org::target_plan(c, uid)?,
+                org::vacation_days(c, uid, year)?,
+            ))
         })
         .await?;
     let lines: Vec<AbsenceLine> = absences.iter().map(Absence::line).collect();
     let (from, to) = year_bounds(year);
-    let sums = summary::totals(&[], &lines, None, from, to, org.holiday_calendar);
+    let sums = summary::totals(
+        &[],
+        &lines,
+        &TargetPlan::none(),
+        from,
+        to,
+        org.holiday_calendar,
+    );
     let (ctx, jar) = PageCtx::build(
         core,
         Some(user),
@@ -868,9 +902,9 @@ async fn render_list(
             rows: absences.iter().map(row_of).collect(),
             holiday_total: period::fmt_hours(sums.holiday_s),
             sickness_total: period::fmt_hours(sums.sickness_s),
-            vacation: vacation_view(&member, year, &lines),
+            vacation: vacation_view(total, &target, year, &lines),
+            has_target: form_day.is_some_and(|d| target.day_minutes(d).is_some()),
             form,
-            has_target: member.weekly_target_min.is_some_and(|t| t > 0),
         }),
     ))
 }
@@ -916,8 +950,8 @@ async fn create(
     access::check(&user, &org, user.id, Want::Edit)?;
     let today = period::local_date(now, &period::tz_of(&org));
     let mut form = read_form(&body, AbsenceForm::new(today));
-    let key = match request_of(&form) {
-        Err(key) => key,
+    let message = match request_of(&form) {
+        Err(key) => i18n::t(key).to_string(),
         Ok(request) => {
             let (uid, org2) = (user.id, org.clone());
             let day = match &request {
@@ -953,11 +987,11 @@ async fn create(
                     return Ok((jar, Redirect::to(&year_href(day.year()))).into_response());
                 }
                 Ok(_) => return Ok(saved(jar, "absences.added", day)),
-                Err(e) => error_key(&e).ok_or_else(|| fatal(e))?,
+                Err(e) => error_text(&e).ok_or_else(|| fatal(e))?,
             }
         }
     };
-    form.error = i18n::t(key).to_string();
+    form.error = message;
     let year = parse_day(&form.day).map_or(today.year(), |d| d.year());
     let page = render_list(&core, &user, &jar, &org, year, form).await?;
     Ok((StatusCode::UNPROCESSABLE_ENTITY, page).into_response())
@@ -972,7 +1006,10 @@ async fn load_absence(
     want: Want,
 ) -> ApiResult<Absence> {
     let absence = core
-        .with_conn(move |c| get(c, ORG_ID, id))
+        .with_conn({
+            let org_id = org.id;
+            move |c| get(c, org_id, id)
+        })
         .await?
         .ok_or(ApiError::NotFound)?;
     access::check(user, org, absence.user_id, want)?;
@@ -987,9 +1024,10 @@ async fn render_edit(
     form: AbsenceForm,
 ) -> ApiResult<(SignedCookieJar, HtmlTemplate<EditPage>)> {
     let subject = absence.user_id;
-    let member = core
-        .with_conn(move |c| org::ensure_member(c, subject))
+    let target = core
+        .with_conn(move |c| org::target_plan(c, subject))
         .await?;
+    let day = parse_day(&form.day).unwrap_or(absence.day);
     let (ctx, jar) = PageCtx::build(
         core,
         Some(user),
@@ -1005,7 +1043,7 @@ async fn render_edit(
             ctx,
             back_href: year_href(absence.day.year()),
             form,
-            has_target: member.weekly_target_min.is_some_and(|t| t > 0),
+            has_target: target.day_minutes(day).is_some(),
         }),
     ))
 }
@@ -1036,9 +1074,9 @@ async fn save(
     let mut form = read_form(&body, AbsenceForm::of(&absence));
     // One absence is one day: the edit form has no range.
     form.to = String::new();
-    let key = match request_of(&form) {
-        Err(key) => key,
-        Ok(Request::Range { .. }) => "absences.err_range",
+    let message = match request_of(&form) {
+        Err(key) => i18n::t(key).to_string(),
+        Ok(Request::Range { .. }) => i18n::t("absences.err_range").to_string(),
         Ok(Request::One(input)) => {
             let (actor, subject, org2) = (Actor::User(user.id), absence.user_id, org.clone());
             let day = input.day;
@@ -1050,11 +1088,11 @@ async fn save(
                 .await?;
             match result {
                 Ok(()) => return Ok(saved(jar, "absences.saved", day)),
-                Err(e) => error_key(&e).ok_or_else(|| fatal(e))?,
+                Err(e) => error_text(&e).ok_or_else(|| fatal(e))?,
             }
         }
     };
-    form.error = i18n::t(key).to_string();
+    form.error = message;
     let page = render_edit(&core, &user, &jar, &absence, form).await?;
     Ok((StatusCode::UNPROCESSABLE_ENTITY, page).into_response())
 }
@@ -1070,7 +1108,8 @@ async fn delete_absence(
     let org = load_org(&core).await?;
     let absence = load_absence(&core, &user, &org, id, Want::Edit).await?;
     let actor = Actor::User(user.id);
-    core.with_conn(move |c| Ok(delete(c, now, actor, ORG_ID, id)))
+    let org_id = org.id;
+    core.with_conn(move |c| Ok(delete(c, now, actor, org_id, id)))
         .await?
         .map_err(fatal)?;
     Ok(saved(jar, "absences.deleted", absence.day))
@@ -1111,14 +1150,5 @@ mod tests {
         assert!(matches!(request_of(&form), Ok(Request::One(_))));
         form.day = "07.12.2026".into();
         assert!(matches!(request_of(&form), Err("absences.err_day")));
-    }
-
-    #[test]
-    fn workdays_skip_weekends_and_public_holidays() {
-        let no = HolidayCalendar::Norway;
-        assert!(is_workday(no, civil::date(2026, 12, 7)));
-        assert!(!is_workday(no, civil::date(2026, 12, 12)));
-        assert!(!is_workday(no, civil::date(2026, 12, 25)));
-        assert!(is_workday(HolidayCalendar::None, civil::date(2026, 12, 25)));
     }
 }

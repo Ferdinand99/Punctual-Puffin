@@ -982,7 +982,7 @@ async fn the_week_page_sums_days_and_the_target() {
     let alice_id = uid(&app, "alice").await;
     let counts = project(&app, "Praksis").await;
     db(&app, move |c| {
-        org::set_weekly_target(c, alice_id, Some(2250))
+        org::set_weekly_target(c, alice_id, jiff::civil::date(2026, 1, 5), Some(2250))
     })
     .await;
     for (date, start, end) in [

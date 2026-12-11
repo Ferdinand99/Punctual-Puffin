@@ -5,7 +5,9 @@
 //! The weekly target is typed in hours (`37,5`, `37.5` or `37:30`) and
 //! stored in minutes. It must split into five whole-minute days, so that a
 //! full day of absence is exactly a fifth of it and a full week of holiday
-//! leaves no rounding behind.
+//! leaves no rounding behind. A change applies from the Monday of the current
+//! week; earlier weeks keep the target they had. The vacation days are those
+//! of the current calendar year; other years keep theirs.
 
 use askama::Template;
 use axum::body::Bytes;
@@ -15,7 +17,7 @@ use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::get as on_get;
 use axum::{Extension, Router};
 use axum_extra::extract::cookie::SignedCookieJar;
-use jiff::Timestamp;
+use jiff::{Timestamp, civil};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use vole_kit::auth::CurrentUser;
@@ -27,7 +29,8 @@ use vole_kit::state::Core;
 use crate::Puffin;
 use crate::audit::{Actor, Subject, record_at};
 use crate::db::write;
-use crate::org::{self, DEFAULT_VACATION_DAYS, ORG_ID};
+use crate::org::{self, DEFAULT_VACATION_DAYS, ORG_ID, Org};
+use crate::period;
 use crate::projects::{self, Project, ProjectError};
 
 /// The settings tab "Me" (everyone).
@@ -39,8 +42,9 @@ pub const TAB: SettingsTab = SettingsTab {
     access: TabAccess::Everyone,
 };
 
-/// The highest weekly target: every minute of the week.
-pub const MAX_WEEKLY_TARGET_MIN: i64 = 7 * 24 * 60;
+/// The highest weekly target: 120 hours, so that a full day (a fifth) is at
+/// most 24 hours.
+pub const MAX_WEEKLY_TARGET_MIN: i64 = 5 * 24 * 60;
 
 /// The most vacation days per calendar year.
 pub const MAX_VACATION_DAYS: i64 = 366;
@@ -52,7 +56,7 @@ pub enum TargetError {
     Format,
     /// Not five equal days in whole minutes (for example `37,1`).
     Uneven,
-    /// More than the hours of a week.
+    /// More than 120 hours (a full day would be over 24 hours).
     TooHigh,
 }
 
@@ -67,7 +71,7 @@ impl TargetError {
     }
 }
 
-/// A weekly target typed in hours, in minutes; `None` when empty (no
+/// A weekly target typed in hours, in minutes; `None` when empty or 0 (no
 /// target). The minutes are a multiple of five, so a fifth of the target (a
 /// full day) is whole minutes: `37,5` is 2250 and a day 450.
 pub fn parse_weekly_target(s: &str) -> Result<Option<i64>, TargetError> {
@@ -86,7 +90,7 @@ pub fn parse_weekly_target(s: &str) -> Result<Option<i64>, TargetError> {
     if minutes % 5 != 0 {
         return Err(TargetError::Uneven);
     }
-    Ok(Some(minutes))
+    Ok(Some(minutes).filter(|m| *m > 0))
 }
 
 /// The weekly target in hours as the form shows it: `37,5`, `40`, `37,25`.
@@ -117,7 +121,10 @@ fn parse_vacation_days(s: &str) -> Result<Option<i64>, ()> {
 /// What a person can set here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MySettings {
+    /// The weekly target of the current week (a change applies from its
+    /// Monday).
     pub weekly_target_min: Option<i64>,
+    /// The vacation days set for the current year; `None` = the default.
     pub vacation_days: Option<i64>,
     pub workout_project_id: Option<i64>,
     /// The pinned projects, in the order they were pinned.
@@ -163,12 +170,17 @@ impl std::fmt::Display for MeError {
 
 impl std::error::Error for MeError {}
 
-/// The person's settings as they are stored.
-pub fn load(conn: &Connection, org_id: i64, user_id: i64) -> rusqlite::Result<MySettings> {
+/// The person's settings as they are on the local day `today`.
+pub fn load(
+    conn: &Connection,
+    org_id: i64,
+    user_id: i64,
+    today: civil::Date,
+) -> rusqlite::Result<MySettings> {
     let member = org::ensure_member(conn, user_id)?;
     Ok(MySettings {
-        weekly_target_min: member.weekly_target_min,
-        vacation_days: member.vacation_days,
+        weekly_target_min: org::target_plan(conn, user_id)?.at(today),
+        vacation_days: org::vacation_days_set(conn, user_id, today.year())?,
         workout_project_id: member.workout_project_id,
         pinned: projects::pinned(conn, org_id, user_id)?
             .iter()
@@ -177,10 +189,12 @@ pub fn load(conn: &Connection, org_id: i64, user_id: i64) -> rusqlite::Result<My
     })
 }
 
-fn snapshot(s: &MySettings) -> Value {
+fn snapshot(s: &MySettings, today: civil::Date) -> Value {
     json!({
         "weekly_target_min": s.weekly_target_min,
+        "target_from": period::iso_week(today).monday().to_string(),
         "vacation_days": s.vacation_days,
+        "vacation_year": today.year(),
         "workout_project_id": s.workout_project_id,
         "pinned": s.pinned,
     })
@@ -202,21 +216,28 @@ fn usable_project(
     )
 }
 
-/// Saves the person's settings. Pins that are added go to the end of the
+/// Saves the person's settings on the local day `today`: a new weekly target
+/// applies from the Monday of this week (earlier weeks keep theirs), and the
+/// vacation days are this year's. Pins that are added go to the end of the
 /// quick-start list; the others keep their place. A change is written to the
 /// audit log (subject: the member); saving what is there writes nothing.
+#[allow(clippy::too_many_arguments)]
 pub fn save(
     conn: &Connection,
     now: Timestamp,
     actor: Actor,
     org_id: i64,
     user_id: i64,
+    today: civil::Date,
     settings: &MySettings,
 ) -> Result<(), MeError> {
-    if let Some(t) = settings.weekly_target_min
-        && (!(0..=MAX_WEEKLY_TARGET_MIN).contains(&t) || t % 5 != 0)
-    {
-        return Err(MeError::Target(TargetError::Uneven));
+    if let Some(t) = settings.weekly_target_min {
+        if !(0..=MAX_WEEKLY_TARGET_MIN).contains(&t) {
+            return Err(MeError::Target(TargetError::TooHigh));
+        }
+        if t % 5 != 0 {
+            return Err(MeError::Target(TargetError::Uneven));
+        }
     }
     if settings
         .vacation_days
@@ -225,7 +246,7 @@ pub fn save(
         return Err(MeError::VacationDays);
     }
     write(conn, || {
-        let before = load(conn, org_id, user_id)?;
+        let before = load(conn, org_id, user_id, today)?;
         if let Some(p) = settings.workout_project_id
             && !usable_project(conn, org_id, p, before.workout_project_id)?
         {
@@ -236,8 +257,14 @@ pub fn save(
                 return Err(MeError::UnknownProject);
             }
         }
-        org::set_weekly_target(conn, user_id, settings.weekly_target_min)?;
-        org::set_vacation_days(conn, user_id, settings.vacation_days)?;
+        let target = settings.weekly_target_min.filter(|t| *t > 0);
+        if target != before.weekly_target_min {
+            let monday = period::iso_week(today).monday();
+            org::set_weekly_target(conn, user_id, monday, target)?;
+        }
+        if settings.vacation_days != before.vacation_days {
+            org::set_vacation_days(conn, user_id, today.year(), settings.vacation_days)?;
+        }
         org::set_workout_project(conn, user_id, settings.workout_project_id)?;
         for p in &before.pinned {
             if !settings.pinned.contains(p) {
@@ -249,7 +276,7 @@ pub fn save(
                 projects::pin(conn, org_id, user_id, *p, true)?;
             }
         }
-        let after = load(conn, org_id, user_id)?;
+        let after = load(conn, org_id, user_id, today)?;
         if after != before {
             record_at(
                 conn,
@@ -258,8 +285,8 @@ pub fn save(
                 Some(user_id),
                 Subject::Member(user_id),
                 "update",
-                Some(&snapshot(&before)),
-                Some(&snapshot(&after)),
+                Some(&snapshot(&before, today)),
+                Some(&snapshot(&after, today)),
             )?;
         }
         Ok(())
@@ -321,6 +348,9 @@ struct MePage {
     /// Projects for workouts: not archived, plus the current one.
     workout_choices: Vec<ProjectChoice>,
     default_days: i64,
+    /// The ISO week a new target applies from, and the year of the days.
+    week: i8,
+    year: i16,
 }
 
 fn form_values(body: &[u8], key: &str) -> Vec<String> {
@@ -408,6 +438,7 @@ async fn render(
     core: &Core,
     user: &CurrentUser,
     jar: &SignedCookieJar,
+    today: civil::Date,
     form: MeForm,
 ) -> ApiResult<(SignedCookieJar, HtmlTemplate<MePage>)> {
     let workout = form.workout_project_id;
@@ -443,18 +474,30 @@ async fn render(
             pin_choices,
             workout_choices,
             default_days: DEFAULT_VACATION_DAYS,
+            week: period::iso_week(today).week(),
+            year: today.year(),
         }),
     ))
 }
 
+/// The organisation and the local date now.
+async fn today_of(core: &Core, puffin: &Puffin) -> ApiResult<(Org, civil::Date)> {
+    let org = core.with_conn(|c| org::org(c)).await?;
+    let today = period::local_date(puffin.clock.now(), &period::tz_of(&org));
+    Ok((org, today))
+}
+
 async fn page(
     State(core): State<Core>,
+    Extension(puffin): Extension<Puffin>,
     user: CurrentUser,
     jar: SignedCookieJar,
 ) -> ApiResult<impl IntoResponse> {
     let uid = user.id;
-    let stored = core.with_conn(move |c| load(c, ORG_ID, uid)).await?;
-    render(&core, &user, &jar, MeForm::of(&stored)).await
+    let (org, today) = today_of(&core, &puffin).await?;
+    let org_id = org.id;
+    let stored = core.with_conn(move |c| load(c, org_id, uid, today)).await?;
+    render(&core, &user, &jar, today, MeForm::of(&stored)).await
 }
 
 async fn submit(
@@ -466,11 +509,13 @@ async fn submit(
 ) -> ApiResult<Response> {
     let now = puffin.clock.now();
     let uid = user.id;
-    let stored = core.with_conn(move |c| load(c, ORG_ID, uid)).await?;
+    let (org, today) = today_of(&core, &puffin).await?;
+    let org_id = org.id;
+    let stored = core.with_conn(move |c| load(c, org_id, uid, today)).await?;
     let (mut form, wanted) = read_form(&body, &stored);
     if let Ok(wanted) = wanted {
         let saved = core
-            .with_conn(move |c| Ok(save(c, now, Actor::User(uid), ORG_ID, uid, &wanted)))
+            .with_conn(move |c| Ok(save(c, now, Actor::User(uid), org_id, uid, today, &wanted)))
             .await?;
         match saved {
             Ok(()) => {
@@ -485,7 +530,7 @@ async fn submit(
             Err(MeError::Db(e)) => return Err(ApiError::internal(e)),
         }
     }
-    let page = render(&core, &user, &jar, form).await?;
+    let page = render(&core, &user, &jar, today, form).await?;
     Ok((StatusCode::UNPROCESSABLE_ENTITY, page).into_response())
 }
 
@@ -500,15 +545,18 @@ mod tests {
         assert_eq!(parse_weekly_target("37:30"), Ok(Some(2250)));
         assert_eq!(parse_weekly_target(" 40 "), Ok(Some(2400)));
         assert_eq!(parse_weekly_target("37,25"), Ok(Some(2235)));
-        assert_eq!(parse_weekly_target("0"), Ok(Some(0)));
-        assert_eq!(parse_weekly_target("168"), Ok(Some(10080)));
+        // 0 is no target.
+        assert_eq!(parse_weekly_target("0"), Ok(None));
+        assert_eq!(parse_weekly_target("0:00"), Ok(None));
+        assert_eq!(parse_weekly_target("120"), Ok(Some(7200)));
         assert_eq!(parse_weekly_target(""), Ok(None));
         // A fifth of 37,1 h (2226 min) is not whole minutes.
         assert_eq!(parse_weekly_target("37,1"), Err(TargetError::Uneven));
         assert_eq!(parse_weekly_target("37:31"), Err(TargetError::Uneven));
         // 0,01 h is 36 seconds.
         assert_eq!(parse_weekly_target("37,01"), Err(TargetError::Uneven));
-        assert_eq!(parse_weekly_target("169"), Err(TargetError::TooHigh));
+        assert_eq!(parse_weekly_target("120,25"), Err(TargetError::TooHigh));
+        assert_eq!(parse_weekly_target("168"), Err(TargetError::TooHigh));
         for bad in ["x", "-1", "37,", "37,5 h", "1e2"] {
             assert_eq!(parse_weekly_target(bad), Err(TargetError::Format), "{bad}");
         }
@@ -516,7 +564,7 @@ mod tests {
 
     #[test]
     fn every_accepted_target_has_whole_minute_days() {
-        for minutes in (0..=MAX_WEEKLY_TARGET_MIN).step_by(5) {
+        for minutes in (5..=MAX_WEEKLY_TARGET_MIN).step_by(5) {
             let shown = fmt_weekly_target(minutes);
             assert_eq!(parse_weekly_target(&shown), Ok(Some(minutes)), "{shown}");
             assert_eq!(crate::period::day_target_minutes(minutes) * 5, minutes);

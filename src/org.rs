@@ -1,10 +1,11 @@
 //! The organisation (one row, id 1) and its members.
 
+use jiff::civil;
 use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use vole_kit::db::settings;
 
-use crate::period::HolidayCalendar;
+use crate::period::{HolidayCalendar, TargetPlan};
 
 /// The id of the one organisation.
 pub const ORG_ID: i64 = 1;
@@ -80,6 +81,8 @@ fn write_org(conn: &Connection, org: &Org) -> rusqlite::Result<()> {
 }
 
 /// A person who tracks time: the kit's user plus Puffin's per-person settings.
+/// The weekly target and the vacation days change over time and live in their
+/// own tables ([`target_plan`], [`vacation_days`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Member {
     pub user_id: i64,
@@ -87,29 +90,16 @@ pub struct Member {
     /// The display name, or the user name when there is none.
     pub display_name: String,
     pub is_admin: bool,
-    /// Minutes per week (37,5 h = 2250), always a multiple of five so that a
-    /// full day is whole minutes; `None` = no target.
-    pub weekly_target_min: Option<i64>,
     /// The project a workout entry goes to; `None` = no project.
     pub workout_project_id: Option<i64>,
-    /// Vacation days per calendar year; `None` = not set (the default,
-    /// [`DEFAULT_VACATION_DAYS`], applies).
-    pub vacation_days: Option<i64>,
 }
 
-/// Vacation days per calendar year for a person who has not set their own.
+/// Vacation days per calendar year for a year the person has not set.
 pub const DEFAULT_VACATION_DAYS: i64 = 25;
-
-impl Member {
-    /// The vacation days per calendar year, the default when not set.
-    pub fn vacation_days_or_default(&self) -> i64 {
-        self.vacation_days.unwrap_or(DEFAULT_VACATION_DAYS)
-    }
-}
 
 const MEMBER_SELECT: &str = "SELECT m.user_id, m.org_id,
         CASE WHEN TRIM(u.display_name) = '' THEN u.username ELSE u.display_name END,
-        u.role = 'admin', m.weekly_target_min, m.workout_project_id, m.vacation_days
+        u.role = 'admin', m.workout_project_id
    FROM members m JOIN users u ON u.id = m.user_id";
 
 fn member_row(r: &Row<'_>) -> rusqlite::Result<Member> {
@@ -118,9 +108,7 @@ fn member_row(r: &Row<'_>) -> rusqlite::Result<Member> {
         org_id: r.get(1)?,
         display_name: r.get(2)?,
         is_admin: r.get(3)?,
-        weekly_target_min: r.get(4)?,
-        workout_project_id: r.get(5)?,
-        vacation_days: r.get(6)?,
+        workout_project_id: r.get(4)?,
     })
 }
 
@@ -163,17 +151,40 @@ pub fn members(conn: &Connection, org_id: i64) -> rusqlite::Result<Vec<Member>> 
     stmt.query_map(params![org_id], member_row)?.collect()
 }
 
-/// Sets the weekly target in minutes (0 to 10080, a multiple of five), or
-/// removes it.
+/// The person's weekly target over time.
+pub fn target_plan(conn: &Connection, user_id: i64) -> rusqlite::Result<TargetPlan> {
+    let mut stmt = conn.prepare(
+        "SELECT valid_from, weekly_target_min FROM member_targets
+          WHERE user_id = ?1 ORDER BY valid_from",
+    )?;
+    let steps = stmt
+        .query_map(params![user_id], |r| {
+            let from: String = r.get(0)?;
+            let date = from.parse::<civil::Date>().map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(0, Type::Text, Box::new(e))
+            })?;
+            Ok((date, r.get::<_, Option<i64>>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(TargetPlan::new(steps))
+}
+
+/// Sets the weekly target in minutes (5 to 7200, a multiple of five; `None`
+/// or 0 = no target) from the week that starts on Monday `from` on; a target
+/// already set from that Monday is replaced. Weeks before `from` keep theirs.
+/// The schema refuses a `from` that is not a Monday.
 pub fn set_weekly_target(
     conn: &Connection,
     user_id: i64,
+    from: civil::Date,
     minutes: Option<i64>,
 ) -> rusqlite::Result<()> {
     ensure_member(conn, user_id)?;
     conn.execute(
-        "UPDATE members SET weekly_target_min = ?2 WHERE user_id = ?1",
-        params![user_id, minutes],
+        "INSERT INTO member_targets (user_id, valid_from, weekly_target_min)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT (user_id, valid_from) DO UPDATE SET weekly_target_min = excluded.weekly_target_min",
+        params![user_id, from.to_string(), minutes.filter(|m| *m != 0)],
     )?;
     Ok(())
 }
@@ -192,16 +203,45 @@ pub fn set_workout_project(
     Ok(())
 }
 
-/// Sets the vacation days per calendar year (0 to 366), or removes them.
+/// The vacation days the person has set for calendar year `year`, if any.
+pub fn vacation_days_set(
+    conn: &Connection,
+    user_id: i64,
+    year: i16,
+) -> rusqlite::Result<Option<i64>> {
+    conn.query_row(
+        "SELECT days FROM member_vacation WHERE user_id = ?1 AND year = ?2",
+        params![user_id, year],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
+/// The vacation days of calendar year `year`: what the person set, or
+/// [`DEFAULT_VACATION_DAYS`].
+pub fn vacation_days(conn: &Connection, user_id: i64, year: i16) -> rusqlite::Result<i64> {
+    Ok(vacation_days_set(conn, user_id, year)?.unwrap_or(DEFAULT_VACATION_DAYS))
+}
+
+/// Sets the vacation days (0 to 366) of calendar year `year`; `None` goes
+/// back to the default. Other years keep theirs.
 pub fn set_vacation_days(
     conn: &Connection,
     user_id: i64,
+    year: i16,
     days: Option<i64>,
 ) -> rusqlite::Result<()> {
     ensure_member(conn, user_id)?;
-    conn.execute(
-        "UPDATE members SET vacation_days = ?2 WHERE user_id = ?1",
-        params![user_id, days],
-    )?;
+    match days {
+        Some(days) => conn.execute(
+            "INSERT INTO member_vacation (user_id, year, days) VALUES (?1, ?2, ?3)
+             ON CONFLICT (user_id, year) DO UPDATE SET days = excluded.days",
+            params![user_id, year, days],
+        )?,
+        None => conn.execute(
+            "DELETE FROM member_vacation WHERE user_id = ?1 AND year = ?2",
+            params![user_id, year],
+        )?,
+    };
     Ok(())
 }

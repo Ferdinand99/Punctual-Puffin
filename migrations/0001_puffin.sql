@@ -64,11 +64,32 @@ CREATE TABLE tags (
 CREATE TABLE members (
     user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
     org_id INTEGER NOT NULL REFERENCES organisations(id),
-    -- 37.5 h = 2250. A multiple of five, so a full day (a fifth) is whole minutes.
-    weekly_target_min INTEGER CHECK (weekly_target_min BETWEEN 0 AND 10080 AND weekly_target_min % 5 = 0),
     workout_project_id INTEGER REFERENCES projects(id) ON DELETE SET NULL,
-    vacation_days INTEGER CHECK (vacation_days BETWEEN 0 AND 366),            -- per calendar year
     joined_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);
+
+-- A person's weekly target over time: each row holds from its Monday
+-- (`valid_from`, a local date) until the next row; before the first row there
+-- is no target. NULL = no target from that week. The minutes are a multiple
+-- of five (a full day, a fifth, is whole minutes) and at most 120 hours (a
+-- full day is at most 24 hours). 37.5 h = 2250.
+CREATE TABLE member_targets (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    valid_from TEXT NOT NULL CHECK (date(valid_from) = valid_from AND strftime('%w', valid_from) = '1'),
+    weekly_target_min INTEGER CHECK (weekly_target_min IS NULL
+        OR (weekly_target_min BETWEEN 5 AND 7200 AND weekly_target_min % 5 = 0)),
+    UNIQUE (user_id, valid_from)
+);
+
+-- A person's vacation days for a calendar year; a year without a row has the
+-- default (25).
+CREATE TABLE member_vacation (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    year INTEGER NOT NULL CHECK (year BETWEEN 1900 AND 9999),
+    days INTEGER NOT NULL CHECK (days BETWEEN 0 AND 366),
+    UNIQUE (user_id, year)
 );
 
 CREATE TABLE pinned_projects (

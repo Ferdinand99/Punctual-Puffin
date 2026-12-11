@@ -35,7 +35,7 @@ use crate::access::{self, Want};
 use crate::audit::Actor;
 use crate::db::{ReviewReason, Source, Status};
 use crate::org::{self, ORG_ID, Org};
-use crate::period::{self, BreakError, BreakSpan, IsoWeek};
+use crate::period::{self, BreakError, BreakSpan, IsoWeek, TargetPlan};
 use crate::projects::{self, Project};
 use crate::summary::{self, AbsenceLine, Totals, WorkLine};
 
@@ -555,12 +555,13 @@ async fn today(
     let week = period::iso_week(today);
     let (from, to) = week_bounds(week, &tz);
     let (monday, sunday) = (week.days()[0], week.days()[6]);
-    let (views, run, pinned, all, member, absent, vacation) = core
+    let (views, run, pinned, all, target, absent, vacation) = core
         .with_conn(move |c| {
-            let member = org::ensure_member(c, uid)?;
+            org::ensure_member(c, uid)?;
+            let target = org::target_plan(c, uid)?;
             let views = list_range(c, ORG_ID, uid, from, to, now)?;
             let absent = absences::list_range(c, ORG_ID, uid, monday, sunday)?;
-            let vacation = absences::load_vacation(c, ORG_ID, &member, today.year())?;
+            let vacation = absences::load_vacation(c, ORG_ID, uid, today.year())?;
             let run = match running(c, ORG_ID, uid)? {
                 Some(e) => {
                     let breaks = breaks::breaks_for(c, ORG_ID, e.id)?;
@@ -574,21 +575,21 @@ async fn today(
             };
             let pinned = projects::pinned(c, ORG_ID, uid)?;
             let all = projects::list(c, ORG_ID, false)?;
-            Ok((views, run, pinned, all, member, absent, vacation))
+            Ok((views, run, pinned, all, target, absent, vacation))
         })
         .await?;
     let lines = work_lines(&views, &tz);
     let absence_lines: Vec<AbsenceLine> = absent.iter().map(Absence::line).collect();
     let cal = org.holiday_calendar;
-    let week_totals = summary::totals(
+    let week_totals = summary::totals(&lines, &absence_lines, &target, monday, sunday, cal);
+    let day_totals = summary::totals(
         &lines,
         &absence_lines,
-        member.weekly_target_min,
-        monday,
-        sunday,
+        &TargetPlan::none(),
+        today,
+        today,
         cal,
     );
-    let day_totals = summary::totals(&lines, &absence_lines, None, today, today, cal);
     let rows = views
         .iter()
         .filter(|v| period::local_date(v.entry.start, &tz) == today)
@@ -660,25 +661,19 @@ async fn week_page(
     let (from, to) = week_bounds(week, &tz);
     let days = week.days();
     let (monday, sunday) = (days[0], days[6]);
-    let (views, member, absent) = core
+    let (views, target, absent) = core
         .with_conn(move |c| {
-            let member = org::ensure_member(c, uid)?;
+            org::ensure_member(c, uid)?;
+            let target = org::target_plan(c, uid)?;
             let views = list_range(c, ORG_ID, uid, from, to, now)?;
             let absent = absences::list_range(c, ORG_ID, uid, monday, sunday)?;
-            Ok((views, member, absent))
+            Ok((views, target, absent))
         })
         .await?;
     let lines = work_lines(&views, &tz);
     let absence_lines: Vec<AbsenceLine> = absent.iter().map(Absence::line).collect();
     let cal = org.holiday_calendar;
-    let week_totals = summary::totals(
-        &lines,
-        &absence_lines,
-        member.weekly_target_min,
-        monday,
-        sunday,
-        cal,
-    );
+    let week_totals = summary::totals(&lines, &absence_lines, &target, monday, sunday, cal);
     let mut by_day: HashMap<civil::Date, Vec<EntryRow>> = HashMap::new();
     for v in &views {
         by_day
@@ -693,7 +688,7 @@ async fn week_page(
             total: period::fmt_hours(logged_s(&summary::totals(
                 &lines,
                 &absence_lines,
-                None,
+                &TargetPlan::none(),
                 d,
                 d,
                 cal,
