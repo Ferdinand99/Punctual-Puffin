@@ -52,11 +52,15 @@
 //!   before the piece began) is removed (`discard` in the audit log, with
 //!   its breaks), unless a person changed it: then it is kept and marked
 //!   `late_event`. An entry never starts after now.
-//! - An entry no derived entry belongs to is never deleted. When it is open
-//!   and the log no longer has the person inside, it is closed where the log
-//!   last had them (the end of the derived entry over its start, else the
-//!   first leave after it) and marked `late_event`; without such a time it
-//!   runs on until its deadline (`auto_closed`).
+//! - An entry no derived entry belongs to, that the system made and no
+//!   person touched, and that no part of the log backs any more (no derived
+//!   entry and no time between a raw enter and leave overlaps it: say a
+//!   blip, an enter and a leave in the same second, whose enter came in
+//!   alone), is removed (`discard`). Any other such entry is kept. When it
+//!   is open and the log no longer has the person inside, it is closed where
+//!   the log last had them (the end of the derived entry over its start,
+//!   else the first leave after it) and marked `late_event`; without such a
+//!   time it runs on until its deadline (`auto_closed`).
 //! - An entry a person has taken over (`locked`) keeps its times. It is
 //!   marked `late_event` when news in the log has the person out before the
 //!   entry ends, or no longer inside at its start.
@@ -531,6 +535,9 @@ impl<'a> Run<'a> {
     /// open entry that belongs to no entry.
     fn unmatched(&mut self, x: &Seen, open_elsewhere: bool) -> rusqlite::Result<()> {
         let e = &x.entry;
+        if self.orphan(x)? {
+            return self.discard(e);
+        }
         let news = e.status == Status::Ok && self.is_news(x.updated_at, x.zone_start, None);
         if e.locked || e.end.is_some() {
             if news {
@@ -579,6 +586,32 @@ impl<'a> Run<'a> {
         set_end(self.conn, self.now, e, Some(end), Some(reason))?;
         self.report.updated += 1;
         Ok(())
+    }
+
+    /// Whether entry `x`, which no derived entry belongs to, is an orphan:
+    /// made and kept by the system only, its stay inside the act window (so
+    /// the loaded log is complete for it), and no part of it backed by the
+    /// log (no derived entry and no time the raw events have the person
+    /// inside overlaps it). For example a blip (an enter and a leave in the
+    /// same second) whose enter came in alone: the entry made from it has
+    /// no stay left at all. Such an entry is removed; one the log still
+    /// backs in part is closed at the leave instead (see [`Run::unmatched`]).
+    fn orphan(&self, x: &Seen) -> rusqlite::Result<bool> {
+        let e = &x.entry;
+        if e.locked || x.zone_start < plus(self.now, -ACT_WINDOW) {
+            return Ok(false);
+        }
+        let span = (e.start, e.end);
+        let backed = self
+            .all
+            .iter()
+            .map(|d| (d.start, d.end))
+            .chain(presence(&self.events, self.now))
+            .any(|(from, to)| overlaps(span, from, to));
+        if backed {
+            return Ok(false);
+        }
+        Ok(!self.edited_by_person(e.id)?)
     }
 
     /// Makes the entries of stay `d` from `from` on (its start, or
@@ -902,8 +935,9 @@ impl<'a> Run<'a> {
         self.unmatched(&again, open_elsewhere)
     }
 
-    /// Removes `e`, a piece of a stay the log no longer has, by the system
-    /// (it never had a second of the stay). The audit row keeps its breaks.
+    /// Removes `e`, a piece of a stay the log no longer has or an orphan, by
+    /// the system (it never had a second of a stay). The audit row keeps its
+    /// breaks.
     fn discard(&mut self, e: &Entry) -> rusqlite::Result<()> {
         let tags = tag_ids(self.conn, e.id)?;
         let mut snap = snapshot(e, &tags);
@@ -1095,6 +1129,52 @@ fn rule_changes(
     .collect()
 }
 
+/// When the raw events up to `now` have the person inside: from an enter to
+/// the next leave (`None`: still inside), with no delay or grace. The same
+/// second counts as in [`machine::derive`]: an enter and a leave from
+/// outside cancel each other, otherwise the leave comes first. A log that
+/// opens with a leave (and no enter in that second) had the person inside
+/// from before it.
+fn presence(events: &[Logged], now: Timestamp) -> Vec<(Timestamp, Option<Timestamp>)> {
+    let mut evs: Vec<Ev> = events
+        .iter()
+        .map(|l| l.ev)
+        .filter(|ev| ev.at <= now)
+        .collect();
+    evs.sort_by_key(|ev| (ev.at, ev.kind == Kind::Enter));
+    let mut out = Vec::new();
+    let mut inside: Option<Timestamp> = None;
+    let mut i = 0;
+    while let Some(at) = evs.get(i).map(|ev| ev.at) {
+        let opening = i == 0;
+        let (mut enter, mut leave) = (false, false);
+        while let Some(ev) = evs.get(i).filter(|ev| ev.at == at) {
+            match ev.kind {
+                Kind::Enter => enter = true,
+                Kind::Leave => leave = true,
+            }
+            i += 1;
+        }
+        if opening && leave && !enter {
+            out.push((Timestamp::MIN, Some(at)));
+            continue;
+        }
+        if enter && leave && inside.is_none() {
+            continue;
+        }
+        if leave && let Some(from) = inside.take() {
+            out.push((from, Some(at)));
+        }
+        if enter && inside.is_none() {
+            inside = Some(at);
+        }
+    }
+    if let Some(from) = inside {
+        out.push((from, None));
+    }
+    out
+}
+
 /// Whether the span `(start, end)` (`end = None`: open-ended) overlaps
 /// `[from, to)` (`to = None`: open-ended).
 fn overlaps(span: (Timestamp, Option<Timestamp>), from: Timestamp, to: Option<Timestamp>) -> bool {
@@ -1117,4 +1197,70 @@ fn plus(t: Timestamp, d: SignedDuration) -> Timestamp {
     } else {
         Timestamp::MAX
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn t(s: &str) -> Timestamp {
+        format!("2026-12-10T{s}Z").parse().unwrap()
+    }
+
+    fn log(evs: &[(Kind, &str)]) -> Vec<Logged> {
+        evs.iter()
+            .map(|(kind, at)| Logged {
+                ev: Ev {
+                    at: t(at),
+                    kind: *kind,
+                },
+                received: t(at),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn presence_follows_the_raw_events() {
+        use Kind::{Enter, Leave};
+        let now = t("18:00:00");
+        // A blip cancels out, also as the log's first second.
+        assert_eq!(
+            presence(&log(&[(Leave, "08:00:00"), (Enter, "08:00:00")]), now),
+            vec![]
+        );
+        // In and out, and in again (still inside).
+        assert_eq!(
+            presence(
+                &log(&[
+                    (Enter, "08:00:00"),
+                    (Leave, "12:00:00"),
+                    (Enter, "13:00:00")
+                ]),
+                now
+            ),
+            vec![
+                (t("08:00:00"), Some(t("12:00:00"))),
+                (t("13:00:00"), None)
+            ]
+        );
+        // Out and straight back in within one second: one stay goes on.
+        assert_eq!(
+            presence(
+                &log(&[
+                    (Enter, "08:00:00"),
+                    (Enter, "09:00:00"),
+                    (Leave, "09:00:00")
+                ]),
+                now
+            ),
+            vec![(t("08:00:00"), Some(t("09:00:00"))), (t("09:00:00"), None)]
+        );
+        // A log that opens with a leave had the person inside before it.
+        assert_eq!(
+            presence(&log(&[(Leave, "07:00:00")]), now),
+            vec![(Timestamp::MIN, Some(t("07:00:00")))]
+        );
+        // Events after now are not counted yet.
+        assert_eq!(presence(&log(&[(Enter, "19:00:00")]), now), vec![]);
+    }
 }
