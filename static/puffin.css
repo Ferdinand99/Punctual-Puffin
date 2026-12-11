@@ -69,3 +69,102 @@
 .pf-swatch input:focus-visible + .pf-dot {
   outline-color: var(--brand);
 }
+
+/* An entry without a project: a ring instead of a dot. */
+.pf-dot-none {
+  background: transparent;
+  box-shadow: inset 0 0 0 2px var(--pal-gray);
+}
+
+/* Today: the running timer. */
+.pf-timer {
+  display: grid;
+  gap: var(--sp-3);
+  border-inline-start: 4px solid var(--accent);
+}
+.pf-timer-head {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+}
+.pf-timer-text {
+  flex: 1;
+  min-width: 0;
+}
+.pf-timer-text a {
+  color: inherit;
+}
+.pf-timer-elapsed {
+  font-size: 1.75rem;
+  font-weight: 600;
+  color: var(--accent-text);
+}
+.pf-on-break {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  margin: 0;
+  color: var(--accent-text);
+}
+.pf-timer-actions,
+.pf-quick {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(12rem, 1fr));
+  gap: var(--sp-2);
+}
+.pf-timer-actions form,
+.pf-quick form {
+  margin: 0;
+}
+
+/* Big, thumb-sized buttons (at least 48 px high). */
+.pf-big {
+  min-height: 52px;
+  justify-content: flex-start;
+  gap: var(--sp-2);
+}
+.pf-quick .pf-big {
+  white-space: normal;
+  text-align: start;
+}
+.pf-start-other {
+  margin-top: var(--sp-3);
+}
+
+/* Entries in a list. */
+.pf-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-1);
+  margin-top: var(--sp-1);
+}
+.pf-badge-review {
+  background: var(--accent-fill);
+  color: var(--accent-text);
+}
+.pf-hours {
+  font-weight: 600;
+}
+
+/* The week's sums. */
+.pf-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  margin-top: var(--sp-4);
+  color: inherit;
+  text-decoration: none;
+}
+.pf-strip-title {
+  font-weight: 600;
+}
+.pf-strip-sums {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-3);
+}
+.pf-week-nav {
+  margin-bottom: var(--sp-3);
+}

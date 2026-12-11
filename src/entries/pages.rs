@@ -1,0 +1,1283 @@
+//! The pages for time: Today (the running timer, quick start, the day's
+//! entries and the week so far), the week list, the entry form with its
+//! breaks, and the timer buttons.
+//!
+//! Everyone sees and changes only their own entries (`crate::access`): another
+//! person's entry is "not found", never "forbidden".
+
+use std::collections::HashMap;
+
+use askama::Template;
+use axum::body::Bytes;
+use axum::extract::{Path, State};
+use axum::http::{StatusCode, Uri};
+use axum::response::{IntoResponse, Redirect, Response};
+use axum::routing::{get as on_get, post};
+use axum::{Extension, Router};
+use axum_extra::extract::cookie::SignedCookieJar;
+use jiff::tz::TimeZone;
+use jiff::{SignedDuration, Timestamp, civil};
+use vole_kit::auth::CurrentUser;
+use vole_kit::http::{ApiError, ApiResult, HtmlTemplate};
+use vole_kit::i18n::{self, Tr as _};
+use vole_kit::page::{PageCtx, flash};
+use vole_kit::state::Core;
+
+use super::breaks::{self, Break};
+use super::timer;
+use super::{
+    Entry, EntryError, EntryInput, EntryView, MAX_ENTRY_SECONDS, list_range, net_of, running,
+    tag_ids,
+};
+use crate::Puffin;
+use crate::access::{self, Want};
+use crate::audit::Actor;
+use crate::db::{ReviewReason, Source, Status};
+use crate::org::{self, ORG_ID, Org};
+use crate::period::{self, BreakError, BreakSpan, HolidayCalendar, IsoWeek};
+use crate::projects::{self, Project};
+use crate::summary::{self, Totals, WorkLine};
+
+/// The public holidays that lower the target, until the organisation has a
+/// setting for it.
+const HOLIDAYS: HolidayCalendar = HolidayCalendar::Norway;
+
+/// The routes of the time pages and the timer buttons.
+pub fn router() -> Router<Core> {
+    Router::new()
+        .route("/", on_get(today))
+        .route("/entries", on_get(week_page))
+        .route("/entries/new", on_get(new_page).post(create))
+        .route("/entries/{id}", on_get(edit_page).post(save))
+        .route("/entries/{id}/delete", post(delete_entry))
+        .route("/entries/{id}/breaks", post(add_break))
+        .route("/entries/{id}/breaks/{bid}/delete", post(delete_break))
+        .route("/timer/start", post(timer_start))
+        .route("/timer/stop", post(timer_stop))
+        .route("/timer/break", post(timer_break))
+}
+
+// ---------------------------------------------------------------------------
+// What the templates show
+// ---------------------------------------------------------------------------
+
+/// One entry in a list.
+pub struct EntryRow {
+    pub href: String,
+    /// The project's name, or "No project".
+    pub project: String,
+    /// The project's colour; empty without a project.
+    pub color: String,
+    pub description: String,
+    /// `08:00–16:00`; a running entry has no end, and an end on a later day
+    /// says so.
+    pub times: String,
+    /// Net hours, `7,50`.
+    pub net: String,
+    pub running: bool,
+    /// Why the entry needs a look; empty when it does not.
+    pub review: String,
+    /// Where an automatic entry came from; empty for manual and timer ones.
+    pub source: String,
+}
+
+/// The week's sums: worked, target and deviation.
+pub struct WeekStrip {
+    pub title: String,
+    pub href: String,
+    pub worked: String,
+    /// Work that does not count toward the target; empty when there is none.
+    pub other: String,
+    /// Empty when the person has no weekly target.
+    pub target: String,
+    pub deviation: String,
+    /// `text-ok` (on or above target) or `text-bad` (below).
+    pub deviation_class: &'static str,
+}
+
+/// The running entry on Today.
+pub struct RunningCard {
+    pub href: String,
+    pub project: String,
+    pub color: String,
+    pub description: String,
+    pub since: String,
+    pub elapsed: String,
+    pub on_break: bool,
+}
+
+/// One day of the week list.
+pub struct DayGroup {
+    pub label: String,
+    pub total: String,
+    pub rows: Vec<EntryRow>,
+    pub add_href: String,
+    pub holiday: bool,
+}
+
+/// One project in a picker.
+pub struct ProjectChoice {
+    pub id: i64,
+    pub name: String,
+    pub selected: bool,
+}
+
+/// The add or edit form (`id` 0: add). The fields hold what was typed.
+pub struct EntryForm {
+    pub id: i64,
+    pub date: String,
+    pub start: String,
+    pub end_date: String,
+    pub end: String,
+    pub duration: String,
+    pub project_id: Option<i64>,
+    pub description: String,
+    /// What is wrong; shown above the form.
+    pub error: String,
+    /// The entry runs: the end may stay empty.
+    pub running: bool,
+}
+
+impl EntryForm {
+    pub fn action(&self) -> String {
+        if self.id == 0 {
+            "/entries/new".into()
+        } else {
+            format!("/entries/{}", self.id)
+        }
+    }
+}
+
+/// What the edit page shows about a saved entry.
+pub struct EntryInfo {
+    pub source: String,
+    pub review: String,
+    pub locked: bool,
+    pub net: String,
+    pub delete_action: String,
+    pub breaks_action: String,
+}
+
+/// One break on the edit page.
+pub struct BreakRow {
+    pub label: String,
+    pub delete_action: String,
+}
+
+/// The add-break form.
+#[derive(Default)]
+pub struct BreakForm {
+    pub start: String,
+    pub end: String,
+    pub minutes: String,
+    pub error: String,
+}
+
+#[derive(Template)]
+#[template(path = "today.html")]
+struct TodayPage {
+    ctx: PageCtx,
+    date_label: String,
+    running: Option<RunningCard>,
+    pinned: Vec<Project>,
+    projects: Vec<ProjectChoice>,
+    rows: Vec<EntryRow>,
+    day_total: String,
+    strip: WeekStrip,
+    add_href: String,
+}
+
+#[derive(Template)]
+#[template(path = "entries_week.html")]
+struct WeekPage {
+    ctx: PageCtx,
+    title: String,
+    prev_href: String,
+    next_href: String,
+    this_week_href: String,
+    is_this_week: bool,
+    days: Vec<DayGroup>,
+    strip: WeekStrip,
+}
+
+#[derive(Template)]
+#[template(path = "entry_edit.html")]
+struct EditPage {
+    ctx: PageCtx,
+    title: String,
+    back_href: String,
+    form: EntryForm,
+    projects: Vec<ProjectChoice>,
+    info: Option<EntryInfo>,
+    breaks: Vec<BreakRow>,
+    break_form: BreakForm,
+}
+
+// ---------------------------------------------------------------------------
+// Formatting
+// ---------------------------------------------------------------------------
+
+fn review_label(r: ReviewReason) -> &'static str {
+    match r {
+        ReviewReason::AutoClosed => i18n::t("entries.reason_auto_closed"),
+        ReviewReason::StoppedByOther => i18n::t("entries.reason_stopped_by_other"),
+        ReviewReason::LateEvent => i18n::t("entries.reason_late_event"),
+        ReviewReason::EditedByOther => i18n::t("entries.reason_edited_by_other"),
+        ReviewReason::WorkoutChanged => i18n::t("entries.reason_workout_changed"),
+        ReviewReason::PossibleDuplicate => i18n::t("entries.reason_possible_duplicate"),
+    }
+}
+
+fn source_label(s: Source) -> &'static str {
+    match s {
+        Source::Manual | Source::Timer => "",
+        Source::Zone => i18n::t("entries.source_zone"),
+        Source::Workout => i18n::t("entries.source_workout"),
+        Source::Import => i18n::t("entries.source_import"),
+    }
+}
+
+fn review_of(e: &Entry) -> String {
+    match (e.status, e.review_reason) {
+        (Status::NeedsReview, Some(r)) => review_label(r).to_string(),
+        (Status::NeedsReview, None) => i18n::t("entries.needs_review").to_string(),
+        (Status::Ok, _) => String::new(),
+    }
+}
+
+fn times_of(e: &Entry, tz: &TimeZone) -> String {
+    let start = period::fmt_hm(e.start, tz);
+    match e.end {
+        None => format!("{start}\u{2013}"),
+        // An entry is at most 24 hours, so it ends on its own day or the next.
+        Some(end) if period::local_date(end, tz) != period::local_date(e.start, tz) => {
+            format!("{start}\u{2013}{} (+1)", period::fmt_hm(end, tz))
+        }
+        Some(end) => format!("{start}\u{2013}{}", period::fmt_hm(end, tz)),
+    }
+}
+
+fn project_label(p: Option<&Project>) -> (String, String) {
+    match p {
+        Some(p) => (p.name.clone(), p.color.clone()),
+        None => (i18n::t("entries.no_project").to_string(), String::new()),
+    }
+}
+
+fn row_of(v: &EntryView, tz: &TimeZone) -> EntryRow {
+    let (project, color) = project_label(v.project.as_ref());
+    EntryRow {
+        href: format!("/entries/{}", v.entry.id),
+        project,
+        color,
+        description: v.entry.description.clone(),
+        times: times_of(&v.entry, tz),
+        net: period::fmt_hours(v.net_s),
+        running: v.entry.end.is_none(),
+        review: review_of(&v.entry),
+        source: source_label(v.entry.source).to_string(),
+    }
+}
+
+/// The entries as work lines for `summary::totals` (the day an entry starts
+/// on is the day it belongs to).
+fn work_lines(views: &[EntryView], tz: &TimeZone) -> Vec<WorkLine> {
+    views
+        .iter()
+        .map(|v| WorkLine {
+            date: period::local_date(v.entry.start, tz),
+            project_id: v.entry.project_id,
+            counts: v.project.as_ref().is_some_and(|p| p.counts_toward_target),
+            seconds: v.net_s,
+        })
+        .collect()
+}
+
+/// All work on the days `from` to `to`, counted or not.
+fn worked_s(t: &Totals) -> i64 {
+    t.counted_s + t.other_s
+}
+
+fn signed_hours(seconds: i64) -> String {
+    let text = period::fmt_hours(seconds);
+    if seconds > 0 && text != "0,00" {
+        format!("+{text}")
+    } else {
+        text
+    }
+}
+
+fn week_title(week: IsoWeek) -> String {
+    i18n::tf("entries.week_title", &[("week", &week.week().to_string())])
+}
+
+fn week_href(week: IsoWeek) -> String {
+    format!("/entries?week={week}")
+}
+
+fn strip_of(week: IsoWeek, t: &Totals) -> WeekStrip {
+    let (target, deviation, deviation_class) = match (t.target_s, t.deviation_s) {
+        (Some(target), Some(dev)) => (
+            period::fmt_hours(target),
+            signed_hours(dev),
+            if dev >= 0 { "text-ok" } else { "text-bad" },
+        ),
+        _ => (String::new(), String::new(), ""),
+    };
+    WeekStrip {
+        title: week_title(week),
+        href: week_href(week),
+        worked: period::fmt_hours(t.sum_s()),
+        other: if t.other_s > 0 {
+            period::fmt_hours(t.other_s)
+        } else {
+            String::new()
+        },
+        target,
+        deviation,
+        deviation_class,
+    }
+}
+
+/// The week's limits as UTC times: Monday's start to the next Monday's.
+fn week_bounds(week: IsoWeek, tz: &TimeZone) -> (Timestamp, Timestamp) {
+    let days = week.days();
+    (
+        period::day_bounds(days[0], tz).0,
+        period::day_bounds(days[6], tz).1,
+    )
+}
+
+fn day_label(d: civil::Date) -> String {
+    i18n::fmt_weekday_day_month_in(i18n::current(), d)
+}
+
+fn choices(projects: &[Project], selected: Option<i64>) -> Vec<ProjectChoice> {
+    projects
+        .iter()
+        .map(|p| ProjectChoice {
+            id: p.id,
+            name: p.name.clone(),
+            selected: selected == Some(p.id),
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Reading forms
+// ---------------------------------------------------------------------------
+
+/// The last value sent for `key`.
+fn form_value(body: &[u8], key: &str) -> Option<String> {
+    url::form_urlencoded::parse(body)
+        .filter(|(k, _)| k == key)
+        .map(|(_, v)| v.into_owned())
+        .last()
+}
+
+fn query_value(uri: &Uri, key: &str) -> Option<String> {
+    form_value(uri.query().unwrap_or("").as_bytes(), key)
+}
+
+/// A project id that no project has: what a `project_id` that is not a
+/// number reads as, so that the model answers "no such project".
+const NO_SUCH_PROJECT: i64 = -1;
+
+fn project_field(body: &[u8]) -> Option<i64> {
+    match form_value(body, "project_id") {
+        Some(raw) if !raw.trim().is_empty() => Some(raw.trim().parse().unwrap_or(NO_SUCH_PROJECT)),
+        _ => None,
+    }
+}
+
+/// A duration: `7:30` (hours and minutes) or `7,5` / `7.5` / `7` (hours, at
+/// most two decimals). `None` for anything else.
+fn parse_duration(s: &str) -> Option<i64> {
+    let s = s.trim();
+    let digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+    if let Some((h, m)) = s.split_once(':') {
+        if !digits(h) || h.len() > 3 || m.len() != 2 || !digits(m) {
+            return None;
+        }
+        let (h, m): (i64, i64) = (h.parse().ok()?, m.parse().ok()?);
+        return (m < 60).then_some(h * 3600 + m * 60);
+    }
+    let (h, frac) = match s.split_once([',', '.']) {
+        Some((h, f)) if digits(f) => (h, f),
+        Some(_) => return None,
+        None => (s, ""),
+    };
+    if !digits(h) || h.len() > 3 || frac.len() > 2 {
+        return None;
+    }
+    let hours: i64 = h.parse().ok()?;
+    let frac_s = match frac.len() {
+        0 => 0,
+        1 => frac.parse::<i64>().ok()? * 360,
+        _ => frac.parse::<i64>().ok()? * 36,
+    };
+    Some(hours * 3600 + frac_s)
+}
+
+fn read_form(body: &[u8], base: EntryForm) -> EntryForm {
+    let field = |key: &str| form_value(body, key).unwrap_or_default().trim().to_string();
+    EntryForm {
+        date: field("date"),
+        start: field("start"),
+        end_date: field("end_date"),
+        end: field("end"),
+        duration: field("duration"),
+        project_id: project_field(body),
+        description: form_value(body, "description").unwrap_or_default(),
+        error: String::new(),
+        ..base
+    }
+}
+
+/// The start and end the form says, or the catalog key of what is wrong. A
+/// duration, when given, sets the end; without one the end time is on the end
+/// date (the start date when empty). Only a running entry may leave both out.
+fn form_times(
+    form: &EntryForm,
+    tz: &TimeZone,
+) -> Result<(Timestamp, Option<Timestamp>), &'static str> {
+    let start = period::parse_local(&form.date, &form.start, tz).map_err(|e| match e {
+        period::PeriodError::InvalidDate => "entries.err_date",
+        _ => "entries.err_start",
+    })?;
+    if !form.duration.is_empty() {
+        let secs = parse_duration(&form.duration).ok_or("entries.err_duration")?;
+        if secs > MAX_ENTRY_SECONDS {
+            return Err("entries.err_too_long");
+        }
+        let end = start
+            .checked_add(SignedDuration::from_secs(secs))
+            .map_err(|_| "entries.err_duration")?;
+        return Ok((start, Some(end)));
+    }
+    if !form.end.is_empty() {
+        let date = if form.end_date.is_empty() {
+            &form.date
+        } else {
+            &form.end_date
+        };
+        let end = period::parse_local(date, &form.end, tz).map_err(|e| match e {
+            period::PeriodError::InvalidDate => "entries.err_end_date",
+            _ => "entries.err_end",
+        })?;
+        return Ok((start, Some(end)));
+    }
+    if form.running {
+        Ok((start, None))
+    } else {
+        Err("entries.err_end_missing")
+    }
+}
+
+/// The catalog key of a mistake the person can fix; `None` for the rest.
+fn error_key(e: &EntryError) -> Option<&'static str> {
+    Some(match e {
+        EntryError::EndBeforeStart => "entries.err_end_before_start",
+        EntryError::TooLong => "entries.err_too_long",
+        EntryError::AlreadyRunning => "entries.err_already_running",
+        EntryError::UnknownProject => "entries.err_project",
+        EntryError::UnknownTag => "entries.err_tag",
+        EntryError::DescriptionTooLong => "entries.err_description_long",
+        EntryError::StartInFuture => "entries.err_start_future",
+        EntryError::NotRunning => "timer.err_not_running",
+        EntryError::Break(BreakError::Outside) => "breaks.err_outside",
+        EntryError::Break(BreakError::Overlap) => "breaks.err_overlap",
+        EntryError::Break(BreakError::ExceedsEntry) => "breaks.err_exceeds",
+        EntryError::Break(BreakError::Invalid) => "breaks.err_invalid",
+        EntryError::NotFound | EntryError::Forbidden | EntryError::Db(_) => return None,
+    })
+}
+
+/// Turns a model error that is not the person's to fix into the page error.
+fn fatal(e: EntryError) -> ApiError {
+    match e {
+        EntryError::NotFound | EntryError::Forbidden => ApiError::NotFound,
+        other => ApiError::internal(other),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Loading
+// ---------------------------------------------------------------------------
+
+async fn load_org(core: &Core) -> ApiResult<Org> {
+    core.with_conn(|c| org::org(c)).await
+}
+
+/// The entry `id`, if the user may do `want` with it; else "not found".
+async fn load_entry(
+    core: &Core,
+    user: &CurrentUser,
+    org: &Org,
+    id: i64,
+    want: Want,
+) -> ApiResult<Entry> {
+    let entry = core
+        .with_conn(move |c| super::get(c, ORG_ID, id))
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    access::check(user, org, entry.user_id, want)?;
+    Ok(entry)
+}
+
+// ---------------------------------------------------------------------------
+// Today
+// ---------------------------------------------------------------------------
+
+async fn today(
+    State(core): State<Core>,
+    Extension(puffin): Extension<Puffin>,
+    user: CurrentUser,
+    jar: SignedCookieJar,
+) -> ApiResult<(SignedCookieJar, HtmlTemplate<TodayPage>)> {
+    let now = puffin.clock.now();
+    let uid = user.id;
+    let org = load_org(&core).await?;
+    let tz = period::tz_of(&org);
+    let today = period::local_date(now, &tz);
+    let week = period::iso_week(today);
+    let (from, to) = week_bounds(week, &tz);
+    let (views, run, pinned, all, member) = core
+        .with_conn(move |c| {
+            let member = org::ensure_member(c, uid)?;
+            let views = list_range(c, ORG_ID, uid, from, to, now)?;
+            let run = match running(c, ORG_ID, uid)? {
+                Some(e) => {
+                    let breaks = breaks::breaks_for(c, ORG_ID, e.id)?;
+                    let project = match e.project_id {
+                        Some(p) => projects::get(c, ORG_ID, p)?,
+                        None => None,
+                    };
+                    Some((e, breaks, project))
+                }
+                None => None,
+            };
+            let pinned = projects::pinned(c, ORG_ID, uid)?;
+            let all = projects::list(c, ORG_ID, false)?;
+            Ok((views, run, pinned, all, member))
+        })
+        .await?;
+    let lines = work_lines(&views, &tz);
+    let week_totals = summary::totals(
+        &lines,
+        &[],
+        member.weekly_target_min,
+        week.days()[0],
+        week.days()[6],
+        HOLIDAYS,
+    );
+    let day_totals = summary::totals(&lines, &[], None, today, today, HOLIDAYS);
+    let rows = views
+        .iter()
+        .filter(|v| period::local_date(v.entry.start, &tz) == today)
+        .map(|v| row_of(v, &tz))
+        .collect();
+    let running = run.map(|(e, breaks, project)| {
+        let (project, color) = project_label(project.as_ref());
+        RunningCard {
+            href: format!("/entries/{}", e.id),
+            project,
+            color,
+            description: e.description.clone(),
+            since: period::fmt_hm(e.start, &tz),
+            elapsed: period::fmt_hours(net_of(&e, &breaks, now)),
+            on_break: breaks.iter().any(Break::is_open),
+        }
+    });
+    let (ctx, jar) = PageCtx::build(
+        &core,
+        Some(&user),
+        &jar,
+        i18n::t("today.title"),
+        "today",
+        "",
+    )
+    .await;
+    Ok((
+        jar,
+        HtmlTemplate(TodayPage {
+            ctx,
+            date_label: day_label(today),
+            running,
+            pinned,
+            projects: choices(&all, None),
+            rows,
+            day_total: period::fmt_hours(worked_s(&day_totals)),
+            strip: strip_of(week, &week_totals),
+            add_href: format!("/entries/new?start={today}"),
+        }),
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// The week
+// ---------------------------------------------------------------------------
+
+async fn week_page(
+    State(core): State<Core>,
+    Extension(puffin): Extension<Puffin>,
+    user: CurrentUser,
+    jar: SignedCookieJar,
+    uri: Uri,
+) -> ApiResult<(SignedCookieJar, HtmlTemplate<WeekPage>)> {
+    let now = puffin.clock.now();
+    let uid = user.id;
+    let org = load_org(&core).await?;
+    let tz = period::tz_of(&org);
+    let this_week = period::iso_week(period::local_date(now, &tz));
+    let week = query_value(&uri, "week")
+        .and_then(|w| IsoWeek::parse(&w))
+        .unwrap_or(this_week);
+    let (from, to) = week_bounds(week, &tz);
+    let (views, member) = core
+        .with_conn(move |c| {
+            let member = org::ensure_member(c, uid)?;
+            Ok((list_range(c, ORG_ID, uid, from, to, now)?, member))
+        })
+        .await?;
+    let lines = work_lines(&views, &tz);
+    let days = week.days();
+    let week_totals = summary::totals(
+        &lines,
+        &[],
+        member.weekly_target_min,
+        days[0],
+        days[6],
+        HOLIDAYS,
+    );
+    let mut by_day: HashMap<civil::Date, Vec<EntryRow>> = HashMap::new();
+    for v in &views {
+        by_day
+            .entry(period::local_date(v.entry.start, &tz))
+            .or_default()
+            .push(row_of(v, &tz));
+    }
+    let groups = days
+        .iter()
+        .map(|&d| DayGroup {
+            label: day_label(d),
+            total: period::fmt_hours(worked_s(&summary::totals(
+                &lines,
+                &[],
+                None,
+                d,
+                d,
+                HOLIDAYS,
+            ))),
+            rows: by_day.remove(&d).unwrap_or_default(),
+            add_href: format!("/entries/new?start={d}"),
+            holiday: period::is_holiday(HOLIDAYS, d),
+        })
+        .collect();
+    let title = week_title(week);
+    let (ctx, jar) = PageCtx::build(&core, Some(&user), &jar, title.clone(), "entries", "").await;
+    Ok((
+        jar,
+        HtmlTemplate(WeekPage {
+            ctx,
+            title,
+            prev_href: week_href(week.prev()),
+            next_href: week_href(week.next()),
+            this_week_href: week_href(this_week),
+            is_this_week: week == this_week,
+            days: groups,
+            strip: strip_of(week, &week_totals),
+        }),
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// The entry form
+// ---------------------------------------------------------------------------
+
+fn form_of(e: &Entry, tz: &TimeZone) -> EntryForm {
+    let start = e.start.to_zoned(tz.clone());
+    let end = e.end.map(|t| t.to_zoned(tz.clone()));
+    EntryForm {
+        id: e.id,
+        date: start.date().to_string(),
+        start: start.strftime("%H:%M").to_string(),
+        end_date: end
+            .as_ref()
+            .map(|z| z.date().to_string())
+            .unwrap_or_default(),
+        end: end
+            .as_ref()
+            .map(|z| z.strftime("%H:%M").to_string())
+            .unwrap_or_default(),
+        duration: String::new(),
+        project_id: e.project_id,
+        description: e.description.clone(),
+        error: String::new(),
+        running: e.end.is_none(),
+    }
+}
+
+/// A new form, filled from `?start=YYYY-MM-DD` or `?start=YYYY-MM-DDTHH:MM`
+/// when given (anything else is ignored), else today.
+fn new_form(start: Option<String>, today: civil::Date) -> EntryForm {
+    let mut form = EntryForm {
+        id: 0,
+        date: today.to_string(),
+        start: String::new(),
+        end_date: String::new(),
+        end: String::new(),
+        duration: String::new(),
+        project_id: None,
+        description: String::new(),
+        error: String::new(),
+        running: false,
+    };
+    if let Some(s) = start {
+        let (date, time) = s.split_once('T').unwrap_or((s.as_str(), ""));
+        let utc = TimeZone::UTC;
+        if period::parse_local(date, "00:00", &utc).is_ok() {
+            form.date = date.to_string();
+            if period::parse_local(date, time, &utc).is_ok() {
+                form.start = time.to_string();
+            }
+        }
+    }
+    form
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn render_edit(
+    core: &Core,
+    user: &CurrentUser,
+    jar: &SignedCookieJar,
+    tz: &TimeZone,
+    now: Timestamp,
+    form: EntryForm,
+    entry: Option<&Entry>,
+    break_form: BreakForm,
+) -> ApiResult<(SignedCookieJar, HtmlTemplate<EditPage>)> {
+    let current_project = entry.and_then(|e| e.project_id);
+    let entry_id = entry.map(|e| e.id);
+    let (all, breaks) = core
+        .with_conn(move |c| {
+            let mut all = projects::list(c, ORG_ID, false)?;
+            // An archived project stays on the entry that has it.
+            if let Some(pid) = current_project
+                && !all.iter().any(|p| p.id == pid)
+                && let Some(p) = projects::get(c, ORG_ID, pid)?
+            {
+                all.push(p);
+            }
+            let breaks = match entry_id {
+                Some(id) => breaks::breaks_for(c, ORG_ID, id)?,
+                None => Vec::new(),
+            };
+            Ok((all, breaks))
+        })
+        .await?;
+    let info = entry.map(|e| EntryInfo {
+        source: source_label(e.source).to_string(),
+        review: review_of(e),
+        locked: e.locked && e.is_automatic(),
+        net: period::fmt_hours(net_of(e, &breaks, now)),
+        delete_action: format!("/entries/{}/delete", e.id),
+        breaks_action: format!("/entries/{}/breaks", e.id),
+    });
+    let break_rows = breaks
+        .iter()
+        .map(|b| BreakRow {
+            label: break_label(b, tz),
+            delete_action: format!("/entries/{}/breaks/{}/delete", b.entry_id, b.id),
+        })
+        .collect();
+    let title = match entry {
+        Some(_) => i18n::t("entries.edit_title"),
+        None => i18n::t("entries.add_title"),
+    };
+    let back_href = match entry {
+        Some(e) => week_href(period::iso_week(period::local_date(e.start, tz))),
+        None => "/entries".to_string(),
+    };
+    let (ctx, jar) = PageCtx::build(core, Some(user), jar, title, "entries", "").await;
+    let projects = choices(&all, form.project_id);
+    Ok((
+        jar,
+        HtmlTemplate(EditPage {
+            ctx,
+            title: title.to_string(),
+            back_href,
+            form,
+            projects,
+            info,
+            breaks: break_rows,
+            break_form,
+        }),
+    ))
+}
+
+fn break_label(b: &Break, tz: &TimeZone) -> String {
+    match (b.minutes, b.start, b.end) {
+        (Some(m), _, _) => i18n::tf("breaks.minutes_label", &[("minutes", &m.to_string())]),
+        (None, Some(s), Some(e)) => {
+            format!("{}\u{2013}{}", period::fmt_hm(s, tz), period::fmt_hm(e, tz))
+        }
+        (None, Some(s), None) => format!(
+            "{}\u{2013} ({})",
+            period::fmt_hm(s, tz),
+            i18n::t("breaks.open")
+        ),
+        _ => String::new(),
+    }
+}
+
+async fn new_page(
+    State(core): State<Core>,
+    Extension(puffin): Extension<Puffin>,
+    user: CurrentUser,
+    jar: SignedCookieJar,
+    uri: Uri,
+) -> ApiResult<impl IntoResponse> {
+    let now = puffin.clock.now();
+    let tz = period::tz_of(&load_org(&core).await?);
+    let form = new_form(query_value(&uri, "start"), period::local_date(now, &tz));
+    render_edit(
+        &core,
+        &user,
+        &jar,
+        &tz,
+        now,
+        form,
+        None,
+        BreakForm::default(),
+    )
+    .await
+}
+
+/// After a save: back to the week the entry is in.
+fn saved(jar: SignedCookieJar, key: &'static str, start: Timestamp, tz: &TimeZone) -> Response {
+    let jar = flash(jar, "success", i18n::t(key));
+    let week = period::iso_week(period::local_date(start, tz));
+    (jar, Redirect::to(&week_href(week))).into_response()
+}
+
+async fn create(
+    State(core): State<Core>,
+    Extension(puffin): Extension<Puffin>,
+    user: CurrentUser,
+    jar: SignedCookieJar,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let now = puffin.clock.now();
+    let tz = period::tz_of(&load_org(&core).await?);
+    let mut form = read_form(&body, new_form(None, period::local_date(now, &tz)));
+    let key = match form_times(&form, &tz) {
+        Err(key) => key,
+        Ok((start, end)) => {
+            let input = EntryInput {
+                project_id: form.project_id,
+                description: form.description.clone(),
+                start,
+                end,
+                tag_ids: Vec::new(),
+            };
+            let uid = user.id;
+            let added = core
+                .with_conn(move |c| {
+                    Ok(super::insert(
+                        c,
+                        now,
+                        Actor::User(uid),
+                        ORG_ID,
+                        uid,
+                        &input,
+                        Source::Manual,
+                    ))
+                })
+                .await?;
+            match added {
+                Ok(_) => return Ok(saved(jar, "entries.added", start, &tz)),
+                Err(e) => error_key(&e).ok_or_else(|| fatal(e))?,
+            }
+        }
+    };
+    form.error = i18n::t(key).to_string();
+    let page = render_edit(
+        &core,
+        &user,
+        &jar,
+        &tz,
+        now,
+        form,
+        None,
+        BreakForm::default(),
+    )
+    .await?;
+    Ok((StatusCode::UNPROCESSABLE_ENTITY, page).into_response())
+}
+
+async fn edit_page(
+    State(core): State<Core>,
+    Extension(puffin): Extension<Puffin>,
+    user: CurrentUser,
+    jar: SignedCookieJar,
+    Path(id): Path<i64>,
+) -> ApiResult<impl IntoResponse> {
+    let org = load_org(&core).await?;
+    let tz = period::tz_of(&org);
+    let entry = load_entry(&core, &user, &org, id, Want::View).await?;
+    let form = form_of(&entry, &tz);
+    render_edit(
+        &core,
+        &user,
+        &jar,
+        &tz,
+        puffin.clock.now(),
+        form,
+        Some(&entry),
+        BreakForm::default(),
+    )
+    .await
+}
+
+async fn save(
+    State(core): State<Core>,
+    Extension(puffin): Extension<Puffin>,
+    user: CurrentUser,
+    jar: SignedCookieJar,
+    Path(id): Path<i64>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let now = puffin.clock.now();
+    let org = load_org(&core).await?;
+    let tz = period::tz_of(&org);
+    let entry = load_entry(&core, &user, &org, id, Want::Edit).await?;
+    let mut form = read_form(&body, form_of(&entry, &tz));
+    let key = match form_times(&form, &tz).map(|times| keep_stored(&form, &entry, &tz, times)) {
+        Err(key) => key,
+        Ok((start, end)) => {
+            let project_id = form.project_id;
+            let description = form.description.clone();
+            let actor = Actor::User(user.id);
+            let result = core
+                .with_conn(move |c| {
+                    // The form has no tags (yet): the entry keeps its own.
+                    let input = EntryInput {
+                        project_id,
+                        description,
+                        start,
+                        end,
+                        tag_ids: tag_ids(c, id)?,
+                    };
+                    Ok(super::update(c, now, actor, ORG_ID, id, &input))
+                })
+                .await?;
+            match result {
+                Ok(()) => return Ok(saved(jar, "entries.saved", start, &tz)),
+                Err(e) => error_key(&e).ok_or_else(|| fatal(e))?,
+            }
+        }
+    };
+    form.error = i18n::t(key).to_string();
+    let page = render_edit(
+        &core,
+        &user,
+        &jar,
+        &tz,
+        now,
+        form,
+        Some(&entry),
+        BreakForm::default(),
+    )
+    .await?;
+    Ok((StatusCode::UNPROCESSABLE_ENTITY, page).into_response())
+}
+
+/// The times to save: a start or end the form shows unchanged keeps the
+/// stored time. A local time can name two moments (the hour repeated in
+/// autumn); the form shows only the clock time, so reading it back could
+/// move an untouched entry by an hour.
+fn keep_stored(
+    form: &EntryForm,
+    entry: &Entry,
+    tz: &TimeZone,
+    (start, end): (Timestamp, Option<Timestamp>),
+) -> (Timestamp, Option<Timestamp>) {
+    let shown = form_of(entry, tz);
+    let start = if form.date == shown.date && form.start == shown.start {
+        entry.start
+    } else {
+        start
+    };
+    let end_date = if form.end_date.is_empty() {
+        &form.date
+    } else {
+        &form.end_date
+    };
+    let end = if form.duration.is_empty()
+        && entry.end.is_some()
+        && form.end == shown.end
+        && *end_date == shown.end_date
+    {
+        entry.end
+    } else {
+        end
+    };
+    (start, end)
+}
+
+async fn delete_entry(
+    State(core): State<Core>,
+    Extension(puffin): Extension<Puffin>,
+    user: CurrentUser,
+    jar: SignedCookieJar,
+    Path(id): Path<i64>,
+) -> ApiResult<Response> {
+    let now = puffin.clock.now();
+    let org = load_org(&core).await?;
+    let tz = period::tz_of(&org);
+    let entry = load_entry(&core, &user, &org, id, Want::Edit).await?;
+    let actor = Actor::User(user.id);
+    core.with_conn(move |c| Ok(super::delete(c, now, actor, ORG_ID, id)))
+        .await?
+        .map_err(fatal)?;
+    Ok(saved(jar, "entries.deleted", entry.start, &tz))
+}
+
+// ---------------------------------------------------------------------------
+// Breaks
+// ---------------------------------------------------------------------------
+
+/// A clock time of a break on the entry's day; a time before the entry's
+/// start on an entry that runs past midnight is the next day's.
+fn break_time(time: &str, entry: &Entry, tz: &TimeZone) -> Option<Timestamp> {
+    let day = period::local_date(entry.start, tz);
+    let t = period::parse_local(&day.to_string(), time, tz).ok()?;
+    let spans_days = entry
+        .end
+        .is_some_and(|end| period::local_date(end, tz) > day);
+    if t < entry.start && spans_days {
+        let next = day.tomorrow().ok()?;
+        return period::parse_local(&next.to_string(), time, tz).ok();
+    }
+    Some(t)
+}
+
+fn read_break(
+    body: &[u8],
+    entry: &Entry,
+    tz: &TimeZone,
+) -> (BreakForm, Result<BreakSpan, &'static str>) {
+    let field = |key: &str| form_value(body, key).unwrap_or_default().trim().to_string();
+    let form = BreakForm {
+        start: field("start"),
+        end: field("end"),
+        minutes: field("minutes"),
+        error: String::new(),
+    };
+    let span = if !form.minutes.is_empty() {
+        match form.minutes.parse::<i64>() {
+            Ok(m) if (1..=MAX_ENTRY_SECONDS / 60).contains(&m) => Ok(BreakSpan::Minutes(m)),
+            _ => Err("breaks.err_minutes"),
+        }
+    } else if !form.start.is_empty() || !form.end.is_empty() {
+        match (
+            break_time(&form.start, entry, tz),
+            break_time(&form.end, entry, tz),
+        ) {
+            (Some(a), Some(b)) => Ok(BreakSpan::Range(a, b)),
+            _ => Err("breaks.err_time"),
+        }
+    } else {
+        Err("breaks.err_empty")
+    };
+    (form, span)
+}
+
+async fn add_break(
+    State(core): State<Core>,
+    Extension(puffin): Extension<Puffin>,
+    user: CurrentUser,
+    jar: SignedCookieJar,
+    Path(id): Path<i64>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let now = puffin.clock.now();
+    let org = load_org(&core).await?;
+    let tz = period::tz_of(&org);
+    let entry = load_entry(&core, &user, &org, id, Want::Edit).await?;
+    let (mut break_form, span) = read_break(&body, &entry, &tz);
+    let key = match span {
+        Err(key) => key,
+        Ok(span) => {
+            let actor = Actor::User(user.id);
+            let added = core
+                .with_conn(move |c| Ok(breaks::add_break(c, now, actor, ORG_ID, id, span)))
+                .await?;
+            match added {
+                Ok(_) => {
+                    let jar = flash(jar, "success", i18n::t("breaks.added"));
+                    return Ok((jar, Redirect::to(&format!("/entries/{id}"))).into_response());
+                }
+                Err(e) => error_key(&e).ok_or_else(|| fatal(e))?,
+            }
+        }
+    };
+    break_form.error = i18n::t(key).to_string();
+    let form = form_of(&entry, &tz);
+    let page = render_edit(&core, &user, &jar, &tz, now, form, Some(&entry), break_form).await?;
+    Ok((StatusCode::UNPROCESSABLE_ENTITY, page).into_response())
+}
+
+async fn delete_break(
+    State(core): State<Core>,
+    Extension(puffin): Extension<Puffin>,
+    user: CurrentUser,
+    jar: SignedCookieJar,
+    Path((id, bid)): Path<(i64, i64)>,
+) -> ApiResult<Response> {
+    let now = puffin.clock.now();
+    let org = load_org(&core).await?;
+    load_entry(&core, &user, &org, id, Want::Edit).await?;
+    let actor = Actor::User(user.id);
+    core.with_conn(move |c| Ok(breaks::delete_break(c, now, actor, ORG_ID, id, bid)))
+        .await?
+        .map_err(fatal)?;
+    let jar = flash(jar, "success", i18n::t("breaks.deleted"));
+    Ok((jar, Redirect::to(&format!("/entries/{id}"))).into_response())
+}
+
+// ---------------------------------------------------------------------------
+// The timer buttons
+// ---------------------------------------------------------------------------
+
+/// Back to Today, with the outcome as a message.
+fn to_today(jar: SignedCookieJar, kind: &str, key: &'static str) -> Response {
+    (flash(jar, kind, i18n::t(key)), Redirect::to("/")).into_response()
+}
+
+fn timer_failed(jar: SignedCookieJar, e: EntryError) -> ApiResult<Response> {
+    match error_key(&e) {
+        Some(key) => Ok(to_today(jar, "error", key)),
+        None => Err(fatal(e)),
+    }
+}
+
+async fn timer_start(
+    State(core): State<Core>,
+    Extension(puffin): Extension<Puffin>,
+    user: CurrentUser,
+    jar: SignedCookieJar,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let now = puffin.clock.now();
+    let project_id = project_field(&body);
+    let description = form_value(&body, "description").unwrap_or_default();
+    let uid = user.id;
+    let started = core
+        .with_conn(move |c| {
+            Ok(timer::start_timer(
+                c,
+                now,
+                Actor::User(uid),
+                ORG_ID,
+                uid,
+                project_id,
+                &description,
+            ))
+        })
+        .await?;
+    match started {
+        Ok(_) => Ok(Redirect::to("/").into_response()),
+        Err(e) => timer_failed(jar, e),
+    }
+}
+
+async fn timer_stop(
+    State(core): State<Core>,
+    Extension(puffin): Extension<Puffin>,
+    user: CurrentUser,
+    jar: SignedCookieJar,
+) -> ApiResult<Response> {
+    let now = puffin.clock.now();
+    let uid = user.id;
+    let stopped = core
+        .with_conn(move |c| Ok(timer::stop_timer(c, now, Actor::User(uid), ORG_ID, uid)))
+        .await?;
+    match stopped {
+        Ok(Some(_)) => Ok(to_today(jar, "success", "timer.stopped")),
+        Ok(None) => Ok(Redirect::to("/").into_response()),
+        Err(e) => timer_failed(jar, e),
+    }
+}
+
+async fn timer_break(
+    State(core): State<Core>,
+    Extension(puffin): Extension<Puffin>,
+    user: CurrentUser,
+    jar: SignedCookieJar,
+) -> ApiResult<Response> {
+    let now = puffin.clock.now();
+    let uid = user.id;
+    let toggled = core
+        .with_conn(move |c| {
+            let actor = Actor::User(uid);
+            let Some(e) = running(c, ORG_ID, uid)? else {
+                return Ok(Err(EntryError::NotRunning));
+            };
+            let open = breaks::breaks_for(c, ORG_ID, e.id)?
+                .iter()
+                .any(Break::is_open);
+            Ok(if open {
+                breaks::end_break(c, now, actor, ORG_ID, e.id).map(|_| ())
+            } else {
+                breaks::start_break(c, now, actor, ORG_ID, e.id).map(|_| ())
+            })
+        })
+        .await?;
+    match toggled {
+        Ok(()) => Ok(Redirect::to("/").into_response()),
+        Err(e) => timer_failed(jar, e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn durations() {
+        assert_eq!(parse_duration("7:30"), Some(7 * 3600 + 1800));
+        assert_eq!(parse_duration("0:45"), Some(45 * 60));
+        assert_eq!(parse_duration("7,5"), Some(7 * 3600 + 1800));
+        assert_eq!(parse_duration("7.25"), Some(7 * 3600 + 900));
+        assert_eq!(parse_duration("8"), Some(8 * 3600));
+        assert_eq!(parse_duration(" 1:05 "), Some(3900));
+        for bad in [
+            "", ":", "7:", ":30", "7:5", "7:60", "7,", "7,123", "-1", "1e3", "x", "1:30:00",
+            "9999", "7 30", "٣",
+        ] {
+            assert_eq!(parse_duration(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn new_form_reads_start_strictly() {
+        let today = civil::date(2026, 12, 11);
+        let f = new_form(Some("2026-12-07T08:30".into()), today);
+        assert_eq!((f.date.as_str(), f.start.as_str()), ("2026-12-07", "08:30"));
+        let f = new_form(Some("2026-12-07".into()), today);
+        assert_eq!((f.date.as_str(), f.start.as_str()), ("2026-12-07", ""));
+        for bad in ["2026-13-01", "x", "07.12.2026", ""] {
+            let f = new_form(Some(bad.into()), today);
+            assert_eq!(
+                (f.date.as_str(), f.start.as_str()),
+                ("2026-12-11", ""),
+                "{bad}"
+            );
+        }
+        // A bad time keeps the date and leaves the time empty.
+        let f = new_form(Some("2026-12-07T25:00".into()), today);
+        assert_eq!((f.date.as_str(), f.start.as_str()), ("2026-12-07", ""));
+    }
+}

@@ -113,8 +113,8 @@ pub static KIT: KitConfig = KitConfig {
         favicon: "/static/favicon.svg",
         apple_touch_icon: "/static/apple-touch-icon.png",
         manifest: "/static/site.webmanifest",
-        // Pages that later tasks add (entries, review, zones, timesheet,
-        // calendar, reports) join this list with their pages.
+        // Pages that later tasks add (review, zones, timesheet, calendar,
+        // reports) join this list with their pages.
         nav: &[
             NavItem {
                 id: "today",
@@ -122,6 +122,13 @@ pub static KIT: KitConfig = KitConfig {
                 label: "today.title",
                 short_label: "today.title",
                 icon: "clock",
+            },
+            NavItem {
+                id: "entries",
+                href: "/entries",
+                label: "entries.title",
+                short_label: "entries.short",
+                icon: "calendar",
             },
             NavItem {
                 id: "settings",
