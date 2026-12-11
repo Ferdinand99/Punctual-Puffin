@@ -13,7 +13,7 @@ use punctual_puffin::audit::{Actor, Subject, for_subject};
 use punctual_puffin::clock::{Clock, ManualClock};
 use punctual_puffin::db::Source;
 use punctual_puffin::entries::timer::{StopReason, start_timer, stop_timer};
-use punctual_puffin::entries::{self, EntryInput};
+use punctual_puffin::entries::{self, EntryInput, breaks};
 use punctual_puffin::zones::machine::{ACT_WINDOW, Derived, Kind, LOOKBACK, derive_window};
 use punctual_puffin::zones::reconcile::{self, Report};
 use punctual_puffin::zones::ticker::{self, TickReport};
@@ -1857,11 +1857,12 @@ async fn timer_stopped_inside_the_dwell_keeps_the_office_day() {
         }
         ev(&app, &zone, Kind::Leave, thu("16:00")).await;
         tick(&app, &clock, thu("16:30")).await;
-        // The office day is there from where the timer ended, marked.
+        // The office day is there from where the timer ended; both are
+        // marked.
         assert_eq!(
             spans(&app, alice).await,
             vec![
-                ok(thu("07:00"), Some(thu("08:01"))),
+                review(thu("07:00"), Some(thu("08:01")), "possible_duplicate"),
                 review(thu("08:01"), Some(thu("16:00")), "possible_duplicate"),
             ],
             "late enter: {late_enter}"
@@ -1962,18 +1963,23 @@ async fn locked_running_zone_entry_is_closed_at_its_deadline() {
     ev(&app, &zone, Kind::Enter, thu("08:00")).await;
     tick(&app, &clock, thu("08:03")).await;
     let id = rows(&app, alice).await[0].id;
-    // "I came at 07:55": the start is the person's now, and the entry runs.
-    edit(&app, alice, id, thu("09:00"), |i| i.start = thu("07:55")).await;
+    // A pause taken by the person hands the running entry over to them.
+    db(&app, move |c| {
+        breaks::start_break(c, thu("09:00"), Actor::User(alice), 1, id).unwrap();
+        breaks::end_break(c, thu("09:15"), Actor::User(alice), 1, id).unwrap();
+        Ok(())
+    })
+    .await;
     assert!(rows(&app, alice).await[0].locked);
     ev(&app, &zone, Kind::Leave, thu("16:00")).await;
     tick(&app, &clock, thu("16:15")).await;
     // The leave contradicts the running entry: asked, not changed.
     assert_eq!(
         spans(&app, alice).await,
-        vec![review(thu("07:55"), None, "late_event")]
+        vec![review(thu("08:00"), None, "late_event")]
     );
     // At its deadline (12 hours from its start) it is closed.
-    assert_eq!(tick(&app, &clock, thu("19:50")).await.timers_closed, 0);
+    assert_eq!(tick(&app, &clock, thu("19:55")).await.timers_closed, 0);
     assert_eq!(tick(&app, &clock, thu("20:00")).await.timers_closed, 1);
     // Friday is recorded; on Saturday nothing runs (52 hours on).
     ev(&app, &zone, Kind::Enter, fri("08:00")).await;
@@ -1982,7 +1988,7 @@ async fn locked_running_zone_entry_is_closed_at_its_deadline() {
     let got = spans(&app, alice).await;
     assert_eq!(
         got[0],
-        review(thu("07:55"), Some(thu("19:55")), "late_event")
+        review(thu("08:00"), Some(thu("20:00")), "late_event")
     );
     assert_eq!(
         got[1],
@@ -2031,16 +2037,17 @@ async fn switching_a_zone_back_on_keeps_the_entry_closed_at_deactivation() {
     };
     set_zone(&app, alice, zone.id, thu("10:00"), input(false)).await;
     set_zone(&app, alice, zone.id, thu("14:00"), input(true)).await;
-    for now in ["14:01", "21:00"] {
-        assert_eq!(
-            tick(&app, &clock, thu(now)).await.entries,
-            NOTHING,
-            "at {now}"
-        );
-    }
+    // The entry closed at 10:00 stays closed; the stay that goes on is
+    // recorded from 14:00, marked.
+    assert_eq!(tick(&app, &clock, thu("14:01")).await.entries.created, 1);
+    tick(&app, &clock, thu("21:00")).await;
+    assert_eq!(tick(&app, &clock, thu("21:01")).await.entries, NOTHING);
     assert_eq!(
         spans(&app, alice).await,
-        vec![review(thu("08:00"), Some(thu("10:00")), "auto_closed")]
+        vec![
+            review(thu("08:00"), Some(thu("10:00")), "auto_closed"),
+            review(thu("14:00"), Some(thu("20:00")), "late_event"),
+        ]
     );
 }
 
@@ -2208,4 +2215,301 @@ async fn phase_gap_in_a_long_stay_is_marked_where_it_is() {
         review(thu("19:00"), Some(thu("20:00")), "possible_duplicate")
     );
     assert_eq!(tick(&app, &clock, thu("20:10")).await.entries, NOTHING);
+}
+
+// Fix round 2: the re-review's probes and rulings.
+
+/// A local time on day `d` (`YYYY-MM-DD`).
+fn on(d: &str, hm: &str) -> Timestamp {
+    local(&format!("{d}T{hm}"))
+}
+
+/// A timer of `user` on `project` from `from`, stopped at `to`.
+async fn timer(app: &App, user: i64, project: i64, from: Timestamp, to: Option<Timestamp>) {
+    db(app, move |c| {
+        start_timer(c, from, Actor::User(user), 1, user, Some(project), "").unwrap();
+        if let Some(to) = to {
+            stop_timer(c, to, Actor::User(user), 1, user, StopReason::Person).unwrap();
+        }
+        Ok(())
+    })
+    .await;
+}
+
+async fn set_archived(app: &App, project: i64, at: Timestamp, archived: bool) {
+    db(app, move |c| {
+        punctual_puffin::projects::set_archived(c, at, Actor::System, 1, project, archived)
+            .unwrap();
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn late_stay_with_a_timer_at_its_tail_keeps_its_uncovered_hours() {
+    let (app, clock) = app().await;
+    let alice = add_user(&app, "alice", "editor").await;
+    let office = project(&app, "Praksis").await;
+    let kurs = project(&app, "Kurs").await;
+    let zone = work_zone(&app, alice, office).await;
+    timer(&app, alice, kurs, thu("15:00"), Some(thu("17:00"))).await;
+    late(&app, &zone, Kind::Enter, thu("08:00"), thu("17:30")).await;
+    late(&app, &zone, Kind::Leave, thu("16:00"), thu("17:30")).await;
+    let report = tick(&app, &clock, thu("17:31")).await;
+    assert_eq!(
+        report.entries,
+        Report {
+            created: 1,
+            updated: 0,
+            flagged: 1
+        }
+    );
+    assert_eq!(
+        spans(&app, alice).await,
+        vec![
+            review(thu("08:00"), Some(thu("15:00")), "possible_duplicate"),
+            review(thu("15:00"), Some(thu("17:00")), "possible_duplicate"),
+        ]
+    );
+    assert_eq!(tick(&app, &clock, thu("18:31")).await.entries, NOTHING);
+}
+
+#[tokio::test]
+async fn late_stay_with_a_timer_in_the_middle_keeps_the_morning() {
+    let (app, clock) = app().await;
+    let alice = add_user(&app, "alice", "editor").await;
+    let office = project(&app, "Praksis").await;
+    let kurs = project(&app, "Kurs").await;
+    let zone = work_zone(&app, alice, office).await;
+    timer(&app, alice, kurs, thu("12:00"), Some(thu("12:30"))).await;
+    // A 30-second visit to the zone's area between two other entries is no
+    // piece of its own.
+    timer(&app, alice, kurs, thu("12:30:30"), Some(thu("13:00"))).await;
+    late(&app, &zone, Kind::Enter, thu("08:00"), thu("16:30")).await;
+    late(&app, &zone, Kind::Leave, thu("16:00"), thu("16:30")).await;
+    tick(&app, &clock, thu("16:31")).await;
+    assert_eq!(
+        spans(&app, alice).await,
+        vec![
+            review(thu("08:00"), Some(thu("12:00")), "possible_duplicate"),
+            review(thu("12:00"), Some(thu("12:30")), "possible_duplicate"),
+            review(thu("12:30:30"), Some(thu("13:00")), "possible_duplicate"),
+            review(thu("13:00"), Some(thu("16:00")), "possible_duplicate"),
+        ]
+    );
+    assert_eq!(tick(&app, &clock, thu("17:31")).await.entries, NOTHING);
+    // A leave even later in the day shortens only the last piece.
+    late(&app, &zone, Kind::Leave, thu("14:00"), thu("18:00")).await;
+    late(&app, &zone, Kind::Enter, thu("15:00"), thu("18:00")).await;
+    tick(&app, &clock, thu("18:01")).await;
+    let got = spans(&app, alice).await;
+    assert_eq!(
+        got[3],
+        review(thu("13:00"), Some(thu("14:00")), "possible_duplicate")
+    );
+}
+
+#[tokio::test]
+async fn refusal_behind_an_entry_that_needs_a_look_is_recorded() {
+    let (app, clock) = app().await;
+    let alice = add_user(&app, "alice", "editor").await;
+    let office = project(&app, "Praksis").await;
+    let home = project(&app, "Hjemmearbeid").await;
+    let zone = work_zone(&app, alice, office).await;
+    timer(&app, alice, home, thu("07:00"), None).await;
+    tick(&app, &clock, thu("19:05")).await;
+    late(&app, &zone, Kind::Enter, thu("08:00"), thu("20:00")).await;
+    late(&app, &zone, Kind::Leave, thu("16:00"), thu("20:00")).await;
+    tick(&app, &clock, thu("20:01")).await;
+    // The timer keeps its first reason; the refused stay is on record.
+    assert_eq!(
+        spans(&app, alice).await,
+        vec![review(thu("07:00"), Some(thu("19:00")), "auto_closed")]
+    );
+    assert_eq!(app.count("SELECT COUNT(*) FROM zone_refusals").await, 1);
+}
+
+#[tokio::test]
+async fn deleted_stay_does_not_come_back_when_its_start_moves() {
+    let (app, clock) = app().await;
+    let alice = add_user(&app, "alice", "editor").await;
+    let office = project(&app, "Praksis").await;
+    let zone = work_zone(&app, alice, office).await;
+    ev(&app, &zone, Kind::Enter, thu("08:00")).await;
+    ev(&app, &zone, Kind::Leave, thu("16:00")).await;
+    tick(&app, &clock, thu("16:15")).await;
+    let id = rows(&app, alice).await[0].id;
+    db(&app, move |c| {
+        entries::delete(c, thu("17:00"), Actor::User(alice), 1, id).unwrap();
+        Ok(())
+    })
+    .await;
+    // An earlier visit comes in late: the stay now starts at 07:30.
+    late(&app, &zone, Kind::Enter, thu("07:30"), thu("18:00")).await;
+    late(&app, &zone, Kind::Leave, thu("07:55"), thu("18:00")).await;
+    assert_eq!(tick(&app, &clock, thu("18:01")).await.entries, NOTHING);
+    assert!(rows(&app, alice).await.is_empty());
+}
+
+async fn home_week(app: &App, zone: &Zone) {
+    for d in ["2026-12-07", "2026-12-08", "2026-12-09"] {
+        ev(app, zone, Kind::Enter, on(d, "17:00")).await;
+        ev(app, zone, Kind::Leave, on(d, "23:00")).await;
+    }
+}
+
+#[tokio::test]
+async fn unarchiving_the_project_does_not_backfill_the_week() {
+    let (app, clock) = app().await;
+    let alice = add_user(&app, "alice", "editor").await;
+    let hjem = project(&app, "Hjemmearbeid").await;
+    let zone = zone_with(
+        &app,
+        alice,
+        ZoneInput {
+            project_id: Some(hjem),
+            ..ZoneInput::new("Hjemme")
+        },
+    )
+    .await;
+    set_archived(&app, hjem, on("2026-12-07", "09:00"), true).await;
+    home_week(&app, &zone).await;
+    tick(&app, &clock, thu("08:00")).await;
+    set_archived(&app, hjem, thu("10:00"), false).await;
+    assert_eq!(get(&app, zone.id).await.unwrap().active_since, thu("10:00"));
+    tick(&app, &clock, thu("10:01")).await;
+    assert!(rows(&app, alice).await.is_empty());
+}
+
+#[tokio::test]
+async fn unarchiving_keeps_the_entry_closed_at_archiving() {
+    let (app, clock) = app().await;
+    let alice = add_user(&app, "alice", "editor").await;
+    let office = project(&app, "Praksis").await;
+    let zone = work_zone(&app, alice, office).await;
+    ev(&app, &zone, Kind::Enter, thu("08:00")).await;
+    tick(&app, &clock, thu("08:03")).await;
+    set_archived(&app, office, thu("10:00"), true).await;
+    tick(&app, &clock, thu("10:00:30")).await;
+    set_archived(&app, office, thu("14:00"), false).await;
+    tick(&app, &clock, thu("14:01")).await;
+    ev(&app, &zone, Kind::Leave, thu("17:00")).await;
+    tick(&app, &clock, thu("21:00")).await;
+    // Closed at archiving and never reopened; the stay that went on is
+    // recorded from the unarchiving, marked.
+    assert_eq!(
+        spans(&app, alice).await,
+        vec![
+            review(thu("08:00"), Some(thu("10:00:30")), "auto_closed"),
+            review(thu("14:00"), Some(thu("17:00")), "late_event"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn moving_from_an_archived_project_does_not_backfill() {
+    let (app, clock) = app().await;
+    let alice = add_user(&app, "alice", "editor").await;
+    let old = project(&app, "Gammel").await;
+    let new = project(&app, "Ny").await;
+    let zone = zone_with(
+        &app,
+        alice,
+        ZoneInput {
+            project_id: Some(old),
+            ..ZoneInput::new("Hjemme")
+        },
+    )
+    .await;
+    set_archived(&app, old, on("2026-12-07", "09:00"), true).await;
+    home_week(&app, &zone).await;
+    tick(&app, &clock, thu("08:00")).await;
+    let input = ZoneInput {
+        project_id: Some(new),
+        ..ZoneInput::new("Hjemme")
+    };
+    set_zone(&app, alice, zone.id, thu("10:00"), input).await;
+    tick(&app, &clock, thu("10:01")).await;
+    assert!(rows(&app, alice).await.is_empty());
+}
+
+#[tokio::test]
+async fn stay_going_on_after_a_relink_is_recorded_from_the_link() {
+    let (app, clock) = app().await;
+    let alice = add_user(&app, "alice", "editor").await;
+    let office = project(&app, "Praksis").await;
+    let zone = work_zone(&app, alice, office).await;
+    ev(&app, &zone, Kind::Enter, thu("08:00")).await;
+    tick(&app, &clock, thu("08:03")).await;
+    set_zone(
+        &app,
+        alice,
+        zone.id,
+        thu("10:00"),
+        ZoneInput::new("Workplace"),
+    )
+    .await;
+    tick(&app, &clock, thu("10:01")).await;
+    let linked = ZoneInput {
+        project_id: Some(office),
+        ..ZoneInput::new("Workplace")
+    };
+    set_zone(&app, alice, zone.id, thu("14:00"), linked).await;
+    for now in ["14:01", "15:00", "16:00"] {
+        tick(&app, &clock, thu(now)).await;
+    }
+    ev(&app, &zone, Kind::Leave, thu("17:00")).await;
+    tick(&app, &clock, thu("17:15")).await;
+    tick(&app, &clock, thu("21:00")).await;
+    assert_eq!(
+        spans(&app, alice).await,
+        vec![
+            review(thu("08:00"), Some(thu("10:00")), "auto_closed"),
+            review(thu("14:00"), Some(thu("17:00")), "late_event"),
+        ]
+    );
+    assert_eq!(tick(&app, &clock, thu("21:01")).await.entries, NOTHING);
+}
+
+#[tokio::test]
+async fn start_edit_of_a_running_zone_entry_keeps_the_zone_end() {
+    let (app, clock) = app().await;
+    let alice = add_user(&app, "alice", "editor").await;
+    let office = project(&app, "Praksis").await;
+    let zone = work_zone(&app, alice, office).await;
+    ev(&app, &zone, Kind::Enter, thu("08:00")).await;
+    tick(&app, &clock, thu("08:03")).await;
+    let id = rows(&app, alice).await[0].id;
+    edit(&app, alice, id, thu("09:00"), |i| i.start = thu("07:45")).await;
+    assert!(!rows(&app, alice).await[0].locked);
+    ev(&app, &zone, Kind::Leave, thu("16:00")).await;
+    for now in ["16:01", "16:15", "22:00"] {
+        tick(&app, &clock, thu(now)).await;
+    }
+    assert_eq!(
+        spans(&app, alice).await,
+        vec![ok(thu("07:45"), Some(thu("16:00")))]
+    );
+    // Once closed, a new start is the person's.
+    edit(&app, alice, id, thu("22:10"), |i| i.start = thu("07:50")).await;
+    assert!(rows(&app, alice).await[0].locked);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_of_wakes_does_not_starve_the_full_tick() {
+    let (app, clock) = app().await;
+    let carol = add_user(&app, "carol", "editor").await;
+    let office = project(&app, "Praksis").await;
+    timer(&app, carol, office, thu("06:00"), None).await;
+    let handle = ticker::spawn_every(app.puffin.clone(), std::time::Duration::from_millis(500));
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // The timer is now past its 12 hours; wakes come every 100 ms.
+    clock.set(thu("19:00"));
+    for _ in 0..25 {
+        app.puffin.zone_wake.notify_one();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let open = rows(&app, carol).await[0].end.is_none();
+    handle.abort();
+    assert!(!open, "the wakes held up the full tick");
 }

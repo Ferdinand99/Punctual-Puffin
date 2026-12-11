@@ -141,6 +141,7 @@ CREATE TABLE time_entries (
     locked INTEGER NOT NULL DEFAULT 0,
     zone_id INTEGER REFERENCES zones(id) ON DELETE SET NULL,
     -- A zone entry: the start of the stay it was made from (never edited).
+    -- A stay that other entries cut into has one entry per uncovered piece.
     zone_start_at TEXT,
     billable INTEGER NOT NULL DEFAULT 0,
     billable_rate_cents INTEGER,
@@ -156,7 +157,7 @@ CREATE UNIQUE INDEX entries_one_running ON time_entries(user_id) WHERE end_at IS
 CREATE INDEX entries_user_start ON time_entries(user_id, start_at);
 CREATE INDEX entries_project ON time_entries(project_id);
 CREATE INDEX entries_zone ON time_entries(zone_id);
-CREATE UNIQUE INDEX entries_zone_start ON time_entries(zone_id, zone_start_at)
+CREATE INDEX entries_zone_start ON time_entries(zone_id, zone_start_at)
     WHERE zone_start_at IS NOT NULL;
 CREATE UNIQUE INDEX entries_external ON time_entries(org_id, external_source, external_id)
     WHERE external_id IS NOT NULL;
@@ -234,8 +235,8 @@ CREATE INDEX zone_events_zone_at ON zone_events(zone_id, occurred_at);
 CREATE INDEX zone_events_user ON zone_events(user_id);
 CREATE INDEX zone_events_occurred ON zone_events(occurred_at);
 
--- Stays of a zone that overlapped the person's other entries so fully that
--- no zone entry was made: the other entries were flagged once.
+-- Stays of a zone that the person's other entries covered so fully that no
+-- zone entry was made (the other entries were flagged once).
 CREATE TABLE zone_refusals (
     zone_id INTEGER NOT NULL REFERENCES zones(id) ON DELETE CASCADE,
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -245,11 +246,13 @@ CREATE TABLE zone_refusals (
 );
 CREATE INDEX zone_refusals_user ON zone_refusals(user_id);
 
--- Stays whose zone entry was deleted: never made again.
+-- Stays whose zone entry was deleted, from the stay's start to the end of
+-- what was deleted: no stay of the zone that overlaps one is made again.
 CREATE TABLE zone_tombstones (
     zone_id INTEGER NOT NULL REFERENCES zones(id) ON DELETE CASCADE,
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     zone_start_at TEXT NOT NULL,
+    zone_end_at TEXT NOT NULL,
     created_at TEXT NOT NULL,
     PRIMARY KEY (zone_id, zone_start_at)
 );

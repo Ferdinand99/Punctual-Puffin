@@ -1877,7 +1877,8 @@ async fn an_entry_ending_after_today_stays_editable() {
     let e = entry(&app, id).await.unwrap();
     assert_eq!(e.description, "Planned");
     assert_eq!(e.end, Some(at("2026-12-14T15:00:00Z")));
-    assert!(e.locked);
+    // Only a new start or end hands an automatic entry over to the person.
+    assert!(!e.locked);
     // A new end after today is still refused.
     let res = alice
         .post(

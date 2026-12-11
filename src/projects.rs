@@ -300,6 +300,14 @@ pub fn set_archived(
             "UPDATE projects SET archived = ?2 WHERE id = ?1",
             params![id, archived],
         )?;
+        if !archived {
+            // Its zones make entries again from now on, not from the stays
+            // they only logged while it was archived.
+            conn.execute(
+                "UPDATE zones SET active_since = ?3 WHERE project_id = ?1 AND org_id = ?2",
+                params![id, org_id, crate::db::ts(now)],
+            )?;
+        }
         let after = Project {
             archived,
             ..before.clone()

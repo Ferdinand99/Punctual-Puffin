@@ -471,9 +471,9 @@ pub fn insert(
 }
 
 /// Changes an entry's project, description, times and tags. A person who
-/// changes the start or end of an automatic entry (zone, workout, import)
-/// takes it over: it is locked, so automation never changes its times again.
-/// The breaks must still fit.
+/// sets the end of an automatic entry (zone, workout, import), or moves the
+/// start or end of a closed one, takes it over: it is locked, so automation
+/// never changes its times again. The breaks must still fit.
 /// Saving what is already there changes nothing and writes no audit row.
 pub fn update(
     conn: &Connection,
@@ -520,11 +520,14 @@ pub fn update(
             input.end.unwrap_or(now),
             &breaks::breaks_for(conn, org_id, id)?,
         )?;
-        // A person who moves an automatic entry's start or end takes it over;
-        // a new description, project or tags leave the times to automation.
-        let times_changed = before.start != input.start || before.end != input.end;
+        // A person who sets an automatic entry's end, or moves the start or
+        // end of a closed one, takes it over. A new start of a running entry
+        // leaves its end to automation, and so do a new description, project
+        // or tags.
+        let takes_over =
+            before.end != input.end || (before.end.is_some() && before.start != input.start);
         let locked =
-            before.locked || (actor.user_id().is_some() && before.is_automatic() && times_changed);
+            before.locked || (actor.user_id().is_some() && before.is_automatic() && takes_over);
         conn.execute(
             "UPDATE time_entries
                 SET project_id = ?2, description = ?3, start_at = ?4, end_at = ?5,
@@ -573,12 +576,17 @@ pub fn delete(
         let tags = tag_ids(conn, id)?;
         let mut snap = snapshot(&before, &tags);
         snap["breaks"] = breaks::snapshot_all(&breaks::breaks_for(conn, org_id, id)?);
-        // A zone entry's stay is never made into an entry again.
+        // A zone entry's stay is never made into an entry again: the
+        // tombstone covers the stay from its start to the entry's end (now
+        // for a running one), widened when more of the stay is deleted.
         conn.execute(
-            "INSERT OR IGNORE INTO zone_tombstones (zone_id, user_id, zone_start_at, created_at)
-             SELECT zone_id, user_id, zone_start_at, ?3 FROM time_entries
+            "INSERT INTO zone_tombstones (zone_id, user_id, zone_start_at, zone_end_at, created_at)
+             SELECT zone_id, user_id, zone_start_at, COALESCE(end_at, ?3), ?3
+               FROM time_entries
               WHERE id = ?1 AND org_id = ?2
-                AND zone_id IS NOT NULL AND zone_start_at IS NOT NULL",
+                AND zone_id IS NOT NULL AND zone_start_at IS NOT NULL
+             ON CONFLICT (zone_id, zone_start_at)
+                DO UPDATE SET zone_end_at = MAX(zone_end_at, excluded.zone_end_at)",
             params![id, org_id, ts(now)],
         )?;
         conn.execute(

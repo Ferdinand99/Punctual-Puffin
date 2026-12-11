@@ -321,9 +321,9 @@ pub fn update(
     crate::db::write(conn, || {
         let before = get(conn, id)?.ok_or(ZoneError::NotFound)?;
         let (name, tags) = validate(conn, input)?;
-        // Switched on, or linked to a project: entries start from now.
+        // Switched on, or linked to a (new) project: entries start from now.
         let starts = (!before.active && input.active)
-            || (before.project_id.is_none() && input.project_id.is_some());
+            || (input.project_id.is_some() && input.project_id != before.project_id);
         let active_since = if starts { at } else { before.active_since };
         conn.execute(
             "UPDATE zones

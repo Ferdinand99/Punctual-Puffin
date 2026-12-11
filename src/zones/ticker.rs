@@ -1,7 +1,7 @@
 //! The clock that drives the automation. Every [`INTERVAL`] it reconciles
 //! the zones and closes forgotten timers; when a zone event arrives
 //! (`Puffin::zone_wake`), it reconciles at once the zones of the people whose
-//! events came in. Once a night, at [`PRUNE_HOUR`] local time (or on the
+//! events came in; wakes never hold up the full tick. Once a night, at [`PRUNE_HOUR`] local time (or on the
 //! first tick after it), it runs the privacy clean-up.
 //!
 //! Each zone is reconciled on its own connection call and in its own
@@ -9,7 +9,7 @@
 //! on. "Now" is always the app's clock (`Puffin::clock`), so tests drive the
 //! ticker with a manual clock through [`tick`] and [`wake`].
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use jiff::Timestamp;
 use jiff::civil::Date;
@@ -42,23 +42,27 @@ pub struct TickReport {
 
 /// Starts the ticker on the runtime; it runs until the process ends.
 pub fn spawn(p: Puffin) -> tokio::task::JoinHandle<()> {
+    spawn_every(p, INTERVAL)
+}
+
+/// [`spawn`] with a full tick every `interval` (tests use a short one). A
+/// full tick runs whenever `interval` has passed since the last one, however
+/// many wakes come in between, so a stream of zone events never holds up
+/// the forgotten-timer close, other zones' deadlines or the clean-up.
+pub fn spawn_every(p: Puffin, interval: Duration) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut pruned: Option<Date> = None;
-        let mut seen_event = match p.core.with_conn(|c| newest_event(c, 0)).await {
-            Ok(id) => id,
-            Err(err) => {
-                tracing::warn!(%err, "zone ticker: no event log");
-                0
-            }
-        };
+        let mut seen_event = 0;
+        let mut last_full: Option<Instant> = None;
         let mut woken = false;
         loop {
-            if woken {
-                match wake(&p, seen_event).await {
-                    Ok((_, id)) => seen_event = id,
-                    Err(err) => tracing::warn!(%err, "zone ticker failed"),
+            if last_full.is_none_or(|t| t.elapsed() >= interval) {
+                last_full = Some(Instant::now());
+                // Everything up to here is covered by the full tick.
+                match p.core.with_conn(move |c| newest_event(c, seen_event)).await {
+                    Ok(id) => seen_event = id,
+                    Err(err) => tracing::warn!(%err, "zone ticker: no event log"),
                 }
-            } else {
                 if let Err(err) = tick(&p).await {
                     tracing::warn!(%err, "zone ticker failed");
                 }
@@ -66,9 +70,15 @@ pub fn spawn(p: Puffin) -> tokio::task::JoinHandle<()> {
                     Ok(day) => pruned = day,
                     Err(err) => tracing::warn!(%err, "nightly clean-up failed"),
                 }
+            } else if woken {
+                match wake(&p, seen_event).await {
+                    Ok((_, id)) => seen_event = id,
+                    Err(err) => tracing::warn!(%err, "zone ticker failed"),
+                }
             }
+            let wait = last_full.map_or(Duration::ZERO, |t| interval.saturating_sub(t.elapsed()));
             woken = tokio::select! {
-                () = tokio::time::sleep(INTERVAL) => false,
+                () = tokio::time::sleep(wait) => false,
                 () = p.zone_wake.notified() => true,
             };
         }

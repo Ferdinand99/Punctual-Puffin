@@ -239,6 +239,12 @@ pub fn close_stale(
         let running: Vec<Entry> = stmt
             .query_map([org_id], super::entry_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        let tz: String = conn.query_row(
+            "SELECT timezone FROM organisations WHERE id = ?1",
+            [org_id],
+            |r| r.get(0),
+        )?;
+        let tz = crate::period::tz_from_name(&tz);
         let mut closed = Vec::new();
         for e in running {
             let zone = match e.zone_id.filter(|_| e.source == Source::Zone) {
@@ -246,14 +252,7 @@ pub fn close_stale(
                 None => None,
             };
             let end = match zone {
-                Some(zone) => {
-                    let tz: String = conn.query_row(
-                        "SELECT timezone FROM organisations WHERE id = ?1",
-                        [org_id],
-                        |r| r.get(0),
-                    )?;
-                    crate::zones::rules(&zone, crate::period::tz_from_name(&tz)).deadline(e.start)
-                }
+                Some(zone) => crate::zones::rules(&zone, tz.clone()).deadline(e.start),
                 None => match e.start.checked_add(limit) {
                     Ok(end) => end,
                     Err(_) => continue,
