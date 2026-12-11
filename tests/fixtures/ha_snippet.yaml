@@ -1,0 +1,32 @@
+# secrets.yaml
+puffin_zone_key: "Bearer pfh_…"  # the zone key, shown once when it is made
+
+# configuration.yaml
+rest_command:
+  punctual_puffin_zone:
+    url: "https://puffin.example.com/api/hooks/ha"
+    method: post
+    headers:
+      authorization: !secret puffin_zone_key
+    content_type: "application/json"
+    payload: '{"zone":"{{ zone }}","event":"{{ event }}","at":"{{ at }}","event_id":"{{ event_id }}"}'
+
+# automations.yaml
+- alias: "Punctual Puffin – Office"
+  mode: queued
+  triggers:
+    - trigger: zone
+      entity_id: person.alice
+      zone: zone.office
+      event: enter
+    - trigger: zone
+      entity_id: person.alice
+      zone: zone.office
+      event: leave
+  actions:
+    - action: rest_command.punctual_puffin_zone
+      data:
+        zone: "pz_0123456789ABCDEF"
+        event: "{{ trigger.event }}"
+        at: "{{ trigger.to_state.last_updated.isoformat() }}"
+        event_id: "{{ trigger.to_state.context.id }}"

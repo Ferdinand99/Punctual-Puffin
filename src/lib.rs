@@ -15,6 +15,7 @@ pub mod clock;
 pub mod config;
 pub mod db;
 pub mod entries;
+pub mod hooks;
 pub mod me;
 pub mod org;
 pub mod period;
@@ -33,7 +34,7 @@ use std::sync::Arc;
 
 use axum::middleware::{from_fn, from_fn_with_state, map_response};
 use axum::response::Redirect;
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Extension, Router};
 use vole_kit::auth::{CurrentUser, guard, pages as kit_pages};
 use vole_kit::db::settings;
@@ -126,6 +127,8 @@ pub fn router(puffin: Puffin) -> Router {
         .merge(projects::router())
         .merge(review::router())
         .merge(admin::router())
+        .merge(zones::pages::router())
+        .merge(hooks::router())
         .merge(kit_pages::router())
         .route_layer(from_fn_with_state(core.clone(), guard::require_auth));
     // Programs, not browsers: the machine headers on every answer.
@@ -152,7 +155,7 @@ pub fn router(puffin: Puffin) -> Router {
 /// and workout inputs append their `.route(...)` calls here, before [`machine`]
 /// wraps the router, so that the machine headers cover them.
 fn hook_routes() -> Router<Core> {
-    Router::new()
+    Router::new().route("/api/hooks/ha", post(hooks::ha::receive))
 }
 
 /// Puts the machine headers (no CSP a browser would use, no caching) on every

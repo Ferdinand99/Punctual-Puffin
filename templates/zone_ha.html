@@ -1,0 +1,43 @@
+{% extends "kit/layout.html" %}
+{% import "kit/macros.html" as m %}
+
+{% block content %}
+<link rel="stylesheet" href="/static/puffin.css">
+{% call m::page_header(tr1("zones.recipe_title", "name", zone.name), tr("zones.recipe_sub"), back_href.as_str(), zone.name.as_str()) %}{% endcall %}
+
+<div class="card">
+  <p class="label">{{ tr("zones.public_id") }}</p>
+  {{ m::copy_field("zone-public-id", zone.public_id) }}
+</div>
+
+<ol>
+  <li>{{ tr("zones.step_key") }} <a href="/settings/keys">{{ tr("keys.title") }}</a></li>
+  <li>{{ tr("zones.step_entities") }}</li>
+  <li>{{ tr("zones.step_paste") }}</li>
+</ol>
+
+<form class="form form-narrow" method="get" action="/zones/{{ zone.id }}/ha">
+  <div class="card">
+    {{ m::field_text("person", tr("zones.person_entity"), person, "text", "person.alice", tr("zones.person_entity_help"), true, "off", person_error) }}
+    {{ m::field_text("ha_zone", tr("zones.ha_zone_entity"), ha_zone, "text", "zone.office", tr("zones.ha_zone_entity_help"), true, "off", ha_zone_error) }}
+  </div>
+  <div class="form-actions">
+    {{ m::button(tr("zones.make_recipe"), "primary", "code") }}
+  </div>
+</form>
+
+{%- if !snippet.is_empty() %}
+<section aria-labelledby="recipe-title">
+  <h2 class="section-title" id="recipe-title">{{ tr("zones.recipe") }}</h2>
+  {%- if guessed_url %}
+  {{ m::callout("warning", tr("zones.guessed_url")) }}
+  {%- endif %}
+  {{ m::callout("info", tr("zones.privacy")) }}
+  <div class="card">
+    <pre class="code" id="recipe"><code>{{ snippet }}</code></pre>
+    <button type="button" class="btn btn-secondary btn-sm" data-copy="#recipe">{{ m::icon("copy") }}<span>{{ tr("common.copy") }}</span></button>
+  </div>
+  <p class="help">{{ tr("zones.recipe_help") }}</p>
+</section>
+{%- endif %}
+{% endblock %}

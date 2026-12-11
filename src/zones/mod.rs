@@ -7,7 +7,9 @@
 //! [`reconcile`] keeps the entries in step with them, and [`ticker`] runs
 //! that on the app's clock.
 
+pub mod ha;
 pub mod machine;
+pub mod pages;
 pub mod reconcile;
 pub mod ticker;
 
