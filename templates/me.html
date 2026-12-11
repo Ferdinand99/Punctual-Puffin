@@ -40,8 +40,24 @@
       {%- endfor %}
     </fieldset>
   </div>
+  {%- if can_edit %}
   <div class="form-actions">
     {{ m::button(tr("common.save")) }}
   </div>
+  {%- endif %}
 </form>
+
+{%- if !targets.is_empty() || !vacation_years.is_empty() %}
+<section class="section" aria-labelledby="history-title">
+  {% call m::section_head(tr("me.history"), tr("me.history_sub"), "history-title") %}{% endcall %}
+  <ul class="list" role="list" id="history">
+    {%- for h in targets %}
+    <li class="list-row"><span class="list-main"><span class="list-title num">{{ h.what }}</span>{% if !h.by.is_empty() %}<span class="list-sub">{{ h.by }}</span>{% endif %}</span></li>
+    {%- endfor %}
+    {%- for h in vacation_years %}
+    <li class="list-row"><span class="list-main"><span class="list-title num">{{ h.what }}</span>{% if !h.by.is_empty() %}<span class="list-sub">{{ h.by }}</span>{% endif %}</span></li>
+    {%- endfor %}
+  </ul>
+</section>
+{%- endif %}
 {% endblock %}

@@ -541,7 +541,8 @@ async fn human_edit_locks_automatic_entry() {
 async fn cannot_see_or_edit_others() {
     let app = app().await;
     let mut alice = Web::new(&app, "alice", "editor").await;
-    let mut bob = Web::new(&app, "bob", "admin").await;
+    // A member; an administrator may see others (tests/review.rs).
+    let mut bob = Web::new(&app, "bob", "editor").await;
     alice
         .post(
             "/entries/new",

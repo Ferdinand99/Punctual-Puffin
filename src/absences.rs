@@ -27,7 +27,7 @@ use vole_kit::page::{PageCtx, flash};
 use vole_kit::state::Core;
 
 use crate::Puffin;
-use crate::access::{self, Want};
+use crate::access::{self, Mode, Picker, Want};
 use crate::audit::{Actor, Subject, record_at};
 use crate::db::{ReviewReason, Status, ts, write};
 use crate::org::{self, Member, Org};
@@ -320,7 +320,8 @@ fn check_day(
     Ok(())
 }
 
-fn snapshot(a: &Absence) -> Value {
+/// The absence as JSON for the audit log.
+pub(crate) fn snapshot(a: &Absence) -> Value {
     json!({
         "user_id": a.user_id,
         "day": a.day.to_string(),
@@ -553,6 +554,71 @@ pub fn delete(
     })
 }
 
+/// Puts absence `id` back to the audit snapshot `snap`, by `person` (a
+/// revert of another person's change, `crate::review`). The old values are
+/// checked again: a day that has other absence now, or a full day whose day
+/// no longer has a weekly target, refuses it. The caller holds the write and
+/// writes the audit row.
+pub(crate) fn restore(
+    conn: &Connection,
+    now: Timestamp,
+    person: i64,
+    org: &Org,
+    id: i64,
+    snap: &Value,
+) -> Result<(), AbsenceError> {
+    let current = get(conn, org.id, id)?.ok_or(AbsenceError::NotFound)?;
+    let text = |key: &str| snap.get(key).and_then(Value::as_str).map(str::to_string);
+    let day = text("day")
+        .and_then(|d| d.parse::<civil::Date>().ok())
+        .ok_or(AbsenceError::BadRange)?;
+    let kind = text("kind")
+        .as_deref()
+        .and_then(AbsenceKind::parse)
+        .ok_or(AbsenceError::BadRange)?;
+    let wanted = AbsenceInput {
+        day,
+        kind,
+        minutes: snap.get("minutes").and_then(Value::as_i64),
+        full_day: snap
+            .get("full_day")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        note: text("note").unwrap_or_default(),
+    };
+    let target = org::target_plan(conn, current.user_id)?;
+    let input = checked(org, &wanted, &target)?;
+    check_day(conn, org.id, current.user_id, &input, Some(id))?;
+    let reason = text("review_reason")
+        .as_deref()
+        .and_then(ReviewReason::parse);
+    let status = if reason.is_some() {
+        Status::NeedsReview
+    } else {
+        Status::Ok
+    };
+    conn.execute(
+        "UPDATE absences
+            SET day = ?3, kind = ?4, minutes = ?5, full_day = ?6, note = ?7, status = ?8,
+                review_reason = ?9, updated_by = ?10, updated_at = ?11
+          WHERE id = ?1 AND org_id = ?2",
+        params![
+            id,
+            org.id,
+            input.day.to_string(),
+            input.kind.as_str(),
+            input.minutes,
+            input.full_day,
+            input.note,
+            status.as_str(),
+            reason.map(|r| r.as_str()),
+            person,
+            ts(now),
+        ],
+    )?;
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Pages
 // ---------------------------------------------------------------------------
@@ -636,6 +702,18 @@ pub struct AbsenceRow {
     pub length: String,
     pub note: String,
     pub holiday: bool,
+    /// Why it needs a look; empty when it does not.
+    pub review: String,
+}
+
+/// Why the absence needs a look, as the pages show it; empty when it does
+/// not.
+fn review_text(a: &Absence) -> String {
+    match (a.status, a.review_reason) {
+        (Status::NeedsReview, Some(r)) => crate::review::reason_label(r).to_string(),
+        (Status::NeedsReview, None) => i18n::t("entries.needs_review").to_string(),
+        (Status::Ok, _) => String::new(),
+    }
 }
 
 /// The absence as a list row.
@@ -647,6 +725,7 @@ pub fn row_of(a: &Absence) -> AbsenceRow {
         length: length_label(a),
         note: a.note.clone(),
         holiday: a.kind == AbsenceKind::Holiday,
+        review: review_text(a),
     }
 }
 
@@ -759,6 +838,15 @@ struct ListPage {
     vacation: VacationView,
     form: AbsenceForm,
     has_target: bool,
+    /// Not a viewer.
+    can_edit: bool,
+    /// The person's id when it is not the viewer (a hidden field), else empty.
+    user_field: String,
+    /// The person's name when it is not the viewer.
+    other_name: String,
+    picker: Option<Picker>,
+    /// The year shown (the picker keeps it).
+    year_field: i16,
 }
 
 #[derive(Template)]
@@ -768,6 +856,12 @@ struct EditPage {
     back_href: String,
     form: AbsenceForm,
     has_target: bool,
+    /// Why it needs a look; empty when it does not.
+    review: String,
+    can_edit: bool,
+    can_delete: bool,
+    /// The person's name when it is not the viewer.
+    other_name: String,
 }
 
 fn form_value(body: &[u8], key: &str) -> Option<String> {
@@ -891,8 +985,10 @@ fn fatal(e: AbsenceError) -> ApiError {
     }
 }
 
-fn year_href(year: i16) -> String {
-    format!("/absences?year={year}")
+/// The absence page of `year`, for another person when `user_q` is set
+/// (`&user=<id>`).
+fn year_href(year: i16, user_q: &str) -> String {
+    format!("/absences?year={year}{user_q}")
 }
 
 /// `?year=` when it is a sensible year, else `fallback`.
@@ -903,15 +999,30 @@ fn year_query(uri: &Uri, fallback: i16) -> i16 {
         .unwrap_or(fallback)
 }
 
+/// The person whose absences are shown (`user` in the query or the form),
+/// with what the page needs to show it.
+async fn shown_person(
+    core: &Core,
+    user: &CurrentUser,
+    org: &Org,
+    asked: Option<String>,
+) -> ApiResult<access::Shown> {
+    let (viewer, org2) = (user.clone(), org.clone());
+    core.with_conn(move |c| access::shown(c, &viewer, &org2, asked.as_deref()))
+        .await?
+        .ok_or(ApiError::NotFound)
+}
+
 async fn render_list(
     core: &Core,
     user: &CurrentUser,
     jar: &SignedCookieJar,
     org: &Org,
+    shown: access::Shown,
     year: i16,
     form: AbsenceForm,
 ) -> ApiResult<(SignedCookieJar, HtmlTemplate<ListPage>)> {
-    let uid = user.id;
+    let uid = shown.user_id;
     let org_id = org.id;
     let form_day = parse_day(&form.day);
     let (absences, target, total) = core
@@ -944,19 +1055,29 @@ async fn render_list(
         "",
     )
     .await;
+    let user_q = shown.query('&');
     Ok((
         jar,
         HtmlTemplate(ListPage {
             ctx,
             year,
-            prev_href: year_href(year.saturating_sub(1)),
-            next_href: year_href(year.saturating_add(1)),
+            prev_href: year_href(year.saturating_sub(1), &user_q),
+            next_href: year_href(year.saturating_add(1), &user_q),
             rows: absences.iter().map(row_of).collect(),
             holiday_total: period::fmt_hours(sums.holiday_s),
             sickness_total: period::fmt_hours(sums.sickness_s),
             vacation: vacation_view(total, &target, year, &lines),
             has_target: form_day.is_some_and(|d| target.day_minutes(d).is_some()),
             form,
+            can_edit: user.can_edit(),
+            user_field: if shown.is_other() {
+                shown.user_id.to_string()
+            } else {
+                String::new()
+            },
+            other_name: shown.other_name,
+            picker: shown.picker,
+            year_field: year,
         }),
     ))
 }
@@ -973,7 +1094,8 @@ async fn list_page(
     uri: Uri,
 ) -> ApiResult<impl IntoResponse> {
     let org = load_org(&core).await?;
-    access::check(&user, &org, user.id, Want::View)?;
+    let asked = form_value(uri.query().unwrap_or("").as_bytes(), "user");
+    let shown = shown_person(&core, &user, &org, asked).await?;
     let today = period::local_date(puffin.clock.now(), &period::tz_of(&org));
     let year = year_query(&uri, today.year());
     let form = AbsenceForm::new(if year == today.year() {
@@ -981,13 +1103,13 @@ async fn list_page(
     } else {
         civil::date(year, 1, 1)
     });
-    render_list(&core, &user, &jar, &org, year, form).await
+    render_list(&core, &user, &jar, &org, shown, year, form).await
 }
 
 /// After a save: back to the year of `day`, with a message.
-fn saved(jar: SignedCookieJar, key: &'static str, day: civil::Date) -> Response {
+fn saved(jar: SignedCookieJar, key: &'static str, day: civil::Date, user_q: &str) -> Response {
     let jar = flash(jar, "success", i18n::t(key));
-    (jar, Redirect::to(&year_href(day.year()))).into_response()
+    (jar, Redirect::to(&year_href(day.year(), user_q))).into_response()
 }
 
 async fn create(
@@ -999,34 +1121,48 @@ async fn create(
 ) -> ApiResult<Response> {
     let now = puffin.clock.now();
     let org = load_org(&core).await?;
-    access::check(&user, &org, user.id, Want::Edit)?;
+    let shown = shown_person(&core, &user, &org, form_value(&body, "user")).await?;
+    access::require_write(&user)?;
+    let user_q = shown.query('&');
     let today = period::local_date(now, &period::tz_of(&org));
     let mut form = read_form(&body, AbsenceForm::new(today));
     let message = match request_of(&form) {
         Err(key) => i18n::t(key).to_string(),
         Ok(request) => {
-            let (uid, org2) = (user.id, org.clone());
+            let (person, org2, actor) = (shown.user_id, org.clone(), Actor::User(user.id));
             let day = match &request {
                 Request::One(input) => input.day,
                 Request::Range { from, .. } => *from,
             };
             let added = core
                 .with_conn(move |c| {
-                    let member = org::ensure_member(c, uid)?;
-                    let actor = Actor::User(uid);
-                    Ok(match request {
-                        Request::One(input) => {
-                            insert(c, now, actor, &org2, uid, &input, &member).map(|id| vec![id])
+                    let member = org::ensure_member(c, person)?;
+                    Ok(write(c, || {
+                        let ids = match request {
+                            Request::One(input) => {
+                                vec![insert(c, now, actor, &org2, person, &input, &member)?]
+                            }
+                            Request::Range {
+                                from,
+                                to,
+                                kind,
+                                note,
+                            } => insert_range(
+                                c, now, actor, &org2, person, from, to, kind, &note, &member,
+                            )?,
+                        };
+                        // Made by someone else: the person approves it.
+                        for id in &ids {
+                            crate::review::created_by_other(
+                                c,
+                                now,
+                                actor,
+                                org2.id,
+                                Subject::Absence(*id),
+                            )?;
                         }
-                        Request::Range {
-                            from,
-                            to,
-                            kind,
-                            note,
-                        } => {
-                            insert_range(c, now, actor, &org2, uid, from, to, kind, &note, &member)
-                        }
-                    })
+                        Ok::<_, AbsenceError>(ids)
+                    }))
                 })
                 .await?;
             match added {
@@ -1036,36 +1172,36 @@ async fn create(
                         "success",
                         i18n::tf("absences.added_days", &[("days", &ids.len().to_string())]),
                     );
-                    return Ok((jar, Redirect::to(&year_href(day.year()))).into_response());
+                    return Ok((jar, Redirect::to(&year_href(day.year(), &user_q))).into_response());
                 }
-                Ok(_) => return Ok(saved(jar, "absences.added", day)),
+                Ok(_) => return Ok(saved(jar, "absences.added", day, &user_q)),
                 Err(e) => error_text(&e).ok_or_else(|| fatal(e))?,
             }
         }
     };
     form.error = message;
     let year = parse_day(&form.day).map_or(today.year(), |d| d.year());
-    let page = render_list(&core, &user, &jar, &org, year, form).await?;
+    let page = render_list(&core, &user, &jar, &org, shown, year, form).await?;
     Ok((StatusCode::UNPROCESSABLE_ENTITY, page).into_response())
 }
 
-/// The absence `id`, if the user may do `want` with it; else "not found".
+/// The absence `id` and whose it is, if the user may do `want` with it;
+/// else "not found" (or "forbidden" for a change by a viewer).
 async fn load_absence(
     core: &Core,
     user: &CurrentUser,
     org: &Org,
     id: i64,
     want: Want,
-) -> ApiResult<Absence> {
-    let absence = core
-        .with_conn({
-            let org_id = org.id;
-            move |c| get(c, org_id, id)
+) -> ApiResult<(Absence, Mode)> {
+    let (viewer, org) = (user.clone(), org.clone());
+    core.with_conn(move |c| {
+        Ok(match get(c, org.id, id)? {
+            Some(a) => access::check(c, &viewer, &org, a.user_id, want).map(|m| (a, m)),
+            None => Err(ApiError::NotFound),
         })
-        .await?
-        .ok_or(ApiError::NotFound)?;
-    access::check(user, org, absence.user_id, want)?;
-    Ok(absence)
+    })
+    .await?
 }
 
 async fn render_edit(
@@ -1073,11 +1209,20 @@ async fn render_edit(
     user: &CurrentUser,
     jar: &SignedCookieJar,
     absence: &Absence,
+    mode: Mode,
     form: AbsenceForm,
 ) -> ApiResult<(SignedCookieJar, HtmlTemplate<EditPage>)> {
     let subject = absence.user_id;
-    let target = core
-        .with_conn(move |c| org::target_plan(c, subject))
+    let (target, other_name) = core
+        .with_conn(move |c| {
+            let name = match mode {
+                Mode::Own => String::new(),
+                Mode::Other => org::member(c, subject)?
+                    .map(|m| m.display_name)
+                    .unwrap_or_default(),
+            };
+            Ok((org::target_plan(c, subject)?, name))
+        })
         .await?;
     let day = parse_day(&form.day).unwrap_or(absence.day);
     let (ctx, jar) = PageCtx::build(
@@ -1093,9 +1238,15 @@ async fn render_edit(
         jar,
         HtmlTemplate(EditPage {
             ctx,
-            back_href: year_href(absence.day.year()),
+            back_href: year_href(absence.day.year(), &access::user_query(subject, mode, '&')),
             form,
             has_target: target.day_minutes(day).is_some(),
+            review: review_text(absence),
+            can_edit: user.can_edit(),
+            // Only the person deletes their absence; another changes it, and
+            // the person approves the change.
+            can_delete: user.can_edit() && mode == Mode::Own,
+            other_name,
         }),
     ))
 }
@@ -1107,9 +1258,9 @@ async fn edit_page(
     Path(id): Path<i64>,
 ) -> ApiResult<impl IntoResponse> {
     let org = load_org(&core).await?;
-    let absence = load_absence(&core, &user, &org, id, Want::View).await?;
+    let (absence, mode) = load_absence(&core, &user, &org, id, Want::View).await?;
     let form = AbsenceForm::of(&absence);
-    render_edit(&core, &user, &jar, &absence, form).await
+    render_edit(&core, &user, &jar, &absence, mode, form).await
 }
 
 async fn save(
@@ -1122,7 +1273,7 @@ async fn save(
 ) -> ApiResult<Response> {
     let now = puffin.clock.now();
     let org = load_org(&core).await?;
-    let absence = load_absence(&core, &user, &org, id, Want::Edit).await?;
+    let (absence, mode) = load_absence(&core, &user, &org, id, Want::Edit).await?;
     let mut form = read_form(&body, AbsenceForm::of(&absence));
     // One absence is one day: the edit form has no range.
     form.to = String::new();
@@ -1135,17 +1286,27 @@ async fn save(
             let result = core
                 .with_conn(move |c| {
                     let member = org::ensure_member(c, subject)?;
-                    Ok(update(c, now, actor, &org2, id, &input, &member))
+                    Ok(crate::review::by_other(
+                        c,
+                        now,
+                        actor,
+                        org2.id,
+                        Subject::Absence(id),
+                        || update(c, now, actor, &org2, id, &input, &member),
+                    ))
                 })
                 .await?;
             match result {
-                Ok(()) => return Ok(saved(jar, "absences.saved", day)),
+                Ok(()) => {
+                    let user_q = access::user_query(subject, mode, '&');
+                    return Ok(saved(jar, "absences.saved", day, &user_q));
+                }
                 Err(e) => error_text(&e).ok_or_else(|| fatal(e))?,
             }
         }
     };
     form.error = message;
-    let page = render_edit(&core, &user, &jar, &absence, form).await?;
+    let page = render_edit(&core, &user, &jar, &absence, mode, form).await?;
     Ok((StatusCode::UNPROCESSABLE_ENTITY, page).into_response())
 }
 
@@ -1158,13 +1319,17 @@ async fn delete_absence(
 ) -> ApiResult<Response> {
     let now = puffin.clock.now();
     let org = load_org(&core).await?;
-    let absence = load_absence(&core, &user, &org, id, Want::Edit).await?;
+    let (absence, mode) = load_absence(&core, &user, &org, id, Want::Edit).await?;
+    // A deletion leaves nothing to approve: only the person deletes.
+    if mode == Mode::Other {
+        return Err(ApiError::Forbidden);
+    }
     let actor = Actor::User(user.id);
     let org_id = org.id;
     core.with_conn(move |c| Ok(delete(c, now, actor, org_id, id)))
         .await?
         .map_err(fatal)?;
-    Ok(saved(jar, "absences.deleted", absence.day))
+    Ok(saved(jar, "absences.deleted", absence.day, ""))
 }
 
 #[cfg(test)]

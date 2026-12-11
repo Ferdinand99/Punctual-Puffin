@@ -294,13 +294,8 @@ pub(crate) fn check_breaks(
 }
 
 /// The end of the local day `now` is in, in the organisation's zone.
-fn end_of_today(conn: &Connection, org_id: i64, now: Timestamp) -> rusqlite::Result<Timestamp> {
-    let zone: String = conn.query_row(
-        "SELECT timezone FROM organisations WHERE id = ?1",
-        [org_id],
-        |r| r.get(0),
-    )?;
-    let tz = period::tz_from_name(&zone);
+fn end_of_today(conn: &Connection, now: Timestamp) -> rusqlite::Result<Timestamp> {
+    let tz = period::tz_from_name(&crate::org::timezone(conn)?);
     Ok(period::day_bounds(period::local_date(now, &tz), &tz).1)
 }
 
@@ -337,7 +332,7 @@ fn checked(
     if by_person
         && let Some(end) = end
         && Some(end) != current_end
-        && end > end_of_today(conn, org_id, now)?
+        && end > end_of_today(conn, now)?
     {
         return Err(EntryError::EndInFuture);
     }

@@ -168,3 +168,36 @@
 .pf-week-nav {
   margin-bottom: var(--sp-3);
 }
+
+/* The person picker (administrators). */
+.pf-picker {
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2);
+  margin-bottom: var(--sp-3);
+}
+.pf-picker .label {
+  margin: 0;
+}
+.pf-picker select {
+  width: auto;
+  min-width: 12rem;
+}
+
+/* Needs a look. */
+.pf-review {
+  align-items: flex-start;
+  gap: var(--sp-3);
+}
+.pf-review .pf-dot {
+  margin-top: 0.4rem;
+}
+.pf-review-before {
+  margin-top: var(--sp-1);
+}
+.pf-review-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  justify-content: flex-end;
+}
