@@ -5,6 +5,10 @@
 pub mod ha;
 pub mod keys;
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
 use askama::Template;
 use axum::body::Bytes;
 use axum::extract::{Path, State};
@@ -49,7 +53,36 @@ pub struct KeyRow {
     pub last_used: String,
 }
 
+/// How long a key just made waits to be shown before it is dropped.
+const FRESH_FOR: Duration = Duration::from_secs(10 * 60);
+
+/// Keys just made, per person, waiting for the Keys page to show them once.
+///
+/// "Make a key" answers with a redirect (so a reload never makes a second
+/// key), and the key must not travel in the redirect or a cookie: it waits
+/// here, in memory, until the person's next look at the Keys page takes it.
+/// A restart drops it; the person then makes another key.
+#[derive(Clone, Default)]
+pub struct FreshKeys(Arc<Mutex<HashMap<i64, (Fresh, Instant)>>>);
+
+impl FreshKeys {
+    fn put(&self, user_id: i64, fresh: Fresh) {
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, (_, at)| at.elapsed() < FRESH_FOR);
+        map.insert(user_id, (fresh, Instant::now()));
+    }
+
+    /// The key waiting for `user_id`, taken out: it is shown only once.
+    fn take(&self, user_id: i64) -> Option<Fresh> {
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(&user_id)
+            .filter(|(_, at)| at.elapsed() < FRESH_FOR)
+            .map(|(fresh, _)| fresh)
+    }
+}
+
 /// A key just made, shown once.
+#[derive(Clone)]
 pub struct Fresh {
     pub key: String,
     /// The `secrets.yaml` line for a zone key; empty for other kinds.
@@ -141,14 +174,16 @@ async fn render(
 
 async fn page(
     State(core): State<Core>,
+    Extension(puffin): Extension<Puffin>,
     user: CurrentUser,
     jar: SignedCookieJar,
 ) -> ApiResult<impl IntoResponse> {
+    let fresh = puffin.fresh_keys.take(user.id);
     render(
         &core,
         &user,
         &jar,
-        None,
+        fresh,
         String::new(),
         "zone".into(),
         String::new(),
@@ -201,22 +236,17 @@ async fn create_key(
         .with_conn(move |c| keys::create(c, now, Actor::User(uid), uid, kind, &stored))
         .await?;
     let secret_line = match kind {
-        HookKind::Zone => format!("{}: \"Bearer {key}\"", crate::zones::ha::SECRET_NAME),
+        HookKind::Zone => {
+            let slug = crate::zones::ha::person_slug(&user.username, user.id);
+            crate::zones::ha::secret_line(&slug, &key)
+        }
         HookKind::Workout => String::new(),
     };
-    // The key is in this answer only: never in a redirect, a cookie or the
-    // database.
-    let page = render(
-        &core,
-        &user,
-        &jar,
-        Some(Fresh { key, secret_line }),
-        String::new(),
-        kind.as_str().into(),
-        String::new(),
-    )
-    .await?;
-    Ok(page.into_response())
+    // Post, redirect, get: the key waits in memory for the next look at the
+    // page (never in the redirect, a cookie or the database), so a reload
+    // shows the list and makes no second key.
+    puffin.fresh_keys.put(uid, Fresh { key, secret_line });
+    Ok(Redirect::to("/settings/keys#new-key").into_response())
 }
 
 async fn revoke_key(

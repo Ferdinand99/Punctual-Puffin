@@ -5,13 +5,47 @@
 //! The recipe sends only the zone's public id, enter or leave, the time and
 //! the id of the state change, never coordinates. The key is not in it: it
 //! goes into Home Assistant's `secrets.yaml`, and the recipe refers to it.
+//!
+//! Several Puffin people can share one Home Assistant, so the secret, the
+//! `rest_command` and the automation carry the person's slug
+//! ([`person_slug`]): each person's events go out with their own key.
 
 use super::Zone;
 
-/// The name of the secret the recipe refers to.
-pub const SECRET_NAME: &str = "puffin_zone_key";
-/// The name of the `rest_command` the recipe adds.
-pub const REST_COMMAND: &str = "punctual_puffin_zone";
+/// The start of the secret's name; the person's slug follows.
+pub const SECRET_PREFIX: &str = "puffin_zone_key_";
+/// The start of the `rest_command`'s name; the person's slug follows.
+pub const REST_COMMAND_PREFIX: &str = "punctual_puffin_zone_";
+
+/// The person's part of the names in Home Assistant: the Puffin username in
+/// lowercase `a`-`z`, `0`-`9` and `_` (anything else becomes `_`, runs of
+/// it one), or `user<id>` when nothing is left.
+pub fn person_slug(username: &str, user_id: i64) -> String {
+    let mut slug = String::with_capacity(username.len());
+    for ch in username.chars().flat_map(char::to_lowercase) {
+        if ch.is_ascii_lowercase() || ch.is_ascii_digit() {
+            slug.push(ch);
+        } else if !slug.is_empty() && !slug.ends_with('_') {
+            slug.push('_');
+        }
+    }
+    let slug = slug.trim_end_matches('_').to_string();
+    if slug.is_empty() {
+        format!("user{user_id}")
+    } else {
+        slug
+    }
+}
+
+/// The name of the person's secret in `secrets.yaml`.
+pub fn secret_name(slug: &str) -> String {
+    format!("{SECRET_PREFIX}{slug}")
+}
+
+/// The `secrets.yaml` line for `key` (shown once, on the Keys page).
+pub fn secret_line(slug: &str, key: &str) -> String {
+    format!("{}: \"Bearer {key}\"", secret_name(slug))
+}
 
 /// A YAML double-quoted string: backslashes and quotes escaped, control
 /// characters left out.
@@ -52,12 +86,21 @@ pub fn is_tracked_entity(entity: &str) -> bool {
 }
 
 /// The recipe for `zone` at `base_url` (Puffin's public address), for the
-/// tracked entity `person_entity` and the Home Assistant zone
-/// `ha_zone_entity`. The caller checks the two entity ids
-/// ([`is_tracked_entity`], [`is_entity`]).
-pub fn snippet(base_url: &str, zone: &Zone, person_entity: &str, ha_zone_entity: &str) -> String {
+/// person with `slug` ([`person_slug`]), their tracked entity
+/// `person_entity` and the Home Assistant zone `ha_zone_entity`. The caller
+/// checks the two entity ids ([`is_tracked_entity`], [`is_entity`]).
+pub fn snippet(
+    base_url: &str,
+    zone: &Zone,
+    slug: &str,
+    person_entity: &str,
+    ha_zone_entity: &str,
+) -> String {
     let url = format!("{}/api/hooks/ha", base_url.trim_end_matches('/'));
-    let alias = format!("Punctual Puffin – {}", zone.name);
+    let secret = secret_name(slug);
+    let command = format!("{REST_COMMAND_PREFIX}{slug}");
+    let id = format!("punctual_puffin_{slug}_{}", zone.public_id);
+    let alias = format!("Punctual Puffin – {} ({slug})", zone.name);
     let triggers: String = ["enter", "leave"]
         .iter()
         .map(|event| {
@@ -68,24 +111,25 @@ pub fn snippet(base_url: &str, zone: &Zone, person_entity: &str, ha_zone_entity:
         .collect();
     format!(
         "# secrets.yaml
-{SECRET_NAME}: \"Bearer pfh_…\"  # the zone key, shown once when it is made
+{secret}: \"Bearer pfh_…\"  # your zone key, shown once when it is made
 
-# configuration.yaml
+# configuration.yaml (then restart Home Assistant)
 rest_command:
-  {REST_COMMAND}:
+  {command}:
     url: {url}
     method: post
     headers:
-      authorization: !secret {SECRET_NAME}
+      authorization: !secret {secret}
     content_type: \"application/json\"
     payload: '{{\"zone\":\"{{{{ zone }}}}\",\"event\":\"{{{{ event }}}}\",\"at\":\"{{{{ at }}}}\",\"event_id\":\"{{{{ event_id }}}}\"}}'
 
 # automations.yaml
-- alias: {alias}
+- id: {id}
+  alias: {alias}
   mode: queued
   triggers:
 {triggers}  actions:
-    - action: rest_command.{REST_COMMAND}
+    - action: rest_command.{command}
       data:
         zone: {public_id}
         event: \"{{{{ trigger.event }}}}\"
@@ -93,6 +137,7 @@ rest_command:
         event_id: \"{{{{ trigger.to_state.context.id }}}}\"
 ",
         url = quoted(&url),
+        id = quoted(&id),
         alias = quoted(&alias),
         public_id = quoted(&zone.public_id),
     )
@@ -114,6 +159,18 @@ mod tests {
         assert!(is_tracked_entity("person.alice"));
         assert!(is_tracked_entity("device_tracker.alice_phone"));
         assert!(!is_tracked_entity("sensor.alice"));
+    }
+
+    #[test]
+    fn slugs_are_safe_names() {
+        assert_eq!(person_slug("alice", 1), "alice");
+        assert_eq!(person_slug("Bob.Smith", 2), "bob_smith");
+        assert_eq!(person_slug("  x--y  ", 3), "x_y");
+        assert_eq!(person_slug("ØØ", 4), "user4");
+        assert_eq!(
+            secret_line("alice", "pfh_k"),
+            "puffin_zone_key_alice: \"Bearer pfh_k\""
+        );
     }
 
     #[test]

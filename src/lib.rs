@@ -62,6 +62,9 @@ pub struct Puffin {
     pub hook_fail_budgets: Arc<TokenBuckets<IpAddr>>,
     /// Wakes the zone ticker when an event arrives.
     pub zone_wake: Arc<tokio::sync::Notify>,
+    /// Webhook keys just made, per person, waiting to be shown once on the
+    /// Keys page after the redirect (never in a cookie or the database).
+    pub fresh_keys: hooks::FreshKeys,
 }
 
 /// Installs the configuration, opens and migrates the database in
@@ -110,6 +113,7 @@ pub async fn start_with_clock(
         hook_budgets: Arc::new(TokenBuckets::new()),
         hook_fail_budgets: Arc::new(TokenBuckets::new()),
         zone_wake: Arc::new(tokio::sync::Notify::new()),
+        fresh_keys: hooks::FreshKeys::default(),
     })
 }
 

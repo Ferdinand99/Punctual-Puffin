@@ -1,18 +1,19 @@
 # secrets.yaml
-puffin_zone_key: "Bearer pfh_…"  # the zone key, shown once when it is made
+puffin_zone_key_alice: "Bearer pfh_…"  # your zone key, shown once when it is made
 
-# configuration.yaml
+# configuration.yaml (then restart Home Assistant)
 rest_command:
-  punctual_puffin_zone:
+  punctual_puffin_zone_alice:
     url: "https://puffin.example.com/api/hooks/ha"
     method: post
     headers:
-      authorization: !secret puffin_zone_key
+      authorization: !secret puffin_zone_key_alice
     content_type: "application/json"
     payload: '{"zone":"{{ zone }}","event":"{{ event }}","at":"{{ at }}","event_id":"{{ event_id }}"}'
 
 # automations.yaml
-- alias: "Punctual Puffin – Office"
+- id: "punctual_puffin_alice_pz_0123456789ABCDEF"
+  alias: "Punctual Puffin – Office (alice)"
   mode: queued
   triggers:
     - trigger: zone
@@ -24,7 +25,7 @@ rest_command:
       zone: zone.office
       event: leave
   actions:
-    - action: rest_command.punctual_puffin_zone
+    - action: rest_command.punctual_puffin_zone_alice
       data:
         zone: "pz_0123456789ABCDEF"
         event: "{{ trigger.event }}"

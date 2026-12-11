@@ -11,7 +11,8 @@
 //! for one) is ignored and never stored. Answers: `200 {"status":
 //! "recorded"}` or `{"status": "duplicate"}`; `401 unauthorized`; `404
 //! unknown_zone` (also for another person's zone, and a zone that is
-//! switched off); `400 bad_request`; `409 conflict` (an event id sent before
+//! switched off); `400 bad_request`; `415 unsupported_media_type` (not
+//! `Content-Type: application/json`); `409 conflict` (an event id sent before
 //! with another kind or time); `422 too_old` / `in_future`; `429` with
 //! `Retry-After`. A recorded event wakes the zone ticker, which makes or
 //! ends the entry once the zone's delay or grace has passed.
@@ -54,6 +55,16 @@ struct Report {
     event_id: Option<String>,
 }
 
+/// Whether the request says its body is JSON (`application/json`, with or
+/// without parameters such as a charset).
+fn is_json(headers: &HeaderMap) -> bool {
+    headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"))
+}
+
 fn error(status: StatusCode, code: &'static str, message: &str) -> Response {
     V1Error::new(status, code, message).into_response()
 }
@@ -71,6 +82,10 @@ pub async fn receive(
 ) -> Response {
     let now = p.clock.now();
     // Who is asking: a working zone key, or a failure counted per address.
+    // The order is deliberate: the key is looked up before the per-address
+    // failure budget is checked, so a working key is never locked out by
+    // others' failures behind the same address (a proxy without trusted
+    // forwarding headers). The lookup is one hash and one indexed read.
     let key = tokens::token_from_headers(&headers).unwrap_or_default();
     let found = if keys::is_well_formed(&key) {
         match p
@@ -100,6 +115,13 @@ pub async fn receive(
         return too_many_requests(wait);
     }
 
+    if !is_json(&headers) {
+        return error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported_media_type",
+            "Send Content-Type: application/json.",
+        );
+    }
     let Ok(bytes) = to_bytes(body, MAX_BODY).await else {
         return bad_request("The body is larger than 4 KiB.");
     };

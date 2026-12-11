@@ -157,6 +157,14 @@ fn key_in(body: &str) -> String {
 // Keys
 // ---------------------------------------------------------------------------
 
+/// Makes a key on the Keys page and returns it from the page the redirect
+/// leads to.
+async fn make_key(web: &mut Web<'_>, kind: &str) -> String {
+    let res = web.post("/settings/keys", &[("kind", kind)]).await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    key_in(&web.get("/settings/keys").await.body)
+}
+
 #[tokio::test]
 async fn key_shown_once_and_hashed() {
     let (app, _) = app().await;
@@ -167,18 +175,24 @@ async fn key_shown_once_and_hashed() {
             &[("kind", "zone"), ("label", "Home Assistant")],
         )
         .await;
-    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
-    let key = key_in(&res.body);
+    // Post, redirect, get: the key is in neither the redirect nor a cookie.
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    assert!(!res.body.contains("pfh_"));
+    assert!(!res.header("location").contains("pfh_"));
+    assert!(!res.header("set-cookie").contains("pfh_"));
+    let page = alice.get("/settings/keys").await;
+    assert_eq!(page.status, StatusCode::OK);
+    let key = key_in(&page.body);
     assert!(keys::is_well_formed(&key), "{key}");
-    // The secrets.yaml line is on the page, ready to paste.
+    // The secrets.yaml line, with the person's own name, is on the page.
     assert!(
-        res.body
-            .contains(&format!("puffin_zone_key: &#34;Bearer {key}&#34;"))
-            || res
+        page.body
+            .contains(&format!("puffin_zone_key_alice: &#34;Bearer {key}&#34;"))
+            || page
                 .body
-                .contains(&format!("puffin_zone_key: &quot;Bearer {key}&quot;")),
+                .contains(&format!("puffin_zone_key_alice: &quot;Bearer {key}&quot;")),
         "{}",
-        res.body
+        page.body
     );
     let (hash, prefix, kind): (String, String, String) = db(&app, |c| {
         c.query_row(
@@ -192,19 +206,25 @@ async fn key_shown_once_and_hashed() {
     assert_eq!(hash, vole_kit::auth::tokens::hash(&key));
     assert_eq!(kind, "zone");
     assert!(key.starts_with(&prefix));
-    // Never again: the list shows only the start.
+    // Never again: a reload shows only the start and makes no second key.
     let page = alice.get("/settings/keys").await;
     assert_eq!(page.status, StatusCode::OK);
     assert!(!page.body.contains(&key));
     assert!(page.body.contains(&prefix));
+    assert_eq!(app.count("SELECT COUNT(*) FROM hook_keys").await, 1);
+    // Another person never sees it.
+    let mut bob = Web::new(&app, "bob", "editor").await;
+    let res = bob.post("/settings/keys", &[("kind", "zone")]).await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER);
+    let page = alice.get("/settings/keys").await;
+    assert!(!page.body.contains("Bearer pfh_"));
 }
 
 #[tokio::test]
 async fn revoked_key_is_401() {
     let (app, _) = app().await;
     let mut alice = Web::new(&app, "alice", "editor").await;
-    let res = alice.post("/settings/keys", &[("kind", "zone")]).await;
-    let key = key_in(&res.body);
+    let key = make_key(&mut alice, "zone").await;
     let uid: i64 = db(&app, |c| {
         c.query_row("SELECT user_id FROM hook_keys", [], |r| r.get(0))
     })
@@ -526,13 +546,17 @@ async fn future_event_rejected() {
     let alice = add_user(&app, "alice", "editor").await;
     let z = zone(&app, alice, None).await;
     let k = key(&app, alice, HookKind::Zone).await;
+    // Up to five minutes ahead is a clock that is a little off: accepted.
+    let soon = morning() + SignedDuration::from_mins(5);
+    let res = hook(&app, &k, event(&z, "leave", &soon.to_string(), None)).await;
+    assert_eq!(status_of(&res), "recorded");
     let at = morning() + SignedDuration::from_mins(10);
     let res = hook(&app, &k, event(&z, "enter", &at.to_string(), None)).await;
     assert_eq!(
         (res.status, code_of(&res)),
         (StatusCode::UNPROCESSABLE_ENTITY, "in_future".into())
     );
-    assert_eq!(logged(&app, z.id).await[0].2, "in_future");
+    assert_eq!(logged(&app, z.id).await[1].2, "in_future");
 }
 
 #[tokio::test]
@@ -737,6 +761,7 @@ async fn snippet_matches_fixture() {
     let got = zones::ha::snippet(
         "https://puffin.example.com/",
         &zone,
+        "alice",
         "person.alice",
         "zone.office",
     );
@@ -750,13 +775,120 @@ async fn snippet_matches_fixture() {
     let got = zones::ha::snippet(
         "https://puffin.example.com",
         &odd,
+        "alice",
         "person.alice",
         "zone.office",
     );
     assert!(
-        got.contains("- alias: \"Punctual Puffin – A \\\"quoted\\\"name\"\n"),
+        got.contains("  alias: \"Punctual Puffin – A \\\"quoted\\\"name (alice)\"\n"),
         "{got}"
     );
+}
+
+/// The names a recipe puts into Home Assistant: the secret, the
+/// `rest_command` and the automation id.
+fn ha_names(yaml: &str) -> Vec<String> {
+    yaml.lines()
+        .filter_map(|l| {
+            let l = l.trim_start();
+            if let Some(id) = l.strip_prefix("- id: ") {
+                return Some(format!("id {id}"));
+            }
+            let name = l
+                .strip_suffix(':')
+                .or_else(|| l.split_once(": \"Bearer").map(|(n, _)| n))?;
+            (name.starts_with("puffin_zone_key") || name.starts_with("punctual_puffin_zone"))
+                .then(|| name.to_string())
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn two_people_in_one_home_assistant_never_collide() {
+    let zone = |user_id: i64, public_id: &str| Zone {
+        id: user_id,
+        org_id: 1,
+        user_id,
+        public_id: public_id.into(),
+        name: "Office".into(),
+        project_id: None,
+        enter_delay_s: 180,
+        leave_grace_s: 600,
+        max_open_h: 12,
+        close_at_midnight: true,
+        active: true,
+        active_since: morning(),
+        tag_ids: Vec::new(),
+    };
+    let a_slug = zones::ha::person_slug("alice", 1);
+    let b_slug = zones::ha::person_slug("bob", 2);
+    let a = zones::ha::snippet(
+        "https://p.example",
+        &zone(1, "pz_AAAAAAAAAAAAAAAA"),
+        &a_slug,
+        "person.alice",
+        "zone.office",
+    );
+    let b = zones::ha::snippet(
+        "https://p.example",
+        &zone(2, "pz_BBBBBBBBBBBBBBBB"),
+        &b_slug,
+        "person.bob",
+        "zone.office",
+    );
+    let (na, nb) = (ha_names(&a), ha_names(&b));
+    assert_eq!(na.len(), 3, "{na:?}");
+    assert_eq!(nb.len(), 3, "{nb:?}");
+    for n in &na {
+        assert!(!nb.contains(n), "{n} is in both recipes");
+    }
+    // Each recipe uses its own secret and its own rest_command.
+    assert!(a.contains("authorization: !secret puffin_zone_key_alice\n"));
+    assert!(a.contains("action: rest_command.punctual_puffin_zone_alice\n"));
+    assert!(b.contains("authorization: !secret puffin_zone_key_bob\n"));
+    assert!(b.contains("action: rest_command.punctual_puffin_zone_bob\n"));
+    assert!(!b.contains("alice"));
+}
+
+#[tokio::test]
+async fn a_body_that_is_not_json_is_415() {
+    let (app, _) = app().await;
+    let alice = add_user(&app, "alice", "editor").await;
+    let z = zone(&app, alice, None).await;
+    let k = key(&app, alice, HookKind::Zone).await;
+    let body = event(&z, "enter", "2026-12-10T06:00:00Z", None).to_string();
+    for ct in [
+        None,
+        Some("text/plain"),
+        Some("application/x-www-form-urlencoded"),
+    ] {
+        let mut req =
+            Request::post("/api/hooks/ha").header(header::AUTHORIZATION, format!("Bearer {k}"));
+        if let Some(ct) = ct {
+            req = req.header(header::CONTENT_TYPE, ct);
+        }
+        let res = app.send(req.body(Body::from(body.clone())).unwrap()).await;
+        assert_eq!(
+            (res.status, code_of(&res)),
+            (
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "unsupported_media_type".into()
+            ),
+            "{ct:?}"
+        );
+    }
+    assert!(logged(&app, z.id).await.is_empty());
+    // A charset parameter is fine.
+    let res = app
+        .send(
+            Request::post("/api/hooks/ha")
+                .header(header::AUTHORIZATION, format!("Bearer {k}"))
+                .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status_of(&res), "recorded");
 }
 
 // ---------------------------------------------------------------------------
@@ -946,7 +1078,7 @@ async fn recipe_page_fills_in_the_entities() {
         .await;
     let page = alice.get(&format!("/zones/{}/ha", z.id)).await;
     assert_eq!(page.status, StatusCode::OK);
-    assert!(!page.body.contains("rest_command"));
+    assert!(!page.body.contains("rest_command:"));
     let page = alice
         .get(&format!(
             "/zones/{}/ha?person=person.alice&ha_zone=zone.office",
@@ -956,7 +1088,9 @@ async fn recipe_page_fills_in_the_entities() {
     assert_eq!(page.status, StatusCode::OK);
     for part in [
         "rest_command:",
-        "punctual_puffin_zone",
+        "punctual_puffin_zone_alice",
+        "!secret puffin_zone_key_alice",
+        "id: &#34;punctual_puffin_alice_",
         "entity_id: person.alice",
         "zone: zone.office",
         "https://puffin.example.com/api/hooks/ha",

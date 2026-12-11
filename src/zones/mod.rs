@@ -36,7 +36,7 @@ pub const PUBLIC_ID_LEN: usize = 16;
 pub const MAX_AGE: SignedDuration = ACT_WINDOW;
 /// Events this far ahead of the time they were received are still accepted
 /// (clocks that are a little apart); later ones are rejected.
-pub const MAX_AHEAD: SignedDuration = SignedDuration::from_secs(60);
+pub const MAX_AHEAD: SignedDuration = SignedDuration::from_mins(5);
 
 /// A zone.
 #[derive(Debug, Clone, PartialEq, Eq)]

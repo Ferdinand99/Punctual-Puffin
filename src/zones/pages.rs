@@ -639,7 +639,13 @@ async fn recipe_page(
     let stored = core.with_conn(|c| settings::base_url(c)).await?;
     let (url, guessed_url) = base_url(stored, &headers);
     let snippet = if asked && person_error.is_empty() && ha_zone_error.is_empty() {
-        ha::snippet(&url, &zone, &person, &ha_zone)
+        ha::snippet(
+            &url,
+            &zone,
+            &ha::person_slug(&user.username, user.id),
+            &person,
+            &ha_zone,
+        )
     } else {
         String::new()
     };
