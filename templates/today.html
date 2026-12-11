@@ -4,8 +4,25 @@
 {% block content %}
 <link rel="stylesheet" href="/static/puffin.css">
 {% call m::page_header(tr("today.title"), date_label.as_str()) %}
+  {%- if can_edit %}
   {{ m::link_button(add_href.as_str(), tr("entries.add"), "secondary", "plus") }}
+  {%- endif %}
 {% endcall %}
+
+{%- if let Some(p) = picker %}
+<form class="toolbar pf-picker" method="get" action="/">
+  <label class="label" for="f-user">{{ tr("people.show") }}</label>
+  <select id="f-user" name="user">
+    {%- for c in p.people %}
+    <option value="{{ c.id }}"{% if c.selected %} selected{% endif %}>{{ c.name }}</option>
+    {%- endfor %}
+  </select>
+  {{ m::button(tr("people.go"), "secondary", "", "submit", "sm") }}
+</form>
+{%- endif %}
+{%- if !other_name.is_empty() %}
+{{ m::callout("info", tr1("people.viewing", "name", other_name)) }}
+{%- endif %}
 
 {%- if let Some(run) = running %}
 <section class="card pf-timer" aria-labelledby="timer-title">
@@ -20,6 +37,7 @@
   {%- if run.on_break %}
   <p class="pf-on-break">{{ m::icon("pause", "icon-sm") }} {{ tr("timer.on_break") }}</p>
   {%- endif %}
+  {%- if can_edit && other_name.is_empty() %}
   <div class="pf-timer-actions">
     <form method="post" action="/timer/break">
       <button type="submit" class="btn btn-secondary btn-lg btn-block pf-big">
@@ -30,9 +48,18 @@
       <button type="submit" class="btn btn-primary btn-lg btn-block pf-big">{{ m::icon("check-circle") }}<span>{{ tr("timer.stop") }}</span></button>
     </form>
   </div>
+  {%- else if can_edit %}
+  <div class="pf-timer-actions">
+    <form method="post" action="/timer/stop">
+      <input type="hidden" name="user" value="{{ user_field }}">
+      <button type="submit" class="btn btn-primary btn-lg btn-block pf-big">{{ m::icon("check-circle") }}<span>{{ tr1("timer.stop_for", "name", other_name) }}</span></button>
+    </form>
+  </div>
+  {%- endif %}
 </section>
 {%- endif %}
 
+{%- if can_edit && other_name.is_empty() %}
 <section class="section" aria-labelledby="quick-title">
   {% call m::section_head(tr("today.quick_title"), tr("today.quick_sub"), "quick-title") %}{% endcall %}
   <div class="pf-quick" id="quick-start">
@@ -70,6 +97,7 @@
   </details>
   {%- endif %}
 </section>
+{%- endif %}
 
 <section class="section" aria-labelledby="day-title">
   {% call m::section_head(tr("today.entries_title"), "", "day-title") %}
@@ -94,7 +122,7 @@
   {% include "partials/week_strip.html" %}
 </a>
 
-<a class="card pf-strip" href="{% if vacation.known() %}/absences{% else %}/settings/me{% endif %}">
+<a class="card pf-strip" href="{% if vacation.known() || !other_name.is_empty() %}/absences{{ user_q }}{% else %}/settings/me{% endif %}">
   <span class="pf-strip-title">{{ tr1("absences.vacation_title", "year", vacation.year) }}</span>
   {% include "partials/vacation.html" %}
 </a>

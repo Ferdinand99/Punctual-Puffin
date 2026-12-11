@@ -489,6 +489,8 @@ struct ListPage {
     rows: Vec<ProjectRow>,
     show_archived: bool,
     has_archived: bool,
+    /// Not a viewer (who only reads).
+    can_edit: bool,
 }
 
 #[derive(Template)]
@@ -697,6 +699,7 @@ async fn list_page(
             rows,
             show_archived,
             has_archived,
+            can_edit: user.can_edit(),
         }),
     ))
 }
@@ -706,6 +709,7 @@ async fn new_page(
     user: CurrentUser,
     jar: SignedCookieJar,
 ) -> ApiResult<impl IntoResponse> {
+    crate::access::require_write(&user)?;
     render_edit(&core, &user, &jar, ProjectForm::new(), None).await
 }
 
@@ -716,6 +720,7 @@ async fn create(
     jar: SignedCookieJar,
     body: Bytes,
 ) -> ApiResult<Response> {
+    crate::access::require_write(&user)?;
     let mut form = read_form(&body, None);
     let input = input_of(&form);
     let (now, actor) = (puffin.clock.now(), Actor::User(user.id));
@@ -751,6 +756,7 @@ async fn edit_page(
     jar: SignedCookieJar,
     Path(id): Path<i64>,
 ) -> ApiResult<impl IntoResponse> {
+    crate::access::require_write(&user)?;
     let project = load(&core, id).await?;
     render_edit(
         &core,
@@ -770,6 +776,7 @@ async fn update_project(
     Path(id): Path<i64>,
     body: Bytes,
 ) -> ApiResult<Response> {
+    crate::access::require_write(&user)?;
     let before = load(&core, id).await?;
     let mut form = read_form(&body, Some(&before));
     let input = input_of(&form);
@@ -802,6 +809,7 @@ async fn archive(
     Path(id): Path<i64>,
     body: Bytes,
 ) -> ApiResult<Response> {
+    crate::access::require_write(&user)?;
     let project = load(&core, id).await?;
     // `archived=false` brings it back; anything else archives it.
     let archived = form_value(&body, "archived")
@@ -845,6 +853,7 @@ async fn pin_project(
     Path(id): Path<i64>,
     body: Bytes,
 ) -> ApiResult<Response> {
+    crate::access::require_write(&user)?;
     let pinned = form_value(&body, "pinned")
         .map(|v| truthy(&v))
         .unwrap_or(true);

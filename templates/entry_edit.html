@@ -5,16 +5,22 @@
 <link rel="stylesheet" href="/static/puffin.css">
 {% call m::page_header(title.as_str(), tr("entries.form_sub"), back_href.as_str(), tr("entries.title")) %}
   {%- if let Some(i) = info %}
+  {%- if can_delete %}
   <form method="post" action="{{ i.delete_action }}" data-confirm="{{ tr("entries.delete_q") }}" data-confirm-destructive="true">
     {{ m::button(tr("entries.delete"), "danger", "trash") }}
   </form>
   {%- endif %}
+  {%- endif %}
 {% endcall %}
+
+{%- if !other_name.is_empty() %}
+{{ m::callout("info", tr1("people.editing", "name", other_name)) }}
+{%- endif %}
 
 {%- if let Some(i) = info %}
 {%- if !i.review.is_empty() || !i.source.is_empty() %}
 <p class="pf-badges">
-  {%- if !i.review.is_empty() %}<span class="badge pf-badge-review">{{ tr("entries.needs_review") }}: {{ i.review }}</span>{% endif %}
+  {%- if !i.review.is_empty() %}<a class="badge pf-badge-review" href="/review">{{ tr("entries.needs_review") }}: {{ i.review }}</a>{% endif %}
   {%- if !i.source.is_empty() %}<span class="badge">{{ i.source }}</span>{% endif %}
   {%- if i.locked %}<span class="badge">{{ tr("entries.locked") }}</span>{% endif %}
 </p>
@@ -25,6 +31,9 @@
   <div class="card">
     {%- if !form.error.is_empty() %}
     {{ m::callout("danger", form.error) }}
+    {%- endif %}
+    {%- if !user_field.is_empty() %}
+    <input type="hidden" name="user" value="{{ user_field }}">
     {%- endif %}
     <div class="field-row">
       {{ m::field_text("date", tr("entries.date"), form.date, "date", "", "", true) }}
@@ -51,7 +60,9 @@
   </div>
   <div class="form-actions">
     {{ m::link_button(back_href.as_str(), tr("common.cancel"), "secondary") }}
+    {%- if can_edit %}
     {{ m::button(tr("common.save")) }}
+    {%- endif %}
   </div>
 </form>
 
@@ -64,14 +75,17 @@
     <li class="list-row">
       <span class="list-main"><span class="list-title num">{{ b.label }}</span></span>
       <span class="list-trail">
+        {%- if can_edit %}
         <form method="post" action="{{ b.delete_action }}">
           <button type="submit" class="btn btn-danger btn-sm" aria-label="{{ tr1("breaks.delete_one", "label", b.label) }}">{{ m::icon("trash") }}<span>{{ tr("common.delete") }}</span></button>
         </form>
+        {%- endif %}
       </span>
     </li>
     {%- endfor %}
   </ul>
   {%- endif %}
+  {%- if can_edit %}
   <form class="form form-narrow" method="post" action="{{ i.breaks_action }}">
     <div class="card">
       {%- if !break_form.error.is_empty() %}
@@ -87,6 +101,7 @@
       {{ m::button(tr("breaks.add"), "secondary", "plus") }}
     </div>
   </form>
+  {%- endif %}
 </section>
 {%- endif %}
 {% endblock %}

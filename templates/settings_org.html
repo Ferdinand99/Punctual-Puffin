@@ -1,0 +1,69 @@
+{% extends "kit/settings_layout.html" %}
+{% import "kit/macros.html" as m %}
+
+{% block settings_content %}
+<link rel="stylesheet" href="/static/puffin.css">
+{% call m::page_header(tr("org.title"), tr("org.sub")) %}{% endcall %}
+
+<form class="form form-narrow" method="post" action="/settings/org">
+  <div class="card">
+    {{ m::field_text("name", tr("org.name"), form.name, "text", "", "", true, "organization", form.name_error) }}
+    <div class="field{% if !form.timezone_error.is_empty() %} is-invalid{% endif %}">
+      <label class="label" for="f-timezone">{{ tr("org.timezone") }}</label>
+      <select id="f-timezone" name="timezone" aria-describedby="f-timezone-help{% if !form.timezone_error.is_empty() %} f-timezone-error{% endif %}">
+        {%- for z in timezones %}
+        <option value="{{ z.value }}"{% if z.selected %} selected{% endif %}>{{ z.label }}</option>
+        {%- endfor %}
+      </select>
+      <p class="help" id="f-timezone-help">{{ tr("org.timezone_help") }}</p>
+      {%- if !form.timezone_error.is_empty() %}
+      <p class="field-error" id="f-timezone-error">{{ m::icon("alert-circle") }}{{ form.timezone_error }}</p>
+      {%- endif %}
+    </div>
+    <div class="field">
+      <label class="label" for="f-holiday_calendar">{{ tr("org.calendar") }}</label>
+      <select id="f-holiday_calendar" name="holiday_calendar" aria-describedby="f-holiday_calendar-help">
+        {%- for c in calendars %}
+        <option value="{{ c.value }}"{% if c.selected %} selected{% endif %}>{{ c.label }}</option>
+        {%- endfor %}
+      </select>
+      <p class="help" id="f-holiday_calendar-help">{{ tr("org.calendar_help") }}</p>
+      {%- if !form.calendar_error.is_empty() %}
+      <p class="field-error">{{ m::icon("alert-circle") }}{{ form.calendar_error }}</p>
+      {%- endif %}
+    </div>
+    {{ m::field_text("max_timer_hours", tr("org.max_hours"), form.max_timer_hours, "text", "12", tr("org.max_hours_help"), true, "off", form.max_hours_error) }}
+    <input type="hidden" name="admin_sees_all" value="false">
+    {{ m::switch("admin_sees_all", tr("org.admin_sees_all"), form.admin_sees_all, tr("org.admin_sees_all_help")) }}
+  </div>
+  <div class="form-actions">
+    {{ m::button(tr("common.save")) }}
+  </div>
+</form>
+
+<section class="section" aria-labelledby="people-title">
+  {% call m::section_head(tr("org.people"), tr1("org.people_sub", "year", year), "people-title") %}{% endcall %}
+  <div class="card card-flush">
+    <div class="table-wrap">
+      <table class="table table-stack" id="people">
+        <thead><tr>
+          <th>{{ tr("org.person") }}</th>
+          <th>{{ tr("org.target") }}</th>
+          <th>{{ tr1("org.vacation_days", "year", year) }}</th>
+          <th><span class="vh">{{ tr("common.actions") }}</span></th>
+        </tr></thead>
+        <tbody>
+          {%- for p in people %}
+          <tr>
+            <td class="td-primary">{{ p.name }}{% if !p.role.is_empty() %} <span class="badge">{{ p.role }}</span>{% endif %}</td>
+            <td data-label="{{ tr("org.target") }}" class="num">{% if p.target.is_empty() %}{{ tr("org.no_target") }}{% else %}{{ tr1("org.target_hours", "hours", p.target) }}{% endif %}</td>
+            <td data-label="{{ tr1("org.vacation_days", "year", year) }}" class="num">{{ p.vacation_days }}</td>
+            <td class="td-actions"><a class="btn btn-secondary btn-sm" href="{{ p.href }}">{{ m::icon("pencil") }}<span>{{ tr("common.edit") }}</span></a></td>
+          </tr>
+          {%- endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
+{% endblock %}

@@ -2,8 +2,10 @@
 //! entries and the week so far), the week list, the entry form with its
 //! breaks, and the timer buttons.
 //!
-//! Everyone sees and changes only their own entries (`crate::access`): another
-//! person's entry is "not found", never "forbidden".
+//! A person sees and changes their own entries; an administrator who may see
+//! everyone's time picks the person with `?user=<id>` (`crate::access`), and
+//! what they change is marked for the person to approve (`crate::review`).
+//! Another person's entry is otherwise "not found", never "forbidden".
 
 use std::collections::HashMap;
 
@@ -31,12 +33,13 @@ use super::{
 };
 use crate::Puffin;
 use crate::absences::{self, Absence, AbsenceRow, VacationView};
-use crate::access::{self, Want};
-use crate::audit::Actor;
-use crate::db::{ReviewReason, Source, Status};
+use crate::access::{self, Mode, Picker, Shown, Want};
+use crate::audit::{Actor, Subject};
+use crate::db::{ReviewReason, Source, Status, write};
 use crate::org::{self, ORG_ID, Org};
 use crate::period::{self, BreakError, BreakSpan, IsoWeek, TargetPlan};
 use crate::projects::{self, Project};
+use crate::review;
 use crate::summary::{self, AbsenceLine, Totals, WorkLine};
 
 /// The routes of the time pages and the timer buttons.
@@ -188,6 +191,15 @@ struct TodayPage {
     strip: WeekStrip,
     add_href: String,
     vacation: VacationView,
+    /// Not a viewer.
+    can_edit: bool,
+    /// The person's id when it is not the viewer (hidden fields), else empty.
+    user_field: String,
+    /// The person's name when it is not the viewer.
+    other_name: String,
+    picker: Option<Picker>,
+    /// `?user=<id>` for links that stay on the person's pages, else empty.
+    user_q: String,
 }
 
 #[derive(Template)]
@@ -201,6 +213,12 @@ struct WeekPage {
     is_this_week: bool,
     days: Vec<DayGroup>,
     strip: WeekStrip,
+    add_href: String,
+    /// The week shown (the picker keeps it).
+    week_field: String,
+    can_edit: bool,
+    other_name: String,
+    picker: Option<Picker>,
 }
 
 #[derive(Template)]
@@ -214,6 +232,13 @@ struct EditPage {
     info: Option<EntryInfo>,
     breaks: Vec<BreakRow>,
     break_form: BreakForm,
+    can_edit: bool,
+    /// Only the person deletes their entry.
+    can_delete: bool,
+    /// The person's id on a new entry for someone else (a hidden field).
+    user_field: String,
+    /// The person's name when it is not the viewer.
+    other_name: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -325,11 +350,12 @@ fn week_title(week: IsoWeek) -> String {
     )
 }
 
-fn week_href(week: IsoWeek) -> String {
-    format!("/entries?week={week}")
+/// The week list of `week`; `user_q` (`&user=<id>`) keeps another person's.
+fn week_href(week: IsoWeek, user_q: &str) -> String {
+    format!("/entries?week={week}{user_q}")
 }
 
-fn strip_of(week: IsoWeek, t: &Totals) -> WeekStrip {
+fn strip_of(week: IsoWeek, t: &Totals, user_q: &str) -> WeekStrip {
     let (target, deviation, deviation_class) = match (t.target_s, t.deviation_s) {
         (Some(target), Some(dev)) => (
             period::fmt_hours(target),
@@ -340,7 +366,7 @@ fn strip_of(week: IsoWeek, t: &Totals) -> WeekStrip {
     };
     WeekStrip {
         title: week_title(week),
-        href: week_href(week),
+        href: week_href(week, user_q),
         total: period::fmt_hours(logged_s(t)),
         counted: period::fmt_hours(t.sum_s()),
         target,
@@ -521,20 +547,46 @@ async fn load_org(core: &Core) -> ApiResult<Org> {
     core.with_conn(|c| org::org(c)).await
 }
 
-/// The entry `id`, if the user may do `want` with it; else "not found".
+/// The entry `id` and whose it is, if the user may do `want` with it; else
+/// "not found" (or "forbidden" for a change by a viewer).
 async fn load_entry(
     core: &Core,
     user: &CurrentUser,
     org: &Org,
     id: i64,
     want: Want,
-) -> ApiResult<Entry> {
-    let entry = core
-        .with_conn(move |c| super::get(c, ORG_ID, id))
+) -> ApiResult<(Entry, Mode)> {
+    let (viewer, org) = (user.clone(), org.clone());
+    core.with_conn(move |c| {
+        Ok(match super::get(c, ORG_ID, id)? {
+            Some(entry) => access::check(c, &viewer, &org, entry.user_id, want).map(|m| (entry, m)),
+            None => Err(ApiError::NotFound),
+        })
+    })
+    .await?
+}
+
+/// The person whose time is shown: `asked` (`?user=` or the form's `user`)
+/// when the user may see them, else "not found"; the user without it.
+async fn shown_person(
+    core: &Core,
+    user: &CurrentUser,
+    org: &Org,
+    asked: Option<String>,
+) -> ApiResult<Shown> {
+    let (viewer, org2) = (user.clone(), org.clone());
+    core.with_conn(move |c| access::shown(c, &viewer, &org2, asked.as_deref()))
         .await?
-        .ok_or(ApiError::NotFound)?;
-    access::check(user, org, entry.user_id, want)?;
-    Ok(entry)
+        .ok_or(ApiError::NotFound)
+}
+
+/// The person's id as a hidden form field when it is not the user.
+fn user_field(shown: &Shown) -> String {
+    if shown.is_other() {
+        shown.user_id.to_string()
+    } else {
+        String::new()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -546,10 +598,13 @@ async fn today(
     Extension(puffin): Extension<Puffin>,
     user: CurrentUser,
     jar: SignedCookieJar,
+    uri: Uri,
 ) -> ApiResult<(SignedCookieJar, HtmlTemplate<TodayPage>)> {
     let now = puffin.clock.now();
-    let uid = user.id;
     let org = load_org(&core).await?;
+    let shown = shown_person(&core, &user, &org, query_value(&uri, "user")).await?;
+    let uid = shown.user_id;
+    let user_q = shown.query('&');
     let tz = period::tz_of(&org);
     let today = period::local_date(now, &tz);
     let week = period::iso_week(today);
@@ -632,9 +687,14 @@ async fn today(
             rows,
             absences: absence_rows,
             day_total: period::fmt_hours(logged_s(&day_totals)),
-            strip: strip_of(week, &week_totals),
-            add_href: format!("/entries/new?start={today}"),
+            strip: strip_of(week, &week_totals, &user_q),
+            add_href: format!("/entries/new?start={today}{user_q}"),
             vacation,
+            can_edit: user.can_edit(),
+            user_field: user_field(&shown),
+            user_q: shown.query('?'),
+            other_name: shown.other_name,
+            picker: shown.picker,
         }),
     ))
 }
@@ -651,8 +711,10 @@ async fn week_page(
     uri: Uri,
 ) -> ApiResult<(SignedCookieJar, HtmlTemplate<WeekPage>)> {
     let now = puffin.clock.now();
-    let uid = user.id;
     let org = load_org(&core).await?;
+    let shown = shown_person(&core, &user, &org, query_value(&uri, "user")).await?;
+    let uid = shown.user_id;
+    let user_q = shown.query('&');
     let tz = period::tz_of(&org);
     let this_week = period::iso_week(period::local_date(now, &tz));
     let week = query_value(&uri, "week")
@@ -699,7 +761,7 @@ async fn week_page(
                 .filter(|a| a.day == d)
                 .map(absences::row_of)
                 .collect(),
-            add_href: format!("/entries/new?start={d}"),
+            add_href: format!("/entries/new?start={d}{user_q}"),
             holiday: period::is_holiday(cal, d),
         })
         .collect();
@@ -710,12 +772,17 @@ async fn week_page(
         HtmlTemplate(WeekPage {
             ctx,
             title,
-            prev_href: week_href(week.prev()),
-            next_href: week_href(week.next()),
-            this_week_href: week_href(this_week),
+            prev_href: week_href(week.prev(), &user_q),
+            next_href: week_href(week.next(), &user_q),
+            this_week_href: week_href(this_week, &user_q),
             is_this_week: week == this_week,
             days: groups,
-            strip: strip_of(week, &week_totals),
+            strip: strip_of(week, &week_totals, &user_q),
+            add_href: format!("/entries/new{}", shown.query('?')),
+            week_field: week.to_string(),
+            can_edit: user.can_edit(),
+            other_name: shown.other_name,
+            picker: shown.picker,
         }),
     ))
 }
@@ -778,6 +845,27 @@ fn new_form(start: Option<String>, today: civil::Date) -> EntryForm {
     form
 }
 
+/// Whose entry the edit page shows: the mode and the person.
+#[derive(Clone, Copy)]
+struct Whose {
+    mode: Mode,
+    person: i64,
+}
+
+impl Whose {
+    fn of(entry: &Entry, mode: Mode) -> Self {
+        Whose {
+            mode,
+            person: entry.user_id,
+        }
+    }
+
+    /// `&user=<id>` for another person's pages, else empty.
+    fn user_q(&self) -> String {
+        access::user_query(self.person, self.mode, '&')
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn render_edit(
     core: &Core,
@@ -785,13 +873,14 @@ async fn render_edit(
     jar: &SignedCookieJar,
     tz: &TimeZone,
     now: Timestamp,
+    whose: Whose,
     form: EntryForm,
     entry: Option<&Entry>,
     break_form: BreakForm,
 ) -> ApiResult<(SignedCookieJar, HtmlTemplate<EditPage>)> {
     let current_project = entry.and_then(|e| e.project_id);
     let entry_id = entry.map(|e| e.id);
-    let (all, breaks) = core
+    let (all, breaks, other_name) = core
         .with_conn(move |c| {
             let mut all = projects::list(c, ORG_ID, false)?;
             // An archived project stays on the entry that has it.
@@ -805,7 +894,13 @@ async fn render_edit(
                 Some(id) => breaks::breaks_for(c, ORG_ID, id)?,
                 None => Vec::new(),
             };
-            Ok((all, breaks))
+            let other_name = match whose.mode {
+                Mode::Own => String::new(),
+                Mode::Other => org::member(c, whose.person)?
+                    .map(|m| m.display_name)
+                    .unwrap_or_default(),
+            };
+            Ok((all, breaks, other_name))
         })
         .await?;
     let info = entry.map(|e| EntryInfo {
@@ -828,8 +923,14 @@ async fn render_edit(
         None => i18n::t("entries.add_title"),
     };
     let back_href = match entry {
-        Some(e) => week_href(period::iso_week(period::local_date(e.start, tz))),
-        None => "/entries".to_string(),
+        Some(e) => week_href(
+            period::iso_week(period::local_date(e.start, tz)),
+            &whose.user_q(),
+        ),
+        None => format!(
+            "/entries{}",
+            access::user_query(whose.person, whose.mode, '?')
+        ),
     };
     let (ctx, jar) = PageCtx::build(core, Some(user), jar, title, "entries", "").await;
     let projects = choices(&all, form.project_id);
@@ -844,6 +945,14 @@ async fn render_edit(
             info,
             breaks: break_rows,
             break_form,
+            can_edit: user.can_edit(),
+            can_delete: user.can_edit() && whose.mode == Mode::Own,
+            user_field: if entry.is_none() && whose.mode == Mode::Other {
+                whose.person.to_string()
+            } else {
+                String::new()
+            },
+            other_name,
         }),
     ))
 }
@@ -863,6 +972,22 @@ fn break_label(b: &Break, tz: &TimeZone) -> String {
     }
 }
 
+/// The person a new entry is for (`user` in the query or the form), if the
+/// user may add one for them.
+async fn new_for(
+    core: &Core,
+    user: &CurrentUser,
+    org: &Org,
+    asked: Option<String>,
+) -> ApiResult<Whose> {
+    let shown = shown_person(core, user, org, asked).await?;
+    access::require_write(user)?;
+    Ok(Whose {
+        mode: shown.mode,
+        person: shown.user_id,
+    })
+}
+
 async fn new_page(
     State(core): State<Core>,
     Extension(puffin): Extension<Puffin>,
@@ -871,7 +996,9 @@ async fn new_page(
     uri: Uri,
 ) -> ApiResult<impl IntoResponse> {
     let now = puffin.clock.now();
-    let tz = period::tz_of(&load_org(&core).await?);
+    let org = load_org(&core).await?;
+    let whose = new_for(&core, &user, &org, query_value(&uri, "user")).await?;
+    let tz = period::tz_of(&org);
     let form = new_form(query_value(&uri, "start"), period::local_date(now, &tz));
     render_edit(
         &core,
@@ -879,6 +1006,7 @@ async fn new_page(
         &jar,
         &tz,
         now,
+        whose,
         form,
         None,
         BreakForm::default(),
@@ -886,11 +1014,18 @@ async fn new_page(
     .await
 }
 
-/// After a save: back to the week the entry is in.
-fn saved(jar: SignedCookieJar, key: &'static str, start: Timestamp, tz: &TimeZone) -> Response {
+/// After a save: back to the week the entry is in (another person's week
+/// for them, `user_q`).
+fn saved(
+    jar: SignedCookieJar,
+    key: &'static str,
+    start: Timestamp,
+    tz: &TimeZone,
+    user_q: &str,
+) -> Response {
     let jar = flash(jar, "success", i18n::t(key));
     let week = period::iso_week(period::local_date(start, tz));
-    (jar, Redirect::to(&week_href(week))).into_response()
+    (jar, Redirect::to(&week_href(week, user_q))).into_response()
 }
 
 async fn create(
@@ -901,7 +1036,9 @@ async fn create(
     body: Bytes,
 ) -> ApiResult<Response> {
     let now = puffin.clock.now();
-    let tz = period::tz_of(&load_org(&core).await?);
+    let org = load_org(&core).await?;
+    let whose = new_for(&core, &user, &org, form_value(&body, "user")).await?;
+    let tz = period::tz_of(&org);
     let mut form = read_form(&body, new_form(None, period::local_date(now, &tz)));
     let key = match form_times(&form, &tz) {
         Err(key) => key,
@@ -913,22 +1050,20 @@ async fn create(
                 end,
                 tag_ids: Vec::new(),
             };
-            let uid = user.id;
+            let (actor, person) = (Actor::User(user.id), whose.person);
             let added = core
                 .with_conn(move |c| {
-                    Ok(super::insert(
-                        c,
-                        now,
-                        Actor::User(uid),
-                        ORG_ID,
-                        uid,
-                        &input,
-                        Source::Manual,
-                    ))
+                    Ok(write(c, || {
+                        let id =
+                            super::insert(c, now, actor, ORG_ID, person, &input, Source::Manual)?;
+                        // Made by someone else: the person approves it.
+                        review::created_by_other(c, now, actor, ORG_ID, Subject::Entry(id))?;
+                        Ok::<_, EntryError>(id)
+                    }))
                 })
                 .await?;
             match added {
-                Ok(_) => return Ok(saved(jar, "entries.added", start, &tz)),
+                Ok(_) => return Ok(saved(jar, "entries.added", start, &tz, &whose.user_q())),
                 Err(e) => error_key(&e).ok_or_else(|| fatal(e))?,
             }
         }
@@ -940,6 +1075,7 @@ async fn create(
         &jar,
         &tz,
         now,
+        whose,
         form,
         None,
         BreakForm::default(),
@@ -957,7 +1093,7 @@ async fn edit_page(
 ) -> ApiResult<impl IntoResponse> {
     let org = load_org(&core).await?;
     let tz = period::tz_of(&org);
-    let entry = load_entry(&core, &user, &org, id, Want::View).await?;
+    let (entry, mode) = load_entry(&core, &user, &org, id, Want::View).await?;
     let form = form_of(&entry, &tz);
     render_edit(
         &core,
@@ -965,6 +1101,7 @@ async fn edit_page(
         &jar,
         &tz,
         puffin.clock.now(),
+        Whose::of(&entry, mode),
         form,
         Some(&entry),
         BreakForm::default(),
@@ -983,7 +1120,8 @@ async fn save(
     let now = puffin.clock.now();
     let org = load_org(&core).await?;
     let tz = period::tz_of(&org);
-    let entry = load_entry(&core, &user, &org, id, Want::Edit).await?;
+    let (entry, mode) = load_entry(&core, &user, &org, id, Want::Edit).await?;
+    let whose = Whose::of(&entry, mode);
     let mut form = read_form(&body, form_of(&entry, &tz));
     move_end_date(&mut form, &form_of(&entry, &tz));
     let key = match form_times(&form, &tz).map(|times| keep_stored(&form, &entry, &tz, times)) {
@@ -1002,11 +1140,18 @@ async fn save(
                         end,
                         tag_ids: tag_ids(c, id)?,
                     };
-                    Ok(super::update(c, now, actor, ORG_ID, id, &input))
+                    Ok(review::by_other(
+                        c,
+                        now,
+                        actor,
+                        ORG_ID,
+                        Subject::Entry(id),
+                        || super::update(c, now, actor, ORG_ID, id, &input),
+                    ))
                 })
                 .await?;
             match result {
-                Ok(()) => return Ok(saved(jar, "entries.saved", start, &tz)),
+                Ok(()) => return Ok(saved(jar, "entries.saved", start, &tz, &whose.user_q())),
                 Err(e) => error_key(&e).ok_or_else(|| fatal(e))?,
             }
         }
@@ -1018,6 +1163,7 @@ async fn save(
         &jar,
         &tz,
         now,
+        whose,
         form,
         Some(&entry),
         BreakForm::default(),
@@ -1095,12 +1241,16 @@ async fn delete_entry(
     let now = puffin.clock.now();
     let org = load_org(&core).await?;
     let tz = period::tz_of(&org);
-    let entry = load_entry(&core, &user, &org, id, Want::Edit).await?;
+    let (entry, mode) = load_entry(&core, &user, &org, id, Want::Edit).await?;
+    // A deletion leaves nothing to approve: only the person deletes.
+    if mode == Mode::Other {
+        return Err(ApiError::Forbidden);
+    }
     let actor = Actor::User(user.id);
     core.with_conn(move |c| Ok(super::delete(c, now, actor, ORG_ID, id)))
         .await?
         .map_err(fatal)?;
-    Ok(saved(jar, "entries.deleted", entry.start, &tz))
+    Ok(saved(jar, "entries.deleted", entry.start, &tz, ""))
 }
 
 // ---------------------------------------------------------------------------
@@ -1164,14 +1314,23 @@ async fn add_break(
     let now = puffin.clock.now();
     let org = load_org(&core).await?;
     let tz = period::tz_of(&org);
-    let entry = load_entry(&core, &user, &org, id, Want::Edit).await?;
+    let (entry, mode) = load_entry(&core, &user, &org, id, Want::Edit).await?;
     let (mut break_form, span) = read_break(&body, &entry, &tz, now);
     let key = match span {
         Err(key) => key,
         Ok(span) => {
             let actor = Actor::User(user.id);
             let added = core
-                .with_conn(move |c| Ok(breaks::add_break(c, now, actor, ORG_ID, id, span)))
+                .with_conn(move |c| {
+                    Ok(review::by_other(
+                        c,
+                        now,
+                        actor,
+                        ORG_ID,
+                        Subject::Entry(id),
+                        || breaks::add_break(c, now, actor, ORG_ID, id, span),
+                    ))
+                })
                 .await?;
             match added {
                 Ok(_) => {
@@ -1184,7 +1343,19 @@ async fn add_break(
     };
     break_form.error = i18n::t(key).to_string();
     let form = form_of(&entry, &tz);
-    let page = render_edit(&core, &user, &jar, &tz, now, form, Some(&entry), break_form).await?;
+    let whose = Whose::of(&entry, mode);
+    let page = render_edit(
+        &core,
+        &user,
+        &jar,
+        &tz,
+        now,
+        whose,
+        form,
+        Some(&entry),
+        break_form,
+    )
+    .await?;
     Ok((StatusCode::UNPROCESSABLE_ENTITY, page).into_response())
 }
 
@@ -1199,9 +1370,18 @@ async fn delete_break(
     let org = load_org(&core).await?;
     load_entry(&core, &user, &org, id, Want::Edit).await?;
     let actor = Actor::User(user.id);
-    core.with_conn(move |c| Ok(breaks::delete_break(c, now, actor, ORG_ID, id, bid)))
-        .await?
-        .map_err(fatal)?;
+    core.with_conn(move |c| {
+        Ok(review::by_other(
+            c,
+            now,
+            actor,
+            ORG_ID,
+            Subject::Entry(id),
+            || breaks::delete_break(c, now, actor, ORG_ID, id, bid),
+        ))
+    })
+    .await?
+    .map_err(fatal)?;
     let jar = flash(jar, "success", i18n::t("breaks.deleted"));
     Ok((jar, Redirect::to(&format!("/entries/{id}"))).into_response())
 }
@@ -1229,6 +1409,7 @@ async fn timer_start(
     jar: SignedCookieJar,
     body: Bytes,
 ) -> ApiResult<Response> {
+    access::require_write(&user)?;
     let now = puffin.clock.now();
     let project_id = project_field(&body);
     let description = form_value(&body, "description").unwrap_or_default();
@@ -1252,30 +1433,54 @@ async fn timer_start(
     }
 }
 
+/// Stops the user's running entry, or with `user=<id>` in the form, the
+/// running entry of a person an administrator may change: that stop is by
+/// another ([`timer::StopReason::Other`]), so the person looks at it.
 async fn timer_stop(
     State(core): State<Core>,
     Extension(puffin): Extension<Puffin>,
     user: CurrentUser,
     jar: SignedCookieJar,
+    body: Bytes,
 ) -> ApiResult<Response> {
     let now = puffin.clock.now();
-    let uid = user.id;
+    let org = load_org(&core).await?;
+    let shown = shown_person(&core, &user, &org, form_value(&body, "user")).await?;
+    access::require_write(&user)?;
+    let (actor, person, mode) = (Actor::User(user.id), shown.user_id, shown.mode);
     let stopped = core
         .with_conn(move |c| {
-            Ok(timer::stop_timer(
-                c,
-                now,
-                Actor::User(uid),
-                ORG_ID,
-                uid,
-                timer::StopReason::Person,
-            ))
+            Ok(match mode {
+                Mode::Own => {
+                    timer::stop_timer(c, now, actor, ORG_ID, person, timer::StopReason::Person)
+                }
+                // A stop by another never drops the person's entry: one that
+                // started this very second is left running ("just started").
+                Mode::Other => write(c, || {
+                    if running(c, ORG_ID, person)?
+                        .is_some_and(|e| e.start >= super::whole_second(now))
+                    {
+                        return Err(EntryError::JustStarted);
+                    }
+                    timer::stop_timer(c, now, actor, ORG_ID, person, timer::StopReason::Other)
+                }),
+            })
         })
         .await?;
+    let home = format!("/{}", shown.query('?'));
     match stopped {
-        Ok(Some(_)) => Ok(to_today(jar, "success", "timer.stopped")),
-        Ok(None) => Ok(Redirect::to("/").into_response()),
-        Err(e) => timer_failed(jar, e),
+        Ok(Some(_)) => Ok((
+            flash(jar, "success", i18n::t("timer.stopped")),
+            Redirect::to(&home),
+        )
+            .into_response()),
+        Ok(None) => Ok(Redirect::to(&home).into_response()),
+        Err(e) => match error_key(&e) {
+            Some(key) => {
+                Ok((flash(jar, "error", i18n::t(key)), Redirect::to(&home)).into_response())
+            }
+            None => Err(fatal(e)),
+        },
     }
 }
 
@@ -1285,6 +1490,7 @@ async fn timer_break(
     user: CurrentUser,
     jar: SignedCookieJar,
 ) -> ApiResult<Response> {
+    access::require_write(&user)?;
     let now = puffin.clock.now();
     let uid = user.id;
     let toggled = core

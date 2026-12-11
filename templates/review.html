@@ -1,0 +1,89 @@
+{% extends "kit/layout.html" %}
+{% import "kit/macros.html" as m %}
+
+{% block content %}
+<link rel="stylesheet" href="/static/puffin.css">
+{%- if other_name.is_empty() %}
+{% call m::page_header(tr("review.title"), tr("review.sub")) %}{% endcall %}
+{%- else %}
+{% call m::page_header(tr("review.title"), tr1("review.sub_other", "name", other_name)) %}{% endcall %}
+{%- endif %}
+
+{%- if let Some(p) = picker %}
+<form class="toolbar pf-picker" method="get" action="/review">
+  <label class="label" for="f-user">{{ tr("people.show") }}</label>
+  <select id="f-user" name="user">
+    {%- for c in p.people %}
+    <option value="{{ c.id }}"{% if c.selected %} selected{% endif %}>{{ c.name }}</option>
+    {%- endfor %}
+  </select>
+  {{ m::button(tr("people.go"), "secondary", "", "submit", "sm") }}
+</form>
+{%- endif %}
+{%- if !other_name.is_empty() %}
+{{ m::callout("info", tr1("review.other_note", "name", other_name)) }}
+{%- endif %}
+
+{%- if weeks.is_empty() %}
+{{ m::empty_state("check-circle", tr("review.empty_title"), tr("review.empty_text")) }}
+{%- else %}
+<p class="section-foot">{{ tr1("review.count", "count", count) }}</p>
+{%- for w in weeks %}
+<section class="section" aria-label="{{ w.title }}">
+  <div class="section-head">
+    <div><h2 class="section-title">{{ w.title }}</h2></div>
+    {%- if can_act %}
+    <form method="post" action="/review/approve-week" class="toolbar">
+      <input type="hidden" name="week" value="{{ w.week }}">
+      <button type="submit" class="btn btn-secondary btn-sm" aria-label="{{ tr1("review.approve_week_of", "week", w.title) }}">{{ m::icon("check") }}<span>{{ tr("review.approve_week") }}</span></button>
+    </form>
+    {%- endif %}
+  </div>
+  <ul class="list" role="list">
+    {%- for r in w.rows %}
+    <li class="list-row pf-review" id="review-{{ r.kind }}-{{ r.id }}">
+      <span class="pf-dot{% if !r.color.is_empty() %} pf-dot-{{ r.color }}{% else %} pf-dot-none{% endif %}" aria-hidden="true"></span>
+      <span class="list-main">
+        <a class="list-title list-title-wrap" href="{{ r.href }}">{{ r.title }}</a>
+        <span class="list-sub"><span class="num">{{ r.when }}</span> · <span class="num">{{ r.hours }}</span></span>
+        <span class="pf-badges">
+          <span class="badge pf-badge-review">{{ r.reason }}</span>
+          {%- if !r.first_reason.is_empty() %}
+          <span class="badge pf-badge-review">{{ r.first_reason }}</span>
+          {%- endif %}
+          {%- if !r.changed_by.is_empty() %}
+          {%- if r.added_by_other %}
+          <span class="badge">{{ tr1("review.added_by", "name", r.changed_by) }}</span>
+          {%- else %}
+          <span class="badge">{{ tr1("review.changed_by", "name", r.changed_by) }}</span>
+          {%- endif %}
+          {%- endif %}
+        </span>
+        {%- if !r.before.is_empty() %}
+        <span class="list-sub pf-review-before">{{ tr1("review.before", "text", r.before) }}</span>
+        {%- endif %}
+      </span>
+      {%- if can_act %}
+      <span class="list-trail pf-review-actions">
+        <form method="post" action="/review/approve">
+          <input type="hidden" name="kind" value="{{ r.kind }}">
+          <input type="hidden" name="id" value="{{ r.id }}">
+          <button type="submit" class="btn btn-primary btn-sm" aria-label="{{ tr1("review.approve_one", "item", r.label) }}">{{ m::icon("check") }}<span>{{ tr("review.approve") }}</span></button>
+        </form>
+        {%- if r.can_revert %}
+        <form method="post" action="/review/revert" data-confirm="{% if r.added_by_other %}{{ tr("review.revert_added_q") }}{% else %}{{ tr("review.revert_q") }}{% endif %}">
+          <input type="hidden" name="kind" value="{{ r.kind }}">
+          <input type="hidden" name="id" value="{{ r.id }}">
+          <button type="submit" class="btn btn-secondary btn-sm" aria-label="{{ tr1("review.revert_one", "item", r.label) }}">{{ m::icon("refresh") }}<span>{{ tr("review.revert") }}</span></button>
+        </form>
+        {%- endif %}
+        <a class="btn btn-plain btn-sm" href="{{ r.href }}" aria-label="{{ tr1("review.fix_one", "item", r.label) }}">{{ m::icon("pencil") }}<span>{{ tr("review.fix") }}</span></a>
+      </span>
+      {%- endif %}
+    </li>
+    {%- endfor %}
+  </ul>
+</section>
+{%- endfor %}
+{%- endif %}
+{% endblock %}

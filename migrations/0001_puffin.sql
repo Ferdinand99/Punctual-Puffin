@@ -5,12 +5,12 @@
 -- Every `id` is AUTOINCREMENT: the audit log points at rows by id, so an id
 -- must never be given again after its row is deleted.
 
--- The organisation: one row, id 1. Its time zone is used for display, day
--- limits and weeks.
+-- The organisation: one row, id 1. Its time zone is the kit's `timezone`
+-- setting (one source: `org::timezone`), used for display, day limits and
+-- weeks.
 CREATE TABLE organisations (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,
-    timezone TEXT NOT NULL DEFAULT 'Europe/Oslo',
     admin_sees_all INTEGER NOT NULL DEFAULT 1,
     max_timer_hours INTEGER NOT NULL DEFAULT 12 CHECK (max_timer_hours BETWEEN 1 AND 24),
     -- The public holidays that lower the weekly target: 'no' (Norway) or 'none'.

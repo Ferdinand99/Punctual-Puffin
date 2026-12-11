@@ -9,6 +9,7 @@
 
 pub mod absences;
 pub mod access;
+pub mod admin;
 pub mod audit;
 pub mod clock;
 pub mod config;
@@ -19,6 +20,7 @@ pub mod org;
 pub mod period;
 pub mod product;
 pub mod projects;
+pub mod review;
 pub mod server;
 pub mod summary;
 pub mod zones;
@@ -120,6 +122,8 @@ pub fn router(puffin: Puffin) -> Router {
         .merge(absences::router())
         .merge(me::router())
         .merge(projects::router())
+        .merge(review::router())
+        .merge(admin::router())
         .merge(kit_pages::router())
         .route_layer(from_fn_with_state(core.clone(), guard::require_auth));
     // Programs, not browsers: the machine headers on every answer.
