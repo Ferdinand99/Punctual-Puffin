@@ -246,13 +246,15 @@ CREATE TABLE zone_refusals (
 );
 CREATE INDEX zone_refusals_user ON zone_refusals(user_id);
 
--- Stays whose zone entry was deleted, from the stay's start to the end of
--- what was deleted: no stay of the zone that overlaps one is made again.
+-- Hours of a zone stay whose entries the person deleted (from_at to
+-- zone_end_at): never made into an entry again. zone_end_at NULL: a running
+-- entry was deleted, so the rest of that stay is covered too.
 CREATE TABLE zone_tombstones (
     zone_id INTEGER NOT NULL REFERENCES zones(id) ON DELETE CASCADE,
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     zone_start_at TEXT NOT NULL,
-    zone_end_at TEXT NOT NULL,
+    from_at TEXT NOT NULL,
+    zone_end_at TEXT,
     created_at TEXT NOT NULL,
     PRIMARY KEY (zone_id, zone_start_at)
 );

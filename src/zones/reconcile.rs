@@ -21,9 +21,17 @@
 //!   in the same second or later, or a person took it over), the refusal is
 //!   always recorded (`zone_refusals`, once per stay) and the other entries
 //!   that are still ok and not taken over are marked that one time.
-//! - A deleted zone entry leaves a tombstone over its stay
-//!   (`zone_tombstones`, start to end): no stay of the zone that overlaps it
-//!   is made again, also when late events move the stay's start.
+//! - A deleted zone entry leaves a tombstone over its hours
+//!   (`zone_tombstones`: the entry's start to its end, or for a running one
+//!   the rest of its stay): those hours are never made into an entry again,
+//!   also when late events move the stay's start; the rest of a stay around
+//!   them is made, marked `late_event`.
+//! - A person's entry that takes over from a zone entry (a timer started
+//!   inside the zone) does so for its own length: when it ends and the stay
+//!   goes on, the zone makes a new piece from its end, as normal use. A
+//!   stay that grows again after a piece was cut back gets new pieces for
+//!   the rest, marked `possible_duplicate`. A piece the person ended
+//!   otherwise (Stop, a new end) keeps their end of the stay.
 //! - Only what lies after the zone last started making entries
 //!   (`zones.active_since`: made, switched on, linked to a project, or its
 //!   project unarchived) is made. A stay that went on at that moment is made
@@ -34,7 +42,9 @@
 //!   entry that was closed already is marked `late_event` (also when it was
 //!   `auto_closed`); an open entry that closes at its deadline is marked
 //!   `auto_closed`. A piece that the stay no longer reaches (it now ends
-//!   before the piece began) is removed (`discard` in the audit log).
+//!   before the piece began) is removed (`discard` in the audit log, with
+//!   its breaks), unless a person changed it: then it is kept and marked
+//!   `late_event`. An entry never starts after now.
 //! - An entry no derived entry belongs to is never deleted. When it is open
 //!   and the log no longer has the person inside, it is closed where the log
 //!   last had them (the end of the derived entry over its start, else the
@@ -43,6 +53,12 @@
 //! - An entry a person has taken over (`locked`) keeps its times. It is
 //!   marked `late_event` when news in the log has the person out before the
 //!   entry ends, or no longer inside at its start.
+//!
+//! Late events for hours before the zone last started making entries are
+//! not made into entries (a known limit): `active_since` keeps only the
+//! latest start, so a stay that began while the zone was live, but whose
+//! events come in after the zone was switched off or unlinked (or its
+//! project archived) and on again, is recorded only from then on.
 //!
 //! An existing entry is only marked for news: the derived answer is compared
 //! with the one the log gave with the events received before the entry was
@@ -66,7 +82,7 @@ use super::Zone;
 use super::machine::{self, ACT_WINDOW, Derived, Ev, Kind, LOOKBACK, Rules, derive_window};
 use crate::audit::Actor;
 use crate::db::{ReviewReason, Status, parse_ts_at, ts, whole_seconds, write};
-use crate::entries::breaks::fit_breaks;
+use crate::entries::breaks::{breaks_for, fit_breaks, snapshot_all};
 use crate::entries::timer::{StopReason, stop_timer_at};
 use crate::entries::{self, Entry, audit, snapshot, tag_ids};
 
@@ -241,9 +257,9 @@ impl<'a> Run<'a> {
         for d in &act {
             if let Some((last, earlier)) = pieces_of(d).split_last() {
                 for p in earlier {
-                    self.earlier_piece(p, d)?;
+                    self.earlier_piece(p, d, open_elsewhere)?;
                 }
-                self.matched(last, d)?;
+                self.matched(last, d, open_elsewhere)?;
             }
         }
         for x in &existing {
@@ -251,20 +267,30 @@ impl<'a> Run<'a> {
                 self.unmatched(x, open_elsewhere)?;
             }
         }
-        // Make what has no entry yet: a new stay, and the part of a stay that
+        // Make what has no entry yet: a new stay; the part of a stay that
         // went on when the zone started making entries (`active_since`),
-        // which is marked for review. Nothing from before it.
+        // which is marked for review (nothing from before it); and the rest
+        // of a stay that went on past its last piece.
         let since = self.zone.active_since;
         for d in &act {
             if d.end.is_some_and(|end| end <= since) {
                 continue;
             }
             let pieces = pieces_of(d);
-            if pieces.is_empty() {
-                let reason = (d.start < since).then_some(ReviewReason::LateEvent);
-                self.make(d, d.start.max(since), reason)?;
-            } else if d.start < since && pieces.iter().all(|p| p.entry.start < since) {
-                self.make(d, since, Some(ReviewReason::LateEvent))?;
+            match pieces.last() {
+                None => {
+                    let reason = (d.start < since).then_some(ReviewReason::LateEvent);
+                    self.make(d, d.start.max(since), reason)?;
+                }
+                Some(_)
+                    if d.start < since
+                        && pieces
+                            .iter()
+                            .all(|p| p.entry.start < since && p.entry.end.is_some()) =>
+                {
+                    self.make(d, since, Some(ReviewReason::LateEvent))?;
+                }
+                Some(last) => self.grow(last.entry.id, d)?,
             }
         }
         Ok(())
@@ -367,7 +393,12 @@ impl<'a> Run<'a> {
     /// A piece of a stay that other entries cut into, other than its last:
     /// its end stays where the next entry began, unless the stay now ends
     /// before it.
-    fn earlier_piece(&mut self, x: &Seen, d: &Derived) -> rusqlite::Result<()> {
+    fn earlier_piece(
+        &mut self,
+        x: &Seen,
+        d: &Derived,
+        open_elsewhere: bool,
+    ) -> rusqlite::Result<()> {
         let e = &x.entry;
         let (Some(stay_end), Some(end)) = (d.end, e.end) else {
             return Ok(());
@@ -382,7 +413,7 @@ impl<'a> Run<'a> {
             return Ok(());
         }
         if stay_end <= e.start {
-            return self.discard(e);
+            return self.gone(x, open_elsewhere);
         }
         set_end(
             self.conn,
@@ -397,7 +428,7 @@ impl<'a> Run<'a> {
 
     /// An entry and the derived entry of its stay (the last piece, when other
     /// entries cut the stay into pieces).
-    fn matched(&mut self, x: &Seen, d: &Derived) -> rusqlite::Result<()> {
+    fn matched(&mut self, x: &Seen, d: &Derived, open_elsewhere: bool) -> rusqlite::Result<()> {
         let e = &x.entry;
         if e.locked {
             // The person's times stand. Ask them only when news has the person
@@ -415,7 +446,7 @@ impl<'a> Run<'a> {
         // The stay now ends before this piece of it began (a piece starts
         // after another entry, see `make`): nothing of it is left.
         if d.end.is_some_and(|end| end <= e.start) {
-            return self.discard(e);
+            return self.gone(x, open_elsewhere);
         }
         let want = d.end;
         if e.end == want {
@@ -437,7 +468,10 @@ impl<'a> Run<'a> {
                 if old <= self.zone.active_since {
                     return Ok(());
                 }
+                // Nor over another entry, or over hours the person deleted.
+                let tombs = self.tombstone_blocks(d)?;
                 !self.overlapping(old, new, Some(e.id))?.is_empty()
+                    || tombs.iter().any(|t| overlaps(*t, old, new))
             }
             (None, None) => return Ok(()),
         };
@@ -516,17 +550,17 @@ impl<'a> Run<'a> {
         from: Timestamp,
         reason: Option<ReviewReason>,
     ) -> rusqlite::Result<()> {
-        if self.tombstoned(d)? {
-            return Ok(());
-        }
         let others = self.overlapping(from, d.end, None)?;
-        if others.is_empty() {
+        let tombs = self.tombstone_blocks(d)?;
+        let deleted = tombs.iter().any(|t| overlaps(*t, from, d.end));
+        if others.is_empty() && !deleted {
             return self.create(d, from, d.end, reason);
         }
         // An open zone entry stops the running entry that started before it,
         // as a stop by another. In the same second it would end where it
         // starts: it is left alone, and so is an entry a person took over.
         if let [r] = others.as_slice()
+            && !deleted
             && from == d.start
             && d.end.is_none()
             && r.entry.end.is_none()
@@ -549,60 +583,143 @@ impl<'a> Run<'a> {
             }
             return self.create(d, d.start, d.end, None);
         }
-        // Every piece of the stay that no other entry covers becomes an
-        // entry (closed pieces under a minute are left out); the last runs
-        // on while the stay does and nothing comes after it.
-        // A gap between two of the zone's own entries is left alone: they
-        // are the same stay, seen from another phase (see the module).
-        let own = |y: &Seen| y.entry.zone_id == Some(self.zone.id);
-        let until = d.end.unwrap_or(self.now);
-        let mut pieces: Vec<(Timestamp, Option<Timestamp>)> = Vec::new();
-        let mut at = Some(from);
-        let mut after_own = false;
-        for y in &others {
-            let Some(free) = at else { break };
-            if y.entry.start > free && !(after_own && own(y)) {
-                pieces.push((free, Some(y.entry.start.min(until))));
+        let pieces = self.pieces(d, from, &others, &tombs);
+        if pieces.is_empty() {
+            if others.is_empty() {
+                // Only hours the person deleted.
+                return Ok(());
             }
-            at = y.entry.end.map(|end| end.max(free));
-            after_own = own(y);
-        }
-        if let Some(free) = at.filter(|free| *free < until || (d.end.is_none() && *free <= until)) {
-            pieces.push((free, d.end));
-        }
-        pieces.retain(|(start, end)| {
-            end.is_none_or(|end| end.as_second() - start.as_second() >= MIN_PIECE_SECONDS)
-        });
-        // The other entries are asked about once: when the pieces are made,
-        // or when the refusal (no piece) is first recorded. The refusal is
-        // recorded whatever state they are in.
-        let first = if pieces.is_empty() {
-            self.conn.execute(
+            // Record the refusal (always), and ask about the other entries
+            // the first time. Its own zone's entries are the same stay.
+            let first = self.conn.execute(
                 "INSERT OR IGNORE INTO zone_refusals (zone_id, user_id, zone_start_at, created_at)
                  VALUES (?1, ?2, ?3, ?4)",
                 params![self.zone.id, self.zone.user_id, ts(d.start), ts(self.now)],
-            )? == 1
+            )? == 1;
+            if first {
+                self.flag_others(&others)?;
+            }
+            return Ok(());
+        }
+        // Pieces between other entries may double them: marked, and the
+        // other entries are asked about once. Pieces next to deleted hours
+        // only are marked as late.
+        let piece_reason = if others.is_empty() {
+            reason.or(Some(ReviewReason::LateEvent))
         } else {
-            true
+            Some(ReviewReason::PossibleDuplicate)
         };
         for (start, end) in pieces {
-            self.create(d, start, end, Some(ReviewReason::PossibleDuplicate))?;
+            self.create(d, start, end, piece_reason)?;
         }
-        if first {
-            // Its own zone's entries are the same stay.
-            for y in others {
-                let e = &y.entry;
-                if e.zone_id != Some(self.zone.id) && !e.locked && e.status == Status::Ok {
-                    self.flag(e, ReviewReason::PossibleDuplicate)?;
-                }
+        self.flag_others(&others)
+    }
+
+    /// Marks the other entries of a stay `possible_duplicate` (those still
+    /// ok, not taken over, and not the zone's own).
+    fn flag_others(&mut self, others: &[Seen]) -> rusqlite::Result<()> {
+        for y in others {
+            let e = &y.entry;
+            if e.zone_id != Some(self.zone.id) && !e.locked && e.status == Status::Ok {
+                self.flag(e, ReviewReason::PossibleDuplicate)?;
             }
         }
         Ok(())
     }
 
+    /// The rest of stay `d` after its last piece `last_id`, when the piece
+    /// could not follow the stay (another entry or deleted hours in the
+    /// way: the new pieces are marked `possible_duplicate`), or when a
+    /// person's entry took over from it (a timer started inside the zone)
+    /// and has ended: the zone takes the stay back from there, as normal
+    /// use. A piece the person ended otherwise stays their end of the stay.
+    fn grow(&mut self, last_id: i64, d: &Derived) -> rusqlite::Result<()> {
+        let Some(last) = entries::get(self.conn, self.zone.org_id, last_id)? else {
+            return Ok(());
+        };
+        let Some(end) = last.end else {
+            return Ok(());
+        };
+        if d.end.is_some_and(|stay_end| stay_end <= end) {
+            return Ok(());
+        }
+        let took_over: bool = self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM time_entries
+                             WHERE org_id = ?1 AND user_id = ?2 AND start_at = ?3
+                               AND id <> ?4 AND zone_id IS NOT ?5)",
+            params![
+                self.zone.org_id,
+                self.zone.user_id,
+                ts(end),
+                last.id,
+                self.zone.id
+            ],
+            |r| r.get(0),
+        )?;
+        if last.locked && !took_over {
+            return Ok(());
+        }
+        let from = end.max(self.zone.active_since);
+        let others = self.overlapping(from, d.end, None)?;
+        let tombs = self.tombstone_blocks(d)?;
+        let reason = (!took_over).then_some(ReviewReason::PossibleDuplicate);
+        for (start, piece_end) in self.pieces(d, from, &others, &tombs) {
+            self.create(d, start, piece_end, reason)?;
+        }
+        Ok(())
+    }
+
+    /// The pieces of stay `d` from `from` on that neither `others` nor the
+    /// deleted hours `tombs` cover, in order. A piece runs to where the next
+    /// one of them starts (for a closed stay at most to its end); the last
+    /// runs on (`None`) while the stay does and nothing comes after it.
+    /// Closed pieces under [`MIN_PIECE_SECONDS`] and pieces that would start
+    /// after now are left out, and so is a gap between two of the zone's own
+    /// entries (the same stay, seen from another phase).
+    fn pieces(
+        &self,
+        d: &Derived,
+        from: Timestamp,
+        others: &[Seen],
+        tombs: &[(Timestamp, Option<Timestamp>)],
+    ) -> Vec<(Timestamp, Option<Timestamp>)> {
+        let mut blockers: Vec<(Timestamp, Option<Timestamp>, bool)> = others
+            .iter()
+            .map(|y| {
+                let own = y.entry.zone_id == Some(self.zone.id);
+                (y.entry.start, y.entry.end, own)
+            })
+            .chain(tombs.iter().map(|(start, end)| (*start, *end, false)))
+            .collect();
+        blockers.sort_by_key(|b| b.0);
+        let until = d.end.unwrap_or(self.now);
+        let mut pieces: Vec<(Timestamp, Option<Timestamp>)> = Vec::new();
+        let mut at = Some(from);
+        let mut after_own = false;
+        for (start, end, own) in blockers {
+            let Some(free) = at else { break };
+            if start > free && !(after_own && own) {
+                pieces.push((
+                    free,
+                    Some(d.end.map_or(start, |stay_end| start.min(stay_end))),
+                ));
+            }
+            at = end.map(|end| end.max(free));
+            after_own = own;
+        }
+        if let Some(free) = at.filter(|free| *free < until || (d.end.is_none() && *free <= until)) {
+            pieces.push((free, d.end));
+        }
+        pieces.retain(|(start, end)| {
+            *start <= self.now
+                && end.is_none_or(|end| end.as_second() - start.as_second() >= MIN_PIECE_SECONDS)
+        });
+        pieces
+    }
+
     /// Makes an entry of stay `d` from `start` to `end` (the whole stay, or
     /// a piece of it), marked `reason` (or `auto_closed` when it ends where
-    /// the stay was closed at its deadline).
+    /// the stay was closed at its deadline). It never starts after now.
     fn create(
         &mut self,
         d: &Derived,
@@ -610,6 +727,10 @@ impl<'a> Run<'a> {
         end: Option<Timestamp>,
         reason: Option<ReviewReason>,
     ) -> rusqlite::Result<()> {
+        let start = start.min(self.now);
+        if end.is_some_and(|end| end <= start) {
+            return Ok(());
+        }
         let closed_at_deadline = d.auto_closed && end == d.end;
         let reason = reason.or(closed_at_deadline.then_some(ReviewReason::AutoClosed));
         let status = if reason.is_some() {
@@ -659,22 +780,78 @@ impl<'a> Run<'a> {
         Ok(())
     }
 
-    /// Whether stay `d` overlaps a deleted stay of the zone (it is then
-    /// never made again, also when late events moved its start).
-    fn tombstoned(&self, d: &Derived) -> rusqlite::Result<bool> {
+    /// The hours of the zone the person deleted, as they bear on stay `d`:
+    /// a deleted closed entry covers its own hours; a deleted running entry
+    /// covers the rest of its stay, and for other stays only the hours up to
+    /// its deletion.
+    fn tombstone_blocks(
+        &self,
+        d: &Derived,
+    ) -> rusqlite::Result<Vec<(Timestamp, Option<Timestamp>)>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT zone_start_at, from_at, zone_end_at, created_at
+               FROM zone_tombstones WHERE zone_id = ?1",
+        )?;
+        let rows: Vec<(String, String, Option<String>, String)> = stmt
+            .query_map(params![self.zone.id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (stay, from, end, created) in rows {
+            let from = parse_ts_at(&from, 1)?;
+            let end = match end {
+                Some(end) => Some(parse_ts_at(&end, 2)?),
+                None if parse_ts_at(&stay, 0)? == d.start => None,
+                None => Some(parse_ts_at(&created, 3)?),
+            };
+            out.push((from, end));
+        }
+        Ok(out)
+    }
+
+    /// Whether a person ever changed entry `id` (its times, project,
+    /// description or tags; breaks do not count).
+    fn edited_by_person(&self, id: i64) -> rusqlite::Result<bool> {
         self.conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM zone_tombstones
-                             WHERE zone_id = ?1 AND zone_end_at > ?2
-                               AND (?3 IS NULL OR zone_start_at < ?3))",
-            params![self.zone.id, ts(d.start), d.end.map(ts)],
+            "SELECT EXISTS (SELECT 1 FROM audit_log
+                             WHERE subject_kind = 'entry' AND subject_id = ?1
+                               AND actor_user_id IS NOT NULL)",
+            params![id],
             |r| r.get(0),
         )
     }
 
+    /// A piece the stay no longer reaches (it now ends before the piece
+    /// began). Made and kept by the system only: removed. A person changed
+    /// it: kept and marked `late_event`, and an open one is then handled as
+    /// an entry no stay belongs to.
+    fn gone(&mut self, x: &Seen, open_elsewhere: bool) -> rusqlite::Result<()> {
+        let e = &x.entry;
+        if !self.edited_by_person(e.id)? {
+            return self.discard(e);
+        }
+        self.flag(e, ReviewReason::LateEvent)?;
+        if e.end.is_some() {
+            return Ok(());
+        }
+        let Some(fresh) = entries::get(self.conn, self.zone.org_id, e.id)? else {
+            return Ok(());
+        };
+        let again = Seen {
+            entry: fresh,
+            updated_at: self.now,
+            zone_start: x.zone_start,
+        };
+        self.unmatched(&again, open_elsewhere)
+    }
+
     /// Removes `e`, a piece of a stay the log no longer has, by the system
-    /// (it never had a second of the stay).
+    /// (it never had a second of the stay). The audit row keeps its breaks.
     fn discard(&mut self, e: &Entry) -> rusqlite::Result<()> {
         let tags = tag_ids(self.conn, e.id)?;
+        let mut snap = snapshot(e, &tags);
+        snap["breaks"] = snapshot_all(&breaks_for(self.conn, e.org_id, e.id)?);
         self.conn
             .execute("DELETE FROM time_entries WHERE id = ?1", params![e.id])?;
         audit(
@@ -683,7 +860,7 @@ impl<'a> Run<'a> {
             Actor::System,
             e,
             "discard",
-            Some(&snapshot(e, &tags)),
+            Some(&snap),
             None,
         )?;
         self.report.updated += 1;
@@ -860,6 +1037,12 @@ fn rule_changes(
         ))
     })?
     .collect()
+}
+
+/// Whether the span `(start, end)` (`end = None`: open-ended) overlaps
+/// `[from, to)` (`to = None`: open-ended).
+fn overlaps(span: (Timestamp, Option<Timestamp>), from: Timestamp, to: Option<Timestamp>) -> bool {
+    span.1.is_none_or(|end| end > from) && to.is_none_or(|to| span.0 < to)
 }
 
 /// An entry error from stopping the running entry, as a database error (the

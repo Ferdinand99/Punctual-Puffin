@@ -249,23 +249,39 @@ pub fn end_break(
     })
 }
 
-/// The Pause button: on the person's running entry, ends the open break or
-/// starts one. The lookup of the running entry and the change are one write,
-/// so a Stop that lands at the same moment is either before it (no running
+/// What the Pause button asks for: what the person saw on the page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BreakButton {
+    /// Pause: start a break.
+    Start,
+    /// Resume: end the open break.
+    End,
+}
+
+/// The Pause and Resume button on the person's running entry. It does what
+/// the page showed, never the opposite: when the entry changed meanwhile (a
+/// zone ended the paused entry and started a new one, say), a Resume with no
+/// open break, or a Pause while one is open, changes nothing and returns
+/// `false`. The lookup of the running entry and the change are one write, so
+/// a Stop that lands at the same moment is either before it (no running
 /// entry: [`EntryError::NotRunning`]) or after it, never in between.
-pub fn toggle_break(
+pub fn break_button(
     conn: &Connection,
     now: Timestamp,
     actor: Actor,
     org_id: i64,
     user_id: i64,
-) -> Result<(), EntryError> {
+    button: BreakButton,
+) -> Result<bool, EntryError> {
     write(conn, || {
         let e = super::running(conn, org_id, user_id)?.ok_or(EntryError::NotRunning)?;
-        if breaks_for(conn, org_id, e.id)?.iter().any(Break::is_open) {
-            end_break(conn, now, actor, org_id, e.id).map(|_| ())
-        } else {
-            start_break(conn, now, actor, org_id, e.id).map(|_| ())
+        let open = breaks_for(conn, org_id, e.id)?.iter().any(Break::is_open);
+        match (button, open) {
+            (BreakButton::Start, false) => {
+                start_break(conn, now, actor, org_id, e.id).map(|_| true)
+            }
+            (BreakButton::End, true) => end_break(conn, now, actor, org_id, e.id).map(|_| true),
+            _ => Ok(false),
         }
     })
 }

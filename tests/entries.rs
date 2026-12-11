@@ -318,6 +318,8 @@ async fn quick_start_pinned_project() {
         page.body
     );
     assert!(page.body.contains(r#"action="/timer/break""#));
+    // The button says what it does: Pause starts a break.
+    assert!(page.body.contains(r#"name="action" value="start""#));
     // Without a project.
     let res = alice.post("/timer/start", &[]).await;
     assert_eq!(res.status, StatusCode::SEE_OTHER);
@@ -365,10 +367,14 @@ async fn stop_timer_closes_open_break() {
     alice.post("/timer/start", &[]).await;
     let id = last_entry(&app).await.id;
     clock.advance(SignedDuration::from_hours(1));
-    let res = alice.post("/timer/break", &[]).await;
+    let res = alice.post("/timer/break", &[("action", "start")]).await;
     assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
     let page = alice.get("/").await;
     assert!(page.body.contains("On a break"), "{}", page.body);
+    // Resume ends it; a second Pause from a stale page starts no other.
+    assert!(page.body.contains(r#"name="action" value="end""#));
+    alice.post("/timer/break", &[("action", "start")]).await;
+    assert_eq!(app.count("SELECT COUNT(*) FROM breaks").await, 1);
     assert!(page.body.contains("Resume"));
     clock.advance(SignedDuration::from_mins(15));
     let res = alice.post("/timer/stop", &[]).await;
@@ -684,12 +690,12 @@ async fn a_break_ended_in_the_same_second_is_dropped() {
     alice.post("/timer/start", &[]).await;
     let id = last_entry(&app).await.id;
     clock.advance(SignedDuration::from_mins(30));
-    alice.post("/timer/break", &[]).await;
-    let res = alice.post("/timer/break", &[]).await;
+    alice.post("/timer/break", &[("action", "start")]).await;
+    let res = alice.post("/timer/break", &[("action", "end")]).await;
     assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
     assert_eq!(app.count("SELECT COUNT(*) FROM breaks").await, 0);
     // A break started the same second the timer stops is dropped too.
-    alice.post("/timer/break", &[]).await;
+    alice.post("/timer/break", &[("action", "start")]).await;
     alice.post("/timer/stop", &[]).await;
     assert_eq!(app.count("SELECT COUNT(*) FROM breaks").await, 0);
     assert_eq!(
@@ -1289,6 +1295,17 @@ async fn signed_out_people_go_to_login() {
 /// A form post with `cookie`, from `origin` (none: no Origin header), that
 /// can run on many tasks at once. Its status.
 async fn raw_post(app: &App, cookie: &str, path: &str, origin: Option<&str>) -> StatusCode {
+    raw_post_form(app, cookie, path, origin, "").await
+}
+
+/// [`raw_post`] with a form body.
+async fn raw_post_form(
+    app: &App,
+    cookie: &str,
+    path: &str,
+    origin: Option<&str>,
+    form: &str,
+) -> StatusCode {
     let mut req = Request::post(path)
         .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
         .header(header::HOST, HOST)
@@ -1296,7 +1313,7 @@ async fn raw_post(app: &App, cookie: &str, path: &str, origin: Option<&str>) -> 
     if let Some(o) = origin {
         req = req.header(header::ORIGIN, o);
     }
-    let mut req = req.body(Body::from("")).unwrap();
+    let mut req = req.body(Body::from(form.to_string())).unwrap();
     let peer: SocketAddr = "127.0.0.1:40000".parse().unwrap();
     req.extensions_mut().insert(ConnectInfo(peer));
     let res = app.router.clone().oneshot(req).await.unwrap();
@@ -1419,7 +1436,7 @@ async fn giving_a_running_entry_an_end_closes_its_break() {
     let id = last_entry(&app).await.id;
     // Pause at 12:00 in Oslo, then forget everything until 18:00.
     clock.set(at("2026-12-11T11:00:00Z"));
-    alice.post("/timer/break", &[]).await;
+    alice.post("/timer/break", &[("action", "start")]).await;
     clock.set(at("2026-12-11T17:00:00Z"));
     let res = alice
         .post(
@@ -1449,7 +1466,7 @@ async fn giving_a_running_entry_an_end_closes_its_break() {
     alice.post("/timer/start", &[]).await;
     let run = last_entry(&app).await.id;
     clock.set(at("2026-12-11T17:30:00Z"));
-    alice.post("/timer/break", &[]).await;
+    alice.post("/timer/break", &[("action", "start")]).await;
     let res = alice
         .post(
             &format!("/entries/{run}"),
@@ -1775,8 +1792,9 @@ async fn a_pause_tap_racing_a_stop_never_fails() {
         let (a1, a2) = (app.clone(), app.clone());
         let (c1, c2) = (cookie.clone(), cookie.clone());
         let (o1, o2) = (origin.clone(), origin.clone());
-        let pause =
-            tokio::spawn(async move { raw_post(&a1, &c1, "/timer/break", Some(&o1)).await });
+        let pause = tokio::spawn(async move {
+            raw_post_form(&a1, &c1, "/timer/break", Some(&o1), "action=start").await
+        });
         let stop = tokio::spawn(async move { raw_post(&a2, &c2, "/timer/stop", Some(&o2)).await });
         assert_eq!(pause.await.unwrap(), StatusCode::SEE_OTHER);
         assert_eq!(stop.await.unwrap(), StatusCode::SEE_OTHER);
@@ -1787,7 +1805,7 @@ async fn a_pause_tap_racing_a_stop_never_fails() {
         0
     );
     // Without a running entry the button says so.
-    let res = alice.post("/timer/break", &[]).await;
+    let res = alice.post("/timer/break", &[("action", "start")]).await;
     assert_eq!(res.status, StatusCode::SEE_OTHER);
     let today = alice.get("/").await;
     assert!(
@@ -1807,7 +1825,7 @@ async fn a_future_end_ends_the_open_break_now() {
     alice.post("/timer/start", &[]).await;
     let id = last_entry(&app).await.id;
     clock.set(at("2026-12-11T09:00:00Z"));
-    alice.post("/timer/break", &[]).await;
+    alice.post("/timer/break", &[("action", "start")]).await;
     clock.set(at("2026-12-11T10:00:00Z"));
     let res = alice
         .post(
@@ -1827,7 +1845,7 @@ async fn a_future_end_ends_the_open_break_now() {
     alice.post("/timer/start", &[]).await;
     let run = last_entry(&app).await.id;
     clock.set(at("2026-12-11T10:30:00Z"));
-    alice.post("/timer/break", &[]).await;
+    alice.post("/timer/break", &[("action", "start")]).await;
     let res = alice
         .post(
             &format!("/entries/{run}"),

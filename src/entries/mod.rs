@@ -576,17 +576,22 @@ pub fn delete(
         let tags = tag_ids(conn, id)?;
         let mut snap = snapshot(&before, &tags);
         snap["breaks"] = breaks::snapshot_all(&breaks::breaks_for(conn, org_id, id)?);
-        // A zone entry's stay is never made into an entry again: the
-        // tombstone covers the stay from its start to the entry's end (now
-        // for a running one), widened when more of the stay is deleted.
+        // The hours of a zone entry are never made into an entry again: the
+        // tombstone covers the entry's start to its end (no end for a
+        // running one: the rest of its stay), widened when more of the same
+        // stay is deleted.
         conn.execute(
-            "INSERT INTO zone_tombstones (zone_id, user_id, zone_start_at, zone_end_at, created_at)
-             SELECT zone_id, user_id, zone_start_at, COALESCE(end_at, ?3), ?3
+            "INSERT INTO zone_tombstones
+                 (zone_id, user_id, zone_start_at, from_at, zone_end_at, created_at)
+             SELECT zone_id, user_id, zone_start_at, start_at, end_at, ?3
                FROM time_entries
               WHERE id = ?1 AND org_id = ?2
                 AND zone_id IS NOT NULL AND zone_start_at IS NOT NULL
-             ON CONFLICT (zone_id, zone_start_at)
-                DO UPDATE SET zone_end_at = MAX(zone_end_at, excluded.zone_end_at)",
+             ON CONFLICT (zone_id, zone_start_at) DO UPDATE SET
+                from_at = MIN(from_at, excluded.from_at),
+                zone_end_at = CASE WHEN zone_end_at IS NULL OR excluded.zone_end_at IS NULL
+                                   THEN NULL ELSE MAX(zone_end_at, excluded.zone_end_at) END,
+                created_at = MAX(created_at, excluded.created_at)",
             params![id, org_id, ts(now)],
         )?;
         conn.execute(

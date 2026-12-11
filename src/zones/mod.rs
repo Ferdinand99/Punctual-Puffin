@@ -344,8 +344,14 @@ pub fn update(
         )?;
         set_tags(conn, id, &tags)?;
         let after = get(conn, id)?.ok_or(ZoneError::NotFound)?;
+        // A zone that stops making entries, or moves to another project,
+        // closes its open entry here; the stay goes on in a new piece from
+        // `active_since` under the new project.
         let makes_entries = |z: &Zone| z.active && z.project_id.is_some();
-        if makes_entries(&before) && !makes_entries(&after) {
+        let moved = before.project_id.is_some()
+            && after.project_id.is_some()
+            && before.project_id != after.project_id;
+        if makes_entries(&before) && (!makes_entries(&after) || moved) {
             reconcile::close_open(conn, id, at)?;
         }
         audit::record_at(

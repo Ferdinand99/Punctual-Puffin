@@ -22,6 +22,7 @@
   {%- endif %}
   <div class="pf-timer-actions">
     <form method="post" action="/timer/break">
+      <input type="hidden" name="action" value="{% if run.on_break %}end{% else %}start{% endif %}">
       <button type="submit" class="btn btn-secondary btn-lg btn-block pf-big">
         {%- if run.on_break %}{{ m::icon("play") }}<span>{{ tr("timer.resume") }}</span>{% else %}{{ m::icon("pause") }}<span>{{ tr("timer.pause") }}</span>{% endif -%}
       </button>
