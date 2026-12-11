@@ -193,9 +193,17 @@ impl Machine<'_> {
 
 /// How far back a caller loads events for [`derive_window`]: [`ACT_WINDOW`]
 /// plus two days. Every entry ends by its deadline (at most 24 hours after it
-/// starts, which is at most an hour after the enter), so two days before the
-/// window the machine has, for any real day, reached the state the full log
-/// gives.
+/// starts, which is at most an hour after the enter). With the midnight rule
+/// on, every entry has closed by the first local midnight after the cut, so
+/// two days before the window the machine has reached the state the full log
+/// gives. That also holds whenever the person was outside for longer than
+/// the grace somewhere in those two days. It does not hold for a zone
+/// without the midnight rule and a person who stays in it for days without
+/// such a break: the cut machine then starts its chain of `max_open` entries
+/// from the first enter after the cut, so as `now` moves, the entries in the
+/// window can come out with other starts (the same stay, in another phase).
+/// The reconciler treats those as the zone's own stay and neither creates
+/// nor flags them.
 pub const LOOKBACK: SignedDuration = SignedDuration::from_hours(9 * 24);
 /// The entries a caller may create or change: those that start at most this
 /// long before now.
@@ -1201,18 +1209,28 @@ mod tests {
     }
 
     /// Smaller logs than [`case`], so that walking every second stays quick.
+    /// The rules reach the schema's limits (an hour's delay, two hours'
+    /// grace, 24-hour entries), and the logs start before a December
+    /// midnight or one of the two daylight-saving nights.
     fn small_case(rng: &mut Rng) -> (Vec<Ev>, Rules, Timestamp) {
         let mut rules = Rules::standard(oslo());
-        rules.enter_delay = SignedDuration::from_secs(rng.pick(&[0, 2, 180]));
-        rules.leave_grace = SignedDuration::from_secs(rng.pick(&[0, 3, 600]));
-        rules.max_open = SignedDuration::from_hours(rng.pick(&[1, 12]));
+        rules.enter_delay = SignedDuration::from_secs(rng.pick(&[0, 2, 180, 3600]));
+        rules.leave_grace = SignedDuration::from_secs(rng.pick(&[0, 3, 600, 7200]));
+        rules.max_open = SignedDuration::from_hours(rng.pick(&[1, 12, 24]));
         rules.close_at_midnight = rng.pick(&[true, false]);
-        // Close to an Oslo midnight, so the midnight rule comes into play.
-        let mut at = utc("2026-12-10T21:30:00Z");
+        // Half an hour before local midnight: in December, before the
+        // spring night (02:00 CET -> 03:00 CEST) or before the autumn night
+        // (03:00 CEST -> 02:00 CET), so midnight and the clock change count.
+        let mut at = rng.pick(&[
+            utc("2026-12-10T22:30:00Z"),
+            utc("2026-03-28T22:30:00Z"),
+            utc("2026-10-24T21:30:00Z"),
+        ]);
         let mut evs = Vec::new();
         for _ in 0..rng.below(14) {
             at += SignedDuration::from_secs(rng.pick(&[
-                0, 1, 2, 3, 4, 179, 180, 181, 599, 600, 601, 1800, 3600, 7200,
+                0, 1, 2, 3, 4, 179, 180, 181, 599, 600, 601, 1800, 3599, 3600, 3601, 7199, 7200,
+                7201,
             ]));
             if rng.below(6) == 0 {
                 evs.push(Ev {
@@ -1236,7 +1254,7 @@ mod tests {
     fn property_machine_matches_second_by_second_reference() {
         let mut rng = Rng(0xA076_1D64_78BD_642F);
         let mut with_entries = 0;
-        for _ in 0..600 {
+        for _ in 0..1200 {
             let (evs, rules, now) = small_case(&mut rng);
             let got = derive(&evs, &rules, now);
             with_entries += usize::from(!got.is_empty());
@@ -1247,6 +1265,6 @@ mod tests {
             );
             check_invariants(&evs, &rules, now, &got);
         }
-        assert!(with_entries > 150, "only {with_entries} cases had entries");
+        assert!(with_entries > 300, "only {with_entries} cases had entries");
     }
 }

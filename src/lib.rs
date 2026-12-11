@@ -18,6 +18,7 @@ pub mod entries;
 pub mod me;
 pub mod org;
 pub mod period;
+pub mod privacy;
 pub mod product;
 pub mod projects;
 pub mod review;

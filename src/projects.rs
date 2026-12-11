@@ -300,6 +300,32 @@ pub fn set_archived(
             "UPDATE projects SET archived = ?2 WHERE id = ?1",
             params![id, archived],
         )?;
+        if !archived {
+            // Its zones make entries again from now on, not from the stays
+            // they only logged while it was archived (each zone's log says
+            // so too).
+            let zones: Vec<(i64, i64, String)> = conn
+                .prepare("SELECT id, user_id, active_since FROM zones WHERE project_id = ?1 AND org_id = ?2")?
+                .query_map(params![id, org_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            let since = crate::db::ts(now);
+            for (zone, user, before) in zones {
+                conn.execute(
+                    "UPDATE zones SET active_since = ?2 WHERE id = ?1",
+                    params![zone, since],
+                )?;
+                record_at(
+                    conn,
+                    now,
+                    actor,
+                    Some(user),
+                    Subject::Zone(zone),
+                    "project_unarchived",
+                    Some(&json!({ "active_since": before })),
+                    Some(&json!({ "active_since": since })),
+                )?;
+            }
+        }
         let after = Project {
             archived,
             ..before.clone()

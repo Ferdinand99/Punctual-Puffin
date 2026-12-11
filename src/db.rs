@@ -8,10 +8,16 @@ use rusqlite::types::Type;
 use vole_kit::db::migrate::{self, MigrationError, MigrationSet};
 
 /// Puffin's own migrations, sorted by name. They run after the kit's core set.
-const MIGRATION_FILES: &[(&str, &str)] = &[(
-    "0001_puffin.sql",
-    include_str!("../migrations/0001_puffin.sql"),
-)];
+const MIGRATION_FILES: &[(&str, &str)] = &[
+    (
+        "0001_puffin.sql",
+        include_str!("../migrations/0001_puffin.sql"),
+    ),
+    (
+        "0002_zone_reconcile.sql",
+        include_str!("../migrations/0002_zone_reconcile.sql"),
+    ),
+];
 
 fn migrations() -> Vec<(String, String)> {
     MIGRATION_FILES

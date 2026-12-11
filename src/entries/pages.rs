@@ -1484,20 +1484,47 @@ async fn timer_stop(
     }
 }
 
+/// The Pause and Resume button posts what it showed (`action=start` or
+/// `end`), so a page that is out of date never does the opposite. A post
+/// without one (a page cached from before) changes nothing and asks for a
+/// reload.
 async fn timer_break(
     State(core): State<Core>,
     Extension(puffin): Extension<Puffin>,
     user: CurrentUser,
     jar: SignedCookieJar,
+    body: Bytes,
 ) -> ApiResult<Response> {
     access::require_write(&user)?;
     let now = puffin.clock.now();
     let uid = user.id;
-    let toggled = core
-        .with_conn(move |c| Ok(breaks::toggle_break(c, now, Actor::User(uid), ORG_ID, uid)))
+    let button = match form_value(&body, "action").as_deref() {
+        Some("start") => breaks::BreakButton::Start,
+        Some("end") => breaks::BreakButton::End,
+        _ => return Ok(to_today(jar, "error", "timer.break_stale")),
+    };
+    let done = core
+        .with_conn(move |c| {
+            Ok(breaks::break_button(
+                c,
+                now,
+                Actor::User(uid),
+                ORG_ID,
+                uid,
+                button,
+            ))
+        })
         .await?;
-    match toggled {
-        Ok(()) => Ok(Redirect::to("/").into_response()),
+    match done {
+        Ok(true) => Ok(Redirect::to("/").into_response()),
+        Ok(false) => Ok(to_today(
+            jar,
+            "error",
+            match button {
+                breaks::BreakButton::Start => "timer.break_open",
+                breaks::BreakButton::End => "timer.break_none",
+            },
+        )),
         Err(e) => timer_failed(jar, e),
     }
 }
