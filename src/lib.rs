@@ -23,6 +23,7 @@ pub mod projects;
 pub mod review;
 pub mod server;
 pub mod summary;
+pub mod timesheet;
 pub mod zones;
 
 use std::net::IpAddr;
@@ -123,6 +124,7 @@ pub fn router(puffin: Puffin) -> Router {
         .merge(me::router())
         .merge(projects::router())
         .merge(review::router())
+        .merge(timesheet::pages::router())
         .merge(admin::router())
         .merge(kit_pages::router())
         .route_layer(from_fn_with_state(core.clone(), guard::require_auth));

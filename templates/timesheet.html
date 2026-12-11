@@ -1,0 +1,187 @@
+{% extends "kit/layout.html" %}
+{% import "kit/macros.html" as m %}
+
+{% block content %}
+<link rel="stylesheet" href="/static/puffin.css">
+<link rel="stylesheet" href="/static/timesheet.css">
+<header class="page-head pf-head">
+  <h1 class="page-title pf-title"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#download"></use></svg><span>{{ tr("timesheet.title") }}</span></h1>
+  <p class="page-sub">{% if other_name.is_empty() %}{{ tr("timesheet.sub") }}{% else %}{{ tr1("timesheet.sub_other", "name", other_name) }}{% endif %}</p>
+</header>
+
+<div class="card pf-bar pf-sheet-bar">
+  <nav class="pf-pills" aria-label="{{ tr("timesheet.period_nav") }}">
+    <a class="btn btn-secondary btn-sm" href="{{ prev_href }}">{{ m::icon("chevron-left") }}<span>{{ tr("timesheet.prev") }}</span></a>
+    <a class="btn btn-secondary btn-sm" href="{{ week_href }}"><span>{{ tr("timesheet.this_week") }}</span></a>
+    <a class="btn btn-secondary btn-sm" href="{{ month_href }}"><span>{{ tr("timesheet.this_month") }}</span></a>
+    <a class="btn btn-secondary btn-sm" href="{{ next_href }}"><span>{{ tr("timesheet.next") }}</span>{{ m::icon("chevron-right") }}</a>
+  </nav>
+  <form class="pf-sheet-period" method="get" action="/timesheet">
+    {%- if !user_field.is_empty() %}
+    <input type="hidden" name="user" value="{{ user_field }}">
+    {%- endif %}
+    <label class="pf-sheet-field"><span class="label">{{ tr("timesheet.from") }}</span><input type="date" name="from" value="{{ from }}" required></label>
+    <label class="pf-sheet-field"><span class="label">{{ tr("timesheet.to") }}</span><input type="date" name="to" value="{{ to }}" required></label>
+    {{ m::button(tr("timesheet.show"), "secondary", "", "submit", "sm") }}
+  </form>
+  {%- if let Some(p) = picker %}
+  <form class="pf-person pf-picker" method="get" action="/timesheet">
+    <input type="hidden" name="from" value="{{ from }}">
+    <input type="hidden" name="to" value="{{ to }}">
+    <label class="label" for="f-user">{{ tr("people.show") }}</label>
+    <select id="f-user" name="user">
+      {%- for c in p.people %}
+      <option value="{{ c.id }}"{% if c.selected %} selected{% endif %}>{{ c.name }}</option>
+      {%- endfor %}
+    </select>
+    {{ m::button(tr("people.go"), "secondary", "", "submit", "sm") }}
+  </form>
+  {%- endif %}
+</div>
+
+{%- if !error.is_empty() %}
+{{ m::callout("danger", error) }}
+{%- endif %}
+{%- if !other_name.is_empty() %}
+{{ m::callout("info", tr1("people.viewing", "name", other_name)) }}
+{%- endif %}
+{%- if needs_review > 0 %}
+<div class="callout status-warning" id="sheet-review">
+  {{ m::icon("alert") }}
+  <div class="callout-body">{{ trn("timesheet.warn_review", needs_review) }} <a href="{{ review_href }}">{{ tr("timesheet.go_review") }}</a></div>
+</div>
+{%- endif %}
+{%- if running > 0 %}
+{{ m::callout("warning", trn("timesheet.warn_running", running)) }}
+{%- endif %}
+{%- if !conflict_days.is_empty() %}
+{{ m::callout("warning", tr1("timesheet.warn_conflict", "days", conflict_days.join(", "))) }}
+{%- endif %}
+
+<section class="card pf-sheet-download" aria-labelledby="download-title">
+  <div class="pf-sheet-download-text">
+    <h2 class="section-title" id="download-title">{{ tr("timesheet.download_title") }} · <span class="num">{{ period_label }}</span></h2>
+    <p class="section-sub">{{ tr("timesheet.download_sub") }}{% if !target_line.is_empty() %} {{ target_line }}{% endif %}</p>
+  </div>
+  <form class="pf-sheet-download-form" method="get" action="/timesheet.docx">
+    <input type="hidden" name="from" value="{{ from }}">
+    <input type="hidden" name="to" value="{{ to }}">
+    {%- if !user_field.is_empty() %}
+    <input type="hidden" name="user" value="{{ user_field }}">
+    {%- endif %}
+    {{ m::checkbox("signature", tr("timesheet.signature"), false, tr("timesheet.signature_help")) }}
+    {{ m::button(tr("timesheet.download"), "primary", "download") }}
+  </form>
+</section>
+
+{%- for w in weeks %}
+<section class="pf-listcard pf-sheet-week" aria-label="{{ w.title }}">
+  <div class="pf-listcard-head">
+    <h2 class="pf-listcard-title">{{ w.title }}</h2>
+  </div>
+  <div class="table-wrap">
+    <table class="table pf-sheet-table">
+      <thead>
+        <tr>
+          <th scope="col">{{ tr("sheet.col_date") }}</th>
+          <th scope="col">{{ tr("sheet.col_activity") }}</th>
+          <th scope="col">{{ tr("sheet.col_from") }}</th>
+          <th scope="col">{{ tr("sheet.col_to") }}</th>
+          <th scope="col">{{ tr("sheet.col_break") }}</th>
+          <th scope="col" class="num">{{ tr("sheet.col_hours") }}</th>
+          <th scope="col">{{ tr("sheet.col_note") }}</th>
+        </tr>
+      </thead>
+      {%- for d in w.days %}
+      <tbody class="pf-sheet-day">
+        {%- if d.rows.is_empty() %}
+        <tr class="pf-sheet-empty">
+          <th scope="row">{{ d.label }}</th>
+          <td>&ndash;</td><td></td><td></td><td></td>
+          <td class="num">0,00</td>
+          <td>{% if d.holiday %}<span class="badge">{{ tr("timesheet.holiday") }}</span>{% else %}<span class="text-muted">{{ tr("timesheet.empty_day") }}</span>{% endif %}</td>
+        </tr>
+        {%- else %}
+        {%- for r in d.rows %}
+        <tr{% if r.absence %} class="pf-sheet-absence"{% endif %}>
+          {%- if loop.first %}
+          <th scope="row" rowspan="{{ d.rows.len() + 1 }}">{{ d.label }}{% if d.holiday %}<br><span class="badge">{{ tr("timesheet.holiday") }}</span>{% endif %}{% if d.conflict %}<br><span class="badge pf-badge-review">{{ tr("timesheet.conflict_badge") }}</span>{% endif %}</th>
+          {%- endif %}
+          <td>{{ r.activity }}</td>
+          <td class="num">{{ r.from }}</td>
+          <td class="num">{{ r.to }}</td>
+          <td class="num">{{ r.pause }}</td>
+          <td class="num">{{ r.hours }}</td>
+          <td>
+            {%- if !r.text.is_empty() %}<span class="pf-sheet-text">{{ r.text }}</span>{% endif %}
+            {%- for mk in r.marks %} <span class="badge{% if r.review %} pf-badge-review{% endif %}">{{ mk }}</span>{% endfor %}
+          </td>
+        </tr>
+        {%- endfor %}
+        <tr class="pf-sheet-sum">
+          <td>{{ tr("timesheet.day_total") }}</td><td></td><td></td><td></td>
+          <td class="num">{{ d.total }}</td>
+          <td></td>
+        </tr>
+        {%- endif %}
+      </tbody>
+      {%- endfor %}
+    </table>
+  </div>
+  <dl class="pf-sheet-sums">
+    {%- for s in w.sums %}
+    <div class="pf-sheet-sums-row{% if s.strong %} is-strong{% endif %}"><dt>{{ s.label }}</dt><dd class="num {{ s.class }}">{{ s.value }}</dd></div>
+    {%- endfor %}
+  </dl>
+</section>
+{%- endfor %}
+
+<section class="pf-listcard" aria-labelledby="period-title">
+  <div class="pf-listcard-head">
+    <h2 class="pf-listcard-title" id="period-title">{{ tr("timesheet.period_title") }}</h2>
+  </div>
+  <dl class="pf-sheet-sums" id="period-sums">
+    {%- for s in period_sums %}
+    <div class="pf-sheet-sums-row{% if s.strong %} is-strong{% endif %}"><dt>{{ s.label }}</dt><dd class="num {{ s.class }}">{{ s.value }}</dd></div>
+    {%- endfor %}
+  </dl>
+  {%- for v in vacation %}
+  <p class="pf-sheet-vacation">{{ v }}</p>
+  {%- endfor %}
+</section>
+
+<section class="pf-listcard" aria-labelledby="projects-title">
+  <div class="pf-listcard-head">
+    <h2 class="pf-listcard-title" id="projects-title">{{ tr("timesheet.projects_title") }}</h2>
+  </div>
+  {%- if projects.is_empty() %}
+  <p class="list-empty">{{ tr("timesheet.projects_empty") }}</p>
+  {%- else %}
+  <div class="table-wrap">
+    <table class="table pf-sheet-table" id="projects">
+      <thead>
+        <tr>
+          <th scope="col">{{ tr("sheet.col_project") }}</th>
+          <th scope="col" class="num">{{ tr("sheet.col_hours") }}</th>
+          <th scope="col">{{ tr("timesheet.counts") }}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {%- for p in projects %}
+        <tr>
+          <td>{{ p.name }}</td>
+          <td class="num">{{ p.hours }}</td>
+          <td>{% if p.counts %}{{ tr("timesheet.yes") }}{% else %}{{ tr("timesheet.no") }}{% endif %}</td>
+        </tr>
+        {%- endfor %}
+        <tr class="pf-sheet-sum">
+          <td>{{ tr("timesheet.total") }}</td>
+          <td class="num">{{ projects_total }}</td>
+          <td></td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+  {%- endif %}
+</section>
+{% endblock %}

@@ -138,6 +138,13 @@ pub static KIT: KitConfig = KitConfig {
                 icon: "sun",
             },
             NavItem {
+                id: "timesheet",
+                href: "/timesheet",
+                label: "timesheet.title",
+                short_label: "timesheet.short",
+                icon: "download",
+            },
+            NavItem {
                 id: "review",
                 href: "/review",
                 label: "review.title",
