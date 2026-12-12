@@ -21,7 +21,10 @@
 //! [`MAX_FILES`] files in the archive, every name a plain relative path, and
 //! at most [`MAX_FILE_BYTES`] unpacked per file and [`MAX_TOTAL_BYTES`] in
 //! all, counted while unpacking (the sizes in the archive are not trusted).
-//! Nothing is ever written to disk.
+//! The CSV files are read one row at a time straight into the structs, with
+//! at most [`MAX_ROWS`] rows per file and [`MAX_COLUMNS`] fields per row, so
+//! memory stays close to the size of what is kept. Nothing is ever written
+//! to disk.
 
 use std::collections::HashMap;
 use std::io::{Cursor, Read};
@@ -34,11 +37,18 @@ use super::ImportError;
 /// The most files an archive may hold (a solidtime export has ten).
 pub const MAX_FILES: usize = 64;
 
-/// The most bytes one file may unpack to.
-pub const MAX_FILE_BYTES: u64 = 100 * 1024 * 1024;
+/// The most bytes one file may unpack to. A household's export of several
+/// years is a few megabytes.
+pub const MAX_FILE_BYTES: u64 = 50 * 1024 * 1024;
 
 /// The most bytes all the files read may unpack to together.
-pub const MAX_TOTAL_BYTES: u64 = 200 * 1024 * 1024;
+pub const MAX_TOTAL_BYTES: u64 = 50 * 1024 * 1024;
+
+/// The most rows one file may have.
+pub const MAX_ROWS: usize = 100_000;
+
+/// The most columns a row may have (solidtime's widest file has 18).
+pub const MAX_COLUMNS: usize = 64;
 
 /// The export format version this reader was written for (`meta.json`).
 pub const KNOWN_VERSION: &str = "1.0";
@@ -235,16 +245,16 @@ pub fn parse(zip: &[u8]) -> Result<Bundle, ImportError> {
 
     // The member of an entry: `member_id`, or the member with the entry's
     // `user_id` (one of the two columns must be there).
-    let t = &entries_table;
-    if t.col("member_id").is_none() && t.col("user_id").is_none() {
+    let cols = &entries_table.cols;
+    if cols.col("member_id").is_none() && cols.col("user_id").is_none() {
         return Err(ImportError::MissingColumn("time_entries.csv", "member_id"));
     }
-    t.need("start")?;
+    cols.need("start")?;
     let member_of_user: HashMap<&str, &str> = members
         .iter()
         .filter_map(|m| m.user_id.as_deref().map(|u| (u, m.id.as_str())))
         .collect();
-    let entries = t.map(|t, r| {
+    let entries = entries_table.map(|t, r| {
         let member_id = t.opt(r, "member_id").or_else(|| {
             t.opt(r, "user_id")
                 .and_then(|u| member_of_user.get(u.as_str()).map(|m| (*m).to_string()))
@@ -415,122 +425,201 @@ struct Record {
     fields: Vec<String>,
 }
 
-/// Splits CSV text into records (RFC 4180: comma separated, a quoted field
-/// may hold commas, line breaks and doubled quotes; lines end in LF or
-/// CRLF). Blank lines are skipped. A quote inside an unquoted field, text
-/// after a closing quote, or a quote that never closes is an error.
-fn csv_records(file: &'static str, text: &str) -> Result<Vec<Record>, ImportError> {
-    let bad = |line| ImportError::BadCsv { file, line };
-    let mut records = Vec::new();
-    let mut chars = text.chars().peekable();
-    let mut line = 1;
-    while chars.peek().is_some() {
-        let start = line;
+/// Reads CSV text one record at a time (RFC 4180: comma separated, a quoted
+/// field may hold commas, line breaks and doubled quotes; lines end in LF or
+/// CRLF). Only the record being read is held, and a record may have at most
+/// [`MAX_COLUMNS`] fields, so a file of millions of tiny rows or one huge
+/// row costs no more memory than the rows that are kept. Blank lines are
+/// skipped. A quote inside an unquoted field, text after a closing quote, or
+/// a quote that never closes is an error.
+struct CsvReader<'a> {
+    file: &'static str,
+    chars: std::iter::Peekable<std::str::Chars<'a>>,
+    line: usize,
+}
+
+impl<'a> CsvReader<'a> {
+    fn new(file: &'static str, text: &'a str) -> Self {
+        CsvReader {
+            file,
+            chars: text.chars().peekable(),
+            line: 1,
+        }
+    }
+
+    fn bad(&self, line: usize) -> ImportError {
+        ImportError::BadCsv {
+            file: self.file,
+            line,
+        }
+    }
+
+    /// Ends the field being read and adds it to the record.
+    fn push(&self, fields: &mut Vec<String>, field: &mut String) -> Result<(), ImportError> {
+        if fields.len() >= MAX_COLUMNS {
+            return Err(ImportError::TooManyColumns(self.file));
+        }
+        fields.push(std::mem::take(field));
+        Ok(())
+    }
+
+    /// The next record, or `None` at the end of the text.
+    fn next_record(&mut self) -> Result<Option<Record>, ImportError> {
+        while self.chars.peek().is_some() {
+            if let Some(record) = self.read_one()? {
+                return Ok(Some(record));
+            }
+        }
+        Ok(None)
+    }
+
+    /// One line's record; `None` for a blank line.
+    fn read_one(&mut self) -> Result<Option<Record>, ImportError> {
+        let start = self.line;
         let mut fields = Vec::new();
         let mut field = String::new();
         let mut quoted = false;
         let mut any_quoted = false;
         loop {
-            match chars.next() {
+            match self.chars.next() {
                 None => {
-                    fields.push(std::mem::take(&mut field));
+                    self.push(&mut fields, &mut field)?;
                     break;
                 }
                 Some('"') if field.is_empty() && !quoted => {
                     quoted = true;
                     any_quoted = true;
                     loop {
-                        match chars.next() {
-                            None => return Err(bad(start)),
-                            Some('"') if chars.peek() == Some(&'"') => {
-                                chars.next();
+                        match self.chars.next() {
+                            None => return Err(self.bad(start)),
+                            Some('"') if self.chars.peek() == Some(&'"') => {
+                                self.chars.next();
                                 field.push('"');
                             }
                             Some('"') => break,
                             Some(c) => {
                                 if c == '\n' {
-                                    line += 1;
+                                    self.line += 1;
                                 }
                                 field.push(c);
                             }
                         }
                     }
-                    if !matches!(chars.peek(), None | Some(',' | '\n' | '\r')) {
-                        return Err(bad(line));
+                    if !matches!(self.chars.peek(), None | Some(',' | '\n' | '\r')) {
+                        return Err(self.bad(self.line));
                     }
                 }
-                Some('"') => return Err(bad(line)),
+                Some('"') => return Err(self.bad(self.line)),
                 Some(',') => {
-                    fields.push(std::mem::take(&mut field));
+                    self.push(&mut fields, &mut field)?;
                     quoted = false;
                 }
-                Some('\r') if chars.peek() == Some(&'\n') => {
-                    chars.next();
-                    line += 1;
-                    fields.push(std::mem::take(&mut field));
+                Some('\r') if self.chars.peek() == Some(&'\n') => {
+                    self.chars.next();
+                    self.line += 1;
+                    self.push(&mut fields, &mut field)?;
                     break;
                 }
                 Some('\n') => {
-                    line += 1;
-                    fields.push(std::mem::take(&mut field));
+                    self.line += 1;
+                    self.push(&mut fields, &mut field)?;
                     break;
                 }
                 // Only reachable for a lone '\r' after a closing quote.
-                Some(_) if quoted => return Err(bad(line)),
+                Some(_) if quoted => return Err(self.bad(self.line)),
                 Some(c) => field.push(c),
             }
         }
         let blank = fields.len() == 1 && fields[0].is_empty() && !any_quoted;
-        if !blank {
-            records.push(Record {
-                line: start,
-                fields,
-            });
-        }
+        Ok((!blank).then_some(Record {
+            line: start,
+            fields,
+        }))
     }
-    Ok(records)
 }
 
-/// A CSV file: its columns by name and its rows.
-struct Table {
-    file: &'static str,
-    cols: HashMap<String, usize>,
-    rows: Vec<Record>,
+/// A CSV file: its columns by name, and the reader positioned after the
+/// header.
+struct Table<'a> {
+    cols: Cols,
+    width: usize,
+    reader: Option<CsvReader<'a>>,
 }
 
-impl Table {
+impl<'a> Table<'a> {
     /// A file the export does not have: no columns, no rows.
-    fn empty(file: &'static str) -> Table {
+    fn empty(file: &'static str) -> Table<'a> {
         Table {
-            file,
-            cols: HashMap::new(),
-            rows: Vec::new(),
+            cols: Cols {
+                file,
+                cols: HashMap::new(),
+            },
+            width: 0,
+            reader: None,
         }
     }
 
-    /// Reads a file: UTF-8 (a byte order mark is dropped), a header row, and
-    /// rows exactly as wide as the header. `id` must be a column.
-    fn read(file: &'static str, bytes: &[u8]) -> Result<Table, ImportError> {
+    /// Opens a file: UTF-8 (a byte order mark is dropped) with a header
+    /// row that has an `id` column.
+    fn read(file: &'static str, bytes: &'a [u8]) -> Result<Table<'a>, ImportError> {
         let text = std::str::from_utf8(bytes).map_err(|_| ImportError::NotUtf8(file))?;
         let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
-        let mut records = csv_records(file, text)?.into_iter();
-        let Some(header) = records.next() else {
+        let mut reader = CsvReader::new(file, text);
+        let Some(header) = reader.next_record()? else {
             return Err(ImportError::MissingColumn(file, "id"));
         };
         let mut cols = HashMap::new();
         for (i, name) in header.fields.iter().enumerate() {
             cols.entry(name.trim().to_string()).or_insert(i);
         }
-        let width = header.fields.len();
-        let rows: Vec<Record> = records.collect();
-        if let Some(r) = rows.iter().find(|r| r.fields.len() != width) {
-            return Err(ImportError::BadCsv { file, line: r.line });
-        }
-        let table = Table { file, cols, rows };
-        table.need("id")?;
+        let table = Table {
+            cols: Cols { file, cols },
+            width: header.fields.len(),
+            reader: Some(reader),
+        };
+        table.cols.need("id")?;
         Ok(table)
     }
 
+    /// Every row made into a `T` as it is read, in the file's order. Each
+    /// row must be exactly as wide as the header, and a file may have at
+    /// most [`MAX_ROWS`] rows.
+    fn map<T>(
+        self,
+        mut f: impl FnMut(&Cols, &Record) -> Result<T, ImportError>,
+    ) -> Result<Vec<T>, ImportError> {
+        let Table {
+            cols,
+            width,
+            reader,
+        } = self;
+        let mut out = Vec::new();
+        let Some(mut reader) = reader else {
+            return Ok(out);
+        };
+        while let Some(record) = reader.next_record()? {
+            if out.len() >= MAX_ROWS {
+                return Err(ImportError::TooManyRows(cols.file));
+            }
+            if record.fields.len() != width {
+                return Err(ImportError::BadCsv {
+                    file: cols.file,
+                    line: record.line,
+                });
+            }
+            out.push(f(&cols, &record)?);
+        }
+        Ok(out)
+    }
+}
+
+/// The columns of a file by name, and how a row's fields are read.
+struct Cols {
+    file: &'static str,
+    cols: HashMap<String, usize>,
+}
+
+impl Cols {
     fn col(&self, name: &str) -> Option<usize> {
         self.cols.get(name).copied()
     }
@@ -538,14 +627,6 @@ impl Table {
     fn need(&self, name: &'static str) -> Result<usize, ImportError> {
         self.col(name)
             .ok_or(ImportError::MissingColumn(self.file, name))
-    }
-
-    /// Every row made into a `T`, in the file's order.
-    fn map<T>(
-        &self,
-        f: impl Fn(&Table, &Record) -> Result<T, ImportError>,
-    ) -> Result<Vec<T>, ImportError> {
-        self.rows.iter().map(|r| f(self, r)).collect()
     }
 
     fn bad(&self, r: &Record, column: &str) -> ImportError {
@@ -557,7 +638,7 @@ impl Table {
     }
 
     /// The field as it is (empty when the column is not there).
-    fn raw<'a>(&self, r: &'a Record, name: &str) -> &'a str {
+    fn raw<'r>(&self, r: &'r Record, name: &str) -> &'r str {
         self.col(name)
             .and_then(|i| r.fields.get(i))
             .map(String::as_str)
@@ -623,6 +704,16 @@ impl Table {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every record of `text`.
+    fn csv_records(file: &'static str, text: &str) -> Result<Vec<Record>, ImportError> {
+        let mut reader = CsvReader::new(file, text);
+        let mut out = Vec::new();
+        while let Some(r) = reader.next_record()? {
+            out.push(r);
+        }
+        Ok(out)
+    }
 
     fn fields(text: &str) -> Vec<Vec<String>> {
         csv_records("t.csv", text)

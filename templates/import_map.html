@@ -28,48 +28,50 @@
   </div>
 </div>
 
+<form method="post" action="/settings/import/{{ id }}">
 <section class="section" aria-labelledby="members-title">
   {% call m::section_head(tr("import.members"), tr("import.members_sub"), "members-title") %}{% endcall %}
-  <form method="post" action="/settings/import/{{ id }}">
-    <div class="pf-listcard">
-      <div class="table-wrap">
-        <table class="table table-stack" id="members">
-          <thead><tr>
-            <th>{{ tr("import.member") }}</th>
-            <th class="num">{{ tr("import.member_entries") }}</th>
-            <th>{{ tr("import.member_period") }}</th>
-            <th>{{ tr("import.person") }}</th>
-          </tr></thead>
-          <tbody>
-            {%- for r in members %}
-            <tr>
-              <td class="td-primary">{{ r.name }}{% if !r.email.is_empty() %}<br><span class="muted">{{ r.email }}</span>{% endif %}</td>
-              <td data-label="{{ tr("import.member_entries") }}" class="num">{{ r.entries }}</td>
-              <td data-label="{{ tr("import.member_period") }}">{% if r.first.is_empty() %}—{% else %}{{ r.first }} – {{ r.last }}{% endif %}</td>
-              <td data-label="{{ tr("import.person") }}">
-                <select name="{{ r.field }}" aria-label="{{ tr1("import.person_for", "name", r.name) }}">
-                  <option value=""{% if r.skip_selected %} selected{% endif %}>{{ tr("import.skip") }}</option>
-                  {%- for p in r.people %}
-                  <option value="{{ p.id }}"{% if p.selected %} selected{% endif %}>{{ p.name }}</option>
-                  {%- endfor %}
-                </select>
-              </td>
-            </tr>
-            {%- endfor %}
-          </tbody>
-        </table>
-      </div>
+  <div class="pf-listcard">
+    <div class="table-wrap">
+      <table class="table table-stack" id="members">
+        <thead><tr>
+          <th>{{ tr("import.member") }}</th>
+          <th class="num">{{ tr("import.member_entries") }}</th>
+          <th>{{ tr("import.member_period") }}</th>
+          <th>{{ tr("import.person") }}</th>
+        </tr></thead>
+        <tbody>
+          {%- for r in members %}
+          <tr>
+            <td class="td-primary">{{ r.name }}{% if !r.email.is_empty() %}<br><span class="muted">{{ r.email }}</span>{% endif %}</td>
+            <td data-label="{{ tr("import.member_entries") }}" class="num">{{ r.entries }}</td>
+            <td data-label="{{ tr("import.member_period") }}">{% if r.first.is_empty() %}—{% else %}{{ r.first }} – {{ r.last }}{% endif %}</td>
+            <td data-label="{{ tr("import.person") }}">
+              <select name="{{ r.field }}" aria-label="{{ tr1("import.person_for", "name", r.name) }}">
+                <option value=""{% if r.skip_selected %} selected{% endif %}>{{ tr("import.skip") }}</option>
+                {%- for p in r.people %}
+                <option value="{{ p.id }}"{% if p.selected %} selected{% endif %}>{{ p.name }}</option>
+                {%- endfor %}
+              </select>
+            </td>
+          </tr>
+          {%- endfor %}
+        </tbody>
+      </table>
     </div>
-    <div class="form-actions">
-      {{ m::button(tr("import.check"), "secondary", "search") }}
-      {{ m::link_button("/settings/import", tr("common.cancel")) }}
-    </div>
-  </form>
+  </div>
+  <div class="form-actions">
+    {{ m::button(tr("import.check"), "secondary", "search") }}
+    {{ m::link_button("/settings/import", tr("common.cancel")) }}
+  </div>
 </section>
 
 {%- if checked %}
 <section class="section" aria-labelledby="preview-title">
   {% call m::section_head(tr("import.preview"), tr("import.preview_sub"), "preview-title") %}{% endcall %}
+  {%- if !notice.is_empty() %}
+  <div id="import-notice">{{ m::callout("warning", notice) }}</div>
+  {%- endif %}
   <div class="pf-listcard">
     <div class="table-wrap">
       <table class="table" id="preview">
@@ -81,11 +83,11 @@
       </table>
     </div>
   </div>
-  <form method="post" action="/settings/import/{{ id }}/apply">
-    <div class="form-actions">
-      {{ m::button(tr("import.apply"), "primary", "download") }}
-    </div>
-  </form>
+  <p class="help">{{ tr("import.apply_help") }}</p>
+  <div class="form-actions">
+    <button type="submit" class="btn btn-primary" formaction="/settings/import/{{ id }}/apply">{{ m::icon("download") }}<span>{{ tr("import.apply") }}</span></button>
+  </div>
 </section>
 {%- endif %}
+</form>
 {% endblock %}

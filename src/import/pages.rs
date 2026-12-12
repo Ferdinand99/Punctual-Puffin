@@ -62,6 +62,13 @@ fn error_text(e: &ImportError) -> String {
         ImportError::NotZip => i18n::t("import.err_not_zip").to_string(),
         ImportError::TooBig => i18n::t("import.err_too_big").to_string(),
         ImportError::TooManyFiles => i18n::t("import.err_too_many").to_string(),
+        ImportError::TooManyRows(file) => i18n::tf(
+            "import.err_too_many_rows",
+            &[("file", file), ("rows", &solidtime::MAX_ROWS.to_string())],
+        ),
+        ImportError::TooManyColumns(file) => {
+            i18n::tf("import.err_too_many_columns", &[("file", file)])
+        }
         ImportError::UnsafeName(name) => i18n::tf("import.err_unsafe_name", &[("name", name)]),
         ImportError::DuplicateFile(file) => i18n::tf("import.err_duplicate", &[("file", file)]),
         ImportError::MissingFile(file) => i18n::tf("import.err_missing_file", &[("file", file)]),
@@ -189,6 +196,11 @@ async fn upload(
     mut form: Multipart,
 ) -> ApiResult<Response> {
     user.require_admin()?;
+    // One upload is received and read at a time (memory stays bounded).
+    let Some(_reading) = puffin.imports.reading() else {
+        let text = i18n::t("import.err_busy").to_string();
+        return upload_error(&core, &user, &jar, StatusCode::SERVICE_UNAVAILABLE, text).await;
+    };
     let mut file: Option<(String, Bytes)> = None;
     loop {
         let field = match form.next_field().await {
@@ -235,12 +247,16 @@ async fn upload(
         .await
         .map_err(ApiError::internal)?;
     match parsed {
-        Ok(bundle) => {
-            let id = puffin
-                .imports
-                .put(user.id, puffin.clock.now(), &name, bundle);
-            Ok(Redirect::to(&format!("/settings/import/{id}")).into_response())
-        }
+        Ok(bundle) => match puffin
+            .imports
+            .put(user.id, puffin.clock.now(), &name, bundle)
+        {
+            Some(id) => Ok(Redirect::to(&format!("/settings/import/{id}")).into_response()),
+            None => {
+                let text = i18n::t("import.err_busy").to_string();
+                upload_error(&core, &user, &jar, StatusCode::SERVICE_UNAVAILABLE, text).await
+            }
+        },
         Err(e) => {
             let text = error_text(&e);
             upload_error(&core, &user, &jar, StatusCode::UNPROCESSABLE_ENTITY, text).await
@@ -290,6 +306,8 @@ struct MapPage {
     totals: Vec<ReportLine>,
     members: Vec<MemberRow>,
     error: String,
+    /// Said above the summary (the selects were changed after the last one).
+    notice: String,
     /// The summary before the import; empty until the mapping is checked.
     preview: Vec<ReportLine>,
     checked: bool,
@@ -331,6 +349,7 @@ pub fn report_lines(r: &ImportReport) -> Vec<ReportLine> {
         ("import.r_skipped_future", r.skipped_future),
         ("import.r_skipped_other_person", r.skipped_other_person),
         ("import.r_skipped_names", r.skipped_names),
+        ("import.r_skipped_deleted_items", r.skipped_deleted_items),
     ];
     lines.extend(
         optional
@@ -359,6 +378,7 @@ fn totals(bundle: &Bundle) -> Vec<ReportLine> {
     ]
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn render_map(
     core: &Core,
     user: &CurrentUser,
@@ -367,6 +387,7 @@ async fn render_map(
     mapping: &Mapping,
     preview: Option<&ImportReport>,
     error: String,
+    notice: String,
 ) -> ApiResult<(SignedCookieJar, HtmlTemplate<MapPage>)> {
     let tz = time_zone(core).await?;
     let sha = upload.bundle.file_sha256.clone();
@@ -426,6 +447,7 @@ async fn render_map(
             totals: totals(&upload.bundle),
             members,
             error,
+            notice,
             checked: preview.is_some(),
             preview: preview.map(report_lines).unwrap_or_default(),
         }),
@@ -469,7 +491,17 @@ async fn map_page(
                 .await?
         }
     };
-    let page = render_map(&core, &user, &jar, &upload, &mapping, None, String::new()).await?;
+    let page = render_map(
+        &core,
+        &user,
+        &jar,
+        &upload,
+        &mapping,
+        None,
+        String::new(),
+        String::new(),
+    )
+    .await?;
     Ok(page.into_response())
 }
 
@@ -509,6 +541,89 @@ fn read_mapping(body: &[u8], bundle: &Bundle, people: &[i64]) -> Result<Mapping,
     if ok { Ok(mapping) } else { Err(mapping) }
 }
 
+/// The active people one can link a member to.
+async fn people_ids(core: &Core) -> ApiResult<Vec<i64>> {
+    Ok(core
+        .with_conn(|c| {
+            org::ensure_members(c)?;
+            org::members(c, ORG_ID)
+        })
+        .await?
+        .into_iter()
+        .map(|m| m.user_id)
+        .collect())
+}
+
+/// Shows what the import would do with `mapping`, and keeps the mapping:
+/// the import button imports with exactly this one. `changed`: the selects
+/// were changed after the last summary, which the page says.
+async fn summary(
+    core: &Core,
+    puffin: &Puffin,
+    user: &CurrentUser,
+    jar: &SignedCookieJar,
+    upload: &Upload,
+    mapping: Mapping,
+    changed: bool,
+) -> ApiResult<Response> {
+    let now = puffin.clock.now();
+    let (bundle, m) = (upload.bundle.clone(), mapping.clone());
+    let preview = core
+        .with_conn(move |c| Ok(super::preview(c, now, ORG_ID, &bundle, &m)))
+        .await?;
+    match preview {
+        Ok(report) => {
+            puffin
+                .imports
+                .set_mapping(&upload.id, user.id, mapping.clone());
+            let notice = if changed {
+                i18n::t("import.changed").to_string()
+            } else {
+                String::new()
+            };
+            let page = render_map(
+                core,
+                user,
+                jar,
+                upload,
+                &mapping,
+                Some(&report),
+                String::new(),
+                notice,
+            )
+            .await?;
+            Ok(page.into_response())
+        }
+        Err(ImportError::Db(e)) => Err(ApiError::internal(e)),
+        Err(e) => {
+            let text = error_text(&e);
+            let page =
+                render_map(core, user, jar, upload, &mapping, None, text, String::new()).await?;
+            Ok((StatusCode::UNPROCESSABLE_ENTITY, page).into_response())
+        }
+    }
+}
+
+/// The mapping in the form, or the page that says a person is not one of
+/// the active people.
+async fn posted_mapping(
+    core: &Core,
+    user: &CurrentUser,
+    jar: &SignedCookieJar,
+    upload: &Upload,
+    body: &[u8],
+) -> ApiResult<Result<Mapping, Response>> {
+    let people = people_ids(core).await?;
+    match read_mapping(body, &upload.bundle, &people) {
+        Ok(m) => Ok(Ok(m)),
+        Err(m) => {
+            let text = i18n::t("import.err_unknown_person").to_string();
+            let page = render_map(core, user, jar, upload, &m, None, text, String::new()).await?;
+            Ok(Err((StatusCode::UNPROCESSABLE_ENTITY, page).into_response()))
+        }
+    }
+}
+
 /// Checks the mapping: shows what the import would do, and the button that
 /// imports with exactly this mapping.
 async fn check(
@@ -524,60 +639,23 @@ async fn check(
         Ok(u) => u,
         Err(res) => return Ok(res),
     };
-    let people: Vec<i64> = core
-        .with_conn(|c| {
-            org::ensure_members(c)?;
-            org::members(c, ORG_ID)
-        })
-        .await?
-        .into_iter()
-        .map(|m| m.user_id)
-        .collect();
-    let mapping = match read_mapping(&body, &upload.bundle, &people) {
+    let mapping = match posted_mapping(&core, &user, &jar, &upload, &body).await? {
         Ok(m) => m,
-        Err(m) => {
-            let text = i18n::t("import.err_unknown_person").to_string();
-            let page = render_map(&core, &user, &jar, &upload, &m, None, text).await?;
-            return Ok((StatusCode::UNPROCESSABLE_ENTITY, page).into_response());
-        }
+        Err(res) => return Ok(res),
     };
-    let now = puffin.clock.now();
-    let actor = Actor::User(user.id);
-    let (bundle, m) = (upload.bundle.clone(), mapping.clone());
-    let preview = core
-        .with_conn(move |c| Ok(super::preview(c, now, actor, ORG_ID, &bundle, &m)))
-        .await?;
-    match preview {
-        Ok(report) => {
-            puffin.imports.set_mapping(&id, user.id, mapping.clone());
-            let page = render_map(
-                &core,
-                &user,
-                &jar,
-                &upload,
-                &mapping,
-                Some(&report),
-                String::new(),
-            )
-            .await?;
-            Ok(page.into_response())
-        }
-        Err(ImportError::Db(e)) => Err(ApiError::internal(e)),
-        Err(e) => {
-            let text = error_text(&e);
-            let page = render_map(&core, &user, &jar, &upload, &mapping, None, text).await?;
-            Ok((StatusCode::UNPROCESSABLE_ENTITY, page).into_response())
-        }
-    }
+    summary(&core, &puffin, &user, &jar, &upload, mapping, false).await
 }
 
-/// Imports with the mapping the summary was made with, once.
+/// Imports, once, with the mapping in the form, when it is the one the
+/// summary on the page was made with. When the selects were changed after
+/// the summary (or there was none), the summary is shown again instead.
 async fn apply(
     State(core): State<Core>,
     Extension(puffin): Extension<Puffin>,
     user: CurrentUser,
     jar: SignedCookieJar,
     Path(id): Path<String>,
+    body: Bytes,
 ) -> ApiResult<Response> {
     user.require_admin()?;
     let now = puffin.clock.now();
@@ -585,10 +663,13 @@ async fn apply(
         Ok(u) => u,
         Err(res) => return Ok(res),
     };
-    // No summary yet: the mapping page first.
-    let Some(mapping) = upload.mapping.clone() else {
-        return Ok(Redirect::to(&format!("/settings/import/{id}")).into_response());
+    let mapping = match posted_mapping(&core, &user, &jar, &upload, &body).await? {
+        Ok(m) => m,
+        Err(res) => return Ok(res),
     };
+    if upload.mapping.as_ref() != Some(&mapping) {
+        return summary(&core, &puffin, &user, &jar, &upload, mapping, true).await;
+    }
     // Taken out before the import, so a second click cannot import twice.
     if puffin.imports.take(&id, user.id, now).is_none() {
         let jar = flash(jar, "error", i18n::t("import.gone"));

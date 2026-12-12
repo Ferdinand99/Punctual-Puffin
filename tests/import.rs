@@ -687,6 +687,44 @@ fn archives_with_unsafe_names_or_too_much_are_refused() {
     );
 }
 
+#[test]
+fn files_of_millions_of_tiny_rows_or_very_wide_rows_are_refused_early() {
+    use std::time::{Duration, Instant};
+    let entries = format!("{}\n", ENTRY_COLS.join(",")).into_bytes();
+
+    // 2,5 million one-byte rows: a 5 MB file that packs to a few KB.
+    let mut members = b"id\n".to_vec();
+    for _ in 0..2_500_000 {
+        members.extend_from_slice(b"x\n");
+    }
+    let zip = zip_of(&[
+        ("members.csv".into(), members),
+        ("time_entries.csv".into(), entries.clone()),
+    ]);
+    assert!(zip.len() < 64 * 1024);
+    let t = Instant::now();
+    assert!(matches!(
+        solidtime::parse(&zip),
+        Err(ImportError::TooManyRows("members.csv"))
+    ));
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+
+    // One header of 5 million commas.
+    let mut members = b"id".to_vec();
+    members.resize(5_000_000, b',');
+    members.push(b'\n');
+    let zip = zip_of(&[
+        ("members.csv".into(), members),
+        ("time_entries.csv".into(), entries),
+    ]);
+    let t = Instant::now();
+    assert!(matches!(
+        solidtime::parse(&zip),
+        Err(ImportError::TooManyColumns("members.csv"))
+    ));
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+}
+
 // ---------------------------------------------------------------------------
 // The import
 // ---------------------------------------------------------------------------
@@ -953,14 +991,7 @@ async fn the_preview_is_the_import_without_keeping_it() {
     let m = mapping(&app, &bundle).await;
     let (b, mm) = (bundle.clone(), m.clone());
     let preview = db(&app, move |c| {
-        Ok(import::preview(
-            c,
-            now(),
-            Actor::User(admin),
-            ORG_ID,
-            &b,
-            &mm,
-        ))
+        Ok(import::preview(c, now(), ORG_ID, &b, &mm))
     })
     .await
     .unwrap();
@@ -1112,6 +1143,282 @@ async fn a_member_keeps_the_person_of_the_last_import() {
     assert!(matches!(result, Err(ImportError::UnknownPerson(9999))));
 }
 
+#[tokio::test]
+async fn same_project_names_under_other_clients_stay_apart() {
+    let app = app().await;
+    let (admin, _) = people(&app).await;
+    // "Annet" (client B) is called "Praksis" too, like the project of
+    // client A; and "Praksis" without a client is here already.
+    db(&app, |c| {
+        c.execute(
+            "INSERT INTO projects (org_id, name) VALUES (1, 'Praksis')",
+            [],
+        )
+    })
+    .await;
+    let mut export = Export::standard();
+    export.table("projects.csv").set(2, "name", "Praksis");
+    let report = import_export(&app, admin, &export).await;
+    assert_eq!(report.created.projects, 3);
+    assert_eq!(report.matched.projects, 0);
+    assert_eq!(app.count("SELECT COUNT(*) FROM projects").await, 4);
+    let on = |client: &'static str| {
+        format!(
+            "SELECT COUNT(*) FROM time_entries e JOIN projects p ON p.id = e.project_id
+               JOIN clients c ON c.id = p.client_id WHERE c.name = '{client}'"
+        )
+    };
+    assert_eq!(count(&app, on("Kunde A")).await, 4);
+    assert_eq!(count(&app, on("Kunde B")).await, 3);
+    // The project here without a client got none of them.
+    assert_eq!(
+        app.count(
+            "SELECT COUNT(*) FROM time_entries e JOIN projects p ON p.id = e.project_id
+              WHERE p.client_id IS NULL AND p.name = 'Praksis'"
+        )
+        .await,
+        0
+    );
+}
+
+async fn count(app: &App, sql: String) -> i64 {
+    db(app, move |c| c.query_row(&sql, [], |r| r.get(0))).await
+}
+
+#[tokio::test]
+async fn imported_lines_are_not_marked_as_changed_by_the_administrator() {
+    let app = app().await;
+    let (admin, alice) = people(&app).await;
+    import_export(&app, admin, &Export::standard()).await;
+    // A later import that updates an entry does not mark it either.
+    let mut export = Export::standard();
+    export.entries().set(1, "description", "Endret i solidtime");
+    assert_eq!(import_export(&app, admin, &export).await.updated.entries, 1);
+    let sheet = db(&app, move |c| {
+        let o = org::org(c)?;
+        punctual_puffin::timesheet::build(
+            c,
+            &o,
+            alice,
+            civil::date(2026, 11, 2),
+            civil::date(2026, 11, 15),
+            now(),
+            punctual_puffin::timesheet::Options::default(),
+        )
+    })
+    .await;
+    let shown = format!("{sheet:?}");
+    assert_eq!(shown.matches("EditedBy(").count(), 0);
+    assert!(shown.contains("Automatic(Import)"));
+    // The administrator made them (and is the actor in the audit log).
+    assert_eq!(
+        count(
+            &app,
+            format!(
+                "SELECT COUNT(*) FROM time_entries WHERE created_by = {admin} AND updated_by IS NULL"
+            )
+        )
+        .await,
+        10
+    );
+}
+
+#[tokio::test]
+async fn a_deleted_tag_is_not_made_again() {
+    let app = app().await;
+    let (admin, _) = people(&app).await;
+    import_export(&app, admin, &Export::standard()).await;
+    let tag_id: i64 = db(&app, |c| {
+        c.query_row("SELECT id FROM tags WHERE name = 'Reise'", [], |r| r.get(0))
+    })
+    .await;
+    db(&app, move |c| {
+        punctual_puffin::tags::delete(c, now(), Actor::User(admin), ORG_ID, tag_id)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))
+    })
+    .await;
+    let report = import_export(&app, admin, &Export::standard()).await;
+    assert_eq!(report.skipped_deleted_items, 1);
+    assert_eq!(report.created.tags, 0);
+    assert_eq!(report.unchanged, 10);
+    assert_eq!(
+        app.count("SELECT COUNT(*) FROM tags WHERE name = 'Reise'")
+            .await,
+        0
+    );
+    assert_eq!(app.count("SELECT COUNT(*) FROM entry_tags").await, 1);
+}
+
+#[tokio::test]
+async fn an_update_over_the_persons_own_entry_is_marked() {
+    let app = app().await;
+    let (admin, alice) = people(&app).await;
+    import_export(&app, admin, &Export::standard()).await;
+    // alice logs the afternoon of 3 November here; solidtime then moves the
+    // end of that day's entry into it.
+    db(&app, move |c| {
+        c.execute(
+            "INSERT INTO time_entries (org_id, user_id, start_at, end_at, source)
+             VALUES (1, ?1, '2026-11-03T15:00:00Z', '2026-11-03T16:00:00Z', 'manual')",
+            params![alice],
+        )
+    })
+    .await;
+    let mut export = Export::standard();
+    export.entries().set(1, "end", "2026-11-03T15:30:00Z");
+    let report = import_export(&app, admin, &export).await;
+    assert_eq!(report.updated.entries, 1);
+    assert_eq!(report.flagged_overlap, 1);
+    let second = entry_id(&app, entry(2)).await;
+    let e = db(&app, move |c| entries::get(c, ORG_ID, second))
+        .await
+        .unwrap();
+    assert_eq!(e.status, Status::NeedsReview);
+    assert_eq!(e.review_reason, Some(ReviewReason::PossibleDuplicate));
+}
+
+#[tokio::test]
+async fn deleting_the_person_leaves_tombstones() {
+    let app = app().await;
+    let (admin, alice) = people(&app).await;
+    import_export(&app, admin, &Export::standard()).await;
+    app.exec(format!("DELETE FROM users WHERE id = {alice}"))
+        .await;
+    assert_eq!(
+        app.count("SELECT COUNT(*) FROM import_tombstones").await,
+        10
+    );
+    assert_eq!(app.count("SELECT COUNT(*) FROM time_entries").await, 0);
+    // Imported again for someone else: none of them comes back.
+    let carol = add_user(&app, "carol", "editor").await;
+    let bundle = solidtime::parse(&Export::standard().zip()).unwrap();
+    let mut m = mapping(&app, &bundle).await;
+    m.members.insert(member(1), Some(carol));
+    let report = run_import(&app, admin, &bundle, &m).await;
+    assert_eq!(report.skipped_deleted, 10);
+    assert_eq!(report.created.entries, 0);
+}
+
+/// An export of alice's with `n` entries of 15 minutes, 27 a day from
+/// 1 November 2024.
+fn big_export(n: u32) -> Export {
+    let mut export = Export::standard();
+    export.entries().rows.clear();
+    let start = civil::date(2024, 11, 1);
+    for i in 0..n {
+        let day = start
+            .checked_add(jiff::Span::new().days(i64::from(i / 27)))
+            .unwrap();
+        let minute = i64::from(i % 27) * 20;
+        let from = day
+            .at((minute / 60) as i8, (minute % 60) as i8, 0, 0)
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .unwrap()
+            .timestamp();
+        let to = Timestamp::from_second(from.as_second() + 15 * 60).unwrap();
+        export.add_entry(
+            100 + i,
+            &member(1),
+            &from.to_string(),
+            &to.to_string(),
+            "work",
+        );
+    }
+    export
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_large_import_lets_other_writes_through() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    let app = app().await;
+    let (admin, _) = people(&app).await;
+    let bob = add_user(&app, "bob", "editor").await;
+    // 20 000 entries in a release build (`cargo test --release`), where the
+    // time is checked too; 5 000 in a debug build (still many chunks).
+    let n: u32 = if cfg!(debug_assertions) {
+        5_000
+    } else {
+        20_000
+    };
+    let bundle = Arc::new(solidtime::parse(&big_export(n).zip()).unwrap());
+    let m = Arc::new(mapping(&app, &bundle).await);
+
+    let (b, mm) = (bundle.clone(), m.clone());
+    let t = Instant::now();
+    let preview = db(&app, move |c| {
+        Ok(import::preview(c, now(), ORG_ID, &b, &mm))
+    })
+    .await
+    .unwrap();
+    let preview_time = t.elapsed();
+    assert_eq!(preview.created.entries, n as usize);
+
+    let done = Arc::new(AtomicBool::new(false));
+    let core = app.puffin.core.clone();
+    let (b, mm, d) = (bundle.clone(), m.clone(), done.clone());
+    let import = tokio::spawn(async move {
+        core.with_conn(move |c| {
+            let t = Instant::now();
+            let result = import::apply(c, now(), Actor::User(admin), ORG_ID, &b, &mm);
+            d.store(true, Ordering::SeqCst);
+            Ok((result.map(|(_, r)| r), t.elapsed()))
+        })
+        .await
+        .unwrap()
+    });
+    // Once the import has written its first chunk, bob starts and stops a
+    // timer: both writes go through while the import goes on.
+    while app.count("SELECT COUNT(*) FROM time_entries").await == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let t = Instant::now();
+    let running = db(&app, move |c| {
+        let input = EntryInput {
+            project_id: None,
+            description: "Timer".into(),
+            start: utc("2026-12-12T11:00:00Z"),
+            end: None,
+            tag_ids: Vec::new(),
+        };
+        Ok(entries::insert(
+            c,
+            now(),
+            Actor::User(bob),
+            ORG_ID,
+            bob,
+            &input,
+            Source::Timer,
+        )
+        .map_err(|e| e.to_string()))
+    })
+    .await;
+    let timer_wait = t.elapsed();
+    let during = !done.load(Ordering::SeqCst);
+    let (report, apply_time) = import.await.unwrap();
+    let report = report.unwrap();
+    println!(
+        "{n} entries: preview {preview_time:?}, import {apply_time:?}; \
+         a timer start waited {timer_wait:?} (during the import: {during})"
+    );
+    let running =
+        running.unwrap_or_else(|e| panic!("the timer start failed: {e} (after {timer_wait:?})"));
+    assert!(running > 0);
+    assert!(during, "the timer was started after the import ended");
+    assert!(timer_wait < Duration::from_secs(4), "{timer_wait:?}");
+    assert_eq!(report.created.entries, n as usize);
+    if !cfg!(debug_assertions) {
+        assert!(preview_time < Duration::from_secs(5), "{preview_time:?}");
+        assert!(apply_time < Duration::from_secs(10), "{apply_time:?}");
+    }
+    assert_eq!(
+        app.count("SELECT COUNT(*) FROM time_entries WHERE source = 'import'")
+            .await,
+        i64::from(n)
+    );
+}
+
 // ---------------------------------------------------------------------------
 // The pages
 // ---------------------------------------------------------------------------
@@ -1195,13 +1502,6 @@ async fn upload_check_and_import_through_the_pages() {
         "no import before the check"
     );
 
-    // Importing before the check goes back to the mapping.
-    let res = admin.post(&format!("{map_url}/apply"), &[]).await;
-    assert_eq!(res.status, StatusCode::SEE_OTHER);
-    assert_eq!(res.header("location"), map_url);
-    assert_eq!(app.count("SELECT COUNT(*) FROM time_entries").await, 0);
-
-    // The check: the summary and nothing saved.
     let alice_field = format!("m-{}", member(1));
     let bob_field = format!("m-{}", member(2));
     let alice_value = alice.to_string();
@@ -1209,10 +1509,35 @@ async fn upload_check_and_import_through_the_pages() {
         (alice_field.as_str(), alice_value.as_str()),
         (bob_field.as_str(), ""),
     ];
+
+    // Importing before the check shows the summary instead.
+    let res = admin.post(&format!("{map_url}/apply"), &form).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    assert!(res.body.contains("id=\"preview\""));
+    assert!(res.body.contains("id=\"import-notice\""));
+    assert_eq!(app.count("SELECT COUNT(*) FROM time_entries").await, 0);
+
+    // The check: the summary and nothing saved; the import button is in
+    // the same form as the people.
     let res = admin.post(&map_url, &form).await;
     assert_eq!(res.status, StatusCode::OK, "{}", res.body);
     assert!(res.body.contains("id=\"preview\""));
-    assert!(res.body.contains(&format!("{map_url}/apply")));
+    assert!(!res.body.contains("id=\"import-notice\""));
+    assert!(
+        res.body
+            .contains(&format!("formaction=\"{map_url}/apply\""))
+    );
+    assert_eq!(app.count("SELECT COUNT(*) FROM time_entries").await, 0);
+
+    // The people changed after the summary: the summary again, no import.
+    let res = admin
+        .post(
+            &format!("{map_url}/apply"),
+            &[(alice_field.as_str(), ""), (bob_field.as_str(), "")],
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    assert!(res.body.contains("id=\"import-notice\""));
     assert_eq!(app.count("SELECT COUNT(*) FROM time_entries").await, 0);
 
     // Someone who is not a person here cannot be chosen.
@@ -1221,10 +1546,9 @@ async fn upload_check_and_import_through_the_pages() {
         .await;
     assert_eq!(res.status, StatusCode::UNPROCESSABLE_ENTITY);
 
-    // The check again (the failed one left the mapping as it was), then
-    // the import.
+    // The check again, then the import with the same people.
     admin.post(&map_url, &form).await;
-    let res = admin.post(&format!("{map_url}/apply"), &[]).await;
+    let res = admin.post(&format!("{map_url}/apply"), &form).await;
     assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
     let report_url = res.header("location").to_string();
     assert!(report_url.starts_with("/settings/import/run/"));
@@ -1238,7 +1562,7 @@ async fn upload_check_and_import_through_the_pages() {
     assert!(page.body.contains("id=\"report\""));
 
     // The upload is used up: a second click imports nothing.
-    let res = admin.post(&format!("{map_url}/apply"), &[]).await;
+    let res = admin.post(&format!("{map_url}/apply"), &form).await;
     assert_eq!(res.status, StatusCode::SEE_OTHER);
     assert_eq!(res.header("location"), "/settings/import");
     assert_eq!(app.count("SELECT COUNT(*) FROM imports").await, 1);
