@@ -1,0 +1,379 @@
+/* The calendar (/calendar): the week as a grid of 15-minute slots, and the
+   month. A block is placed by custom properties set in its inline `style`
+   (--start and --end in slots, --lane and --lanes for blocks that overlap);
+   the grid sets --base (the first slot shown) and --slots (how many). Under
+   640 px the grid gives way to the day-by-day list. */
+
+.cal-card {
+  min-width: 0;
+}
+.cal-scroll {
+  overflow-x: auto;
+}
+
+/* ---- The week grid ---- */
+.cal-grid {
+  --slot-h: 0.875rem;
+  --cal-gutter: 3.25rem;
+  display: grid;
+  grid-template-columns: var(--cal-gutter) repeat(7, minmax(7.5rem, 1fr));
+  min-width: 56rem;
+}
+.cal-dayhead {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+  min-width: 0;
+  padding: var(--sp-2);
+  border-block: 1px solid var(--line);
+  border-inline-start: 1px solid var(--line);
+  background: var(--bg-2);
+}
+.cal-corner {
+  border-block: 1px solid var(--line);
+  background: var(--bg-2);
+}
+.cal-daytitle {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  min-height: 1.75rem;
+  color: var(--muted);
+  font-size: 0.8125rem;
+  font-weight: 600;
+}
+.cal-daytitle time {
+  margin-inline-end: auto;
+}
+.cal-daynum {
+  color: var(--text);
+  font-size: 1.0625rem;
+}
+.cal-dayhead.is-today .cal-daynum {
+  display: inline-grid;
+  place-items: center;
+  min-width: 1.75rem;
+  height: 1.75rem;
+  border-radius: var(--r-full);
+  background: var(--brand);
+  color: var(--on-inverse);
+}
+.cal-add {
+  flex: none;
+}
+
+/* Absence: a band under the day's heading. */
+.cal-absence {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  min-width: 0;
+  padding: 2px 6px;
+  border-radius: var(--r-xs);
+  background: color-mix(in srgb, var(--pal-teal) 18%, transparent);
+  color: var(--text);
+  font-size: 0.75rem;
+  text-decoration: none;
+}
+.cal-absence.is-sickness {
+  background: color-mix(in srgb, var(--pal-indigo) 18%, transparent);
+}
+.cal-absence .icon {
+  flex: none;
+  width: 14px;
+  height: 14px;
+}
+.cal-absence-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cal-gutter {
+  display: flex;
+  flex-direction: column;
+}
+.cal-hour {
+  display: block;
+  height: calc(4 * var(--slot-h));
+  padding-inline-end: var(--sp-2);
+  color: var(--muted);
+  font-size: 0.6875rem;
+  line-height: 1;
+  text-align: end;
+  transform: translateY(-0.4em);
+}
+.cal-gutter .cal-hour:first-child {
+  transform: translateY(0.2em);
+}
+
+.cal-col {
+  position: relative;
+  height: calc(var(--slots) * var(--slot-h));
+  border-inline-start: 1px solid var(--line);
+  /* A line at every hour. */
+  background-image: repeating-linear-gradient(
+    to bottom,
+    transparent 0,
+    transparent calc(4 * var(--slot-h) - 1px),
+    var(--line) calc(4 * var(--slot-h) - 1px),
+    var(--line) calc(4 * var(--slot-h))
+  );
+}
+.cal-col.is-today {
+  background-color: color-mix(in srgb, var(--brand) 5%, transparent);
+}
+.cal-col.is-holiday:not(.is-today) {
+  background-color: var(--hover);
+}
+.cal-slots {
+  display: flex;
+  flex-direction: column;
+}
+.cal-slot {
+  display: block;
+  height: var(--slot-h);
+  cursor: cell;
+}
+@media (hover: hover) and (pointer: fine) {
+  .cal-slot:hover {
+    background: var(--brand-fill);
+    box-shadow: inset 2px 0 0 var(--brand);
+  }
+}
+
+.cal-block {
+  position: absolute;
+  z-index: 1;
+  inset-block-start: calc((var(--start) - var(--base)) * var(--slot-h));
+  inset-inline-start: calc(var(--lane) / var(--lanes) * 100% + 2px);
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  box-sizing: border-box;
+  width: calc(100% / var(--lanes) - 4px);
+  height: calc((var(--end) - var(--start)) * var(--slot-h) - 1px);
+  min-width: 0;
+  padding: 2px 6px;
+  overflow: hidden;
+  border-radius: var(--r-xs);
+  border-inline-start: 3px solid var(--pf-dot, var(--pal-gray));
+  background: color-mix(in srgb, var(--pf-dot, var(--pal-gray)) 22%, var(--card));
+  color: var(--text);
+  font-size: 0.75rem;
+  line-height: 1.25;
+  text-decoration: none;
+}
+.cal-block-none {
+  --pf-dot: var(--pal-gray);
+}
+.cal-block:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 1px;
+}
+@media (hover: hover) and (pointer: fine) {
+  .cal-block:hover {
+    background: color-mix(in srgb, var(--pf-dot, var(--pal-gray)) 32%, var(--card));
+  }
+}
+.cal-block-title {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  min-width: 0;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* The times: the text colour at 78 %, not --muted. --muted fails 4.5:1 on the
+   darker project tints; this stays above it on every palette tint in both
+   schemes (tests/calendar.rs checks the tokens). */
+.cal-block-times {
+  color: color-mix(in srgb, var(--text) 78%, transparent);
+  font-size: 0.6875rem;
+  white-space: nowrap;
+}
+.cal-block-desc {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cal-block.is-review {
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+.cal-block.is-running {
+  border-block-end: 2px dashed var(--pf-dot, var(--pal-gray));
+}
+.cal-flag {
+  display: inline-flex;
+  flex: none;
+  color: var(--accent-text);
+}
+.cal-flag .icon {
+  width: 14px;
+  height: 14px;
+}
+/* An entry that goes on after midnight points down. */
+.cal-more {
+  position: absolute;
+  inset-block-end: 0;
+  inset-inline-end: 2px;
+  display: inline-flex;
+  color: var(--muted);
+}
+.cal-more .icon {
+  width: 14px;
+  height: 14px;
+}
+
+/* ---- The phone's list ---- */
+.cal-list {
+  display: none;
+}
+@media (max-width: 639.98px) {
+  .cal-scroll {
+    display: none;
+  }
+  .cal-list {
+    display: block;
+  }
+}
+
+/* ---- The month ---- */
+.cal-month {
+  width: 100%;
+  table-layout: fixed;
+  border-collapse: collapse;
+}
+.cal-month th {
+  padding: var(--sp-2);
+  background: var(--bg-2);
+  color: var(--muted);
+  font-size: 0.75rem;
+  font-weight: 600;
+  text-align: start;
+}
+.cal-month .cal-wk {
+  width: 2.5rem;
+  text-align: center;
+}
+.cal-month th.cal-wk a {
+  color: var(--muted);
+  text-decoration: none;
+}
+.cal-month td {
+  height: 5.5rem;
+  padding: 0;
+  border-block-start: 1px solid var(--line);
+  border-inline-start: 1px solid var(--line);
+  vertical-align: top;
+}
+.cal-month .cal-wk {
+  border-inline-start: 0;
+}
+.cal-cell-link {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  box-sizing: border-box;
+  height: 100%;
+  min-height: 5.5rem;
+  padding: var(--sp-1) var(--sp-2);
+  color: var(--text);
+  font-size: 0.75rem;
+  text-decoration: none;
+}
+@media (hover: hover) and (pointer: fine) {
+  .cal-cell-link:hover {
+    background: var(--hover);
+  }
+}
+.cal-cell-link:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: -2px;
+}
+.cal-cell-num {
+  color: var(--muted);
+  font-size: 0.8125rem;
+  font-weight: 600;
+}
+.cal-cell.is-outside .cal-cell-link {
+  opacity: 0.5;
+}
+.cal-cell.is-today {
+  background: color-mix(in srgb, var(--brand) 6%, transparent);
+}
+.cal-cell.is-today .cal-cell-num {
+  color: var(--brand-text);
+}
+.cal-cell.is-holiday .cal-cell-num {
+  color: var(--accent-text);
+}
+.cal-running {
+  color: var(--muted);
+  font-weight: 500;
+}
+.cal-cell-running {
+  color: var(--muted);
+  font-size: 0.6875rem;
+}
+.cal-cell-hours {
+  font-size: 0.9375rem;
+  font-weight: 600;
+}
+.cal-cell-absence {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 1px 6px;
+  border-radius: var(--r-full);
+  background: color-mix(in srgb, var(--pal-teal) 18%, transparent);
+  font-size: 0.6875rem;
+}
+.cal-cell-absence.is-sickness {
+  background: color-mix(in srgb, var(--pal-indigo) 18%, transparent);
+}
+.cal-cell-absence .icon {
+  flex: none;
+  width: 12px;
+  height: 12px;
+}
+.cal-cell-absence-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cal-cell .cal-flag {
+  margin-block-start: auto;
+}
+
+/* The month on a phone: seven narrow columns, the numbers and an icon. */
+@media (max-width: 639.98px) {
+  .cal-month td,
+  .cal-cell-link {
+    height: auto;
+    min-height: 4rem;
+  }
+  .cal-cell-link {
+    align-items: center;
+    padding: var(--sp-1);
+  }
+  .cal-cell-hours {
+    font-size: 0.75rem;
+  }
+  .cal-cell-absence {
+    padding: 2px;
+  }
+  .cal-cell-absence-text {
+    display: none;
+  }
+  .cal-month .cal-wk {
+    width: 1.75rem;
+    padding-inline: 2px;
+  }
+}

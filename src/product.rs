@@ -116,7 +116,7 @@ pub static KIT: KitConfig = KitConfig {
         // The top bar's list (the kit's default frame); Puffin uses the side
         // menu ([`SIDEBAR`]), which lists the same pages in sections.
         nav: &[
-            TODAY, ENTRIES, ABSENCES, ZONES, TIMESHEET, REPORTS, REVIEW, SETTINGS,
+            TODAY, ENTRIES, CALENDAR, ABSENCES, ZONES, TIMESHEET, REPORTS, REVIEW, SETTINGS,
         ],
         settings_tabs: &[
             SettingsTab::GENERAL,
@@ -168,6 +168,14 @@ pub const ENTRIES: NavItem = NavItem {
     href: "/entries",
     label: "entries.title",
     short_label: "entries.short",
+    icon: "queue",
+};
+/// The week as a grid and the month (`/calendar`).
+pub const CALENDAR: NavItem = NavItem {
+    id: "calendar",
+    href: "/calendar",
+    label: "calendar.title",
+    short_label: "calendar.short",
     icon: "calendar",
 };
 /// Absence and the vacation balance (`/absences`).
@@ -240,6 +248,7 @@ pub static SIDEBAR: Sidebar = Sidebar {
             items: &[
                 SidebarItem::Nav(&TODAY),
                 SidebarItem::Nav(&ENTRIES),
+                SidebarItem::Nav(&CALENDAR),
                 SidebarItem::Nav(&ABSENCES),
                 SidebarItem::Nav(&ZONES),
                 SidebarItem::Nav(&TIMESHEET),
