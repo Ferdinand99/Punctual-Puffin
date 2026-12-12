@@ -777,6 +777,9 @@ async fn submit(
         .await?;
     // A key made just before is dead now: never show it.
     puffin.fresh_keys.forget(id);
+    // A solidtime upload waiting for its import: the person's own, or one
+    // that would import their time again.
+    puffin.imports.forget_user(id);
     tracing::info!(
         actor = user.id,
         person = id,

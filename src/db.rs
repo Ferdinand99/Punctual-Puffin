@@ -29,6 +29,10 @@ const MIGRATION_FILES: &[(&str, &str)] = &[
         "0005_privacy.sql",
         include_str!("../migrations/0005_privacy.sql"),
     ),
+    (
+        "0006_import.sql",
+        include_str!("../migrations/0006_import.sql"),
+    ),
 ];
 
 fn migrations() -> Vec<(String, String)> {
