@@ -85,6 +85,7 @@ color_pink = "Rosa"
 err_empty = "Skriv inn et navn."
 err_long = "Navnet kan være på høyst 200 tegn."
 err_taken = "Det finnes allerede et med dette navnet."
+err_chars = "Navnet kan ikke ha usynlige tegn, kontrolltegn eller tegn som endrer lesretningen."
 
 [clients]
 title = "Kunder"
@@ -104,6 +105,9 @@ added = "«{name}» er lagt til."
 saved = "«{name}» er lagret."
 archived_done = "«{name}» er arkivert."
 restored_done = "«{name}» er gjenopprettet."
+save_one = "Lagre «{name}»"
+archive_one = "Arkiver «{name}»"
+restore_one = "Gjenopprett «{name}»"
 
 [tags]
 title = "Stikkord"
@@ -118,6 +122,8 @@ delete_q = "Slette dette stikkordet? Det tas bort fra oppføringene og sonene so
 added = "«{name}» er lagt til."
 saved = "«{name}» er lagret."
 deleted = "«{name}» er slettet."
+save_one = "Lagre «{name}»"
+delete_one = "Slett «{name}»"
 
 [timer]
 since = "Siden {time}"
@@ -186,7 +192,8 @@ filter_tag = "Stikkord"
 filter_all = "Alle"
 filter_apply = "Vis"
 filter_clear = "Fjern filter"
-filter_note = "Listen er filtrert. Summene gjelder hele uka."
+filter_note = "Listen er filtrert. Summene gjelder alle oppføringene i uka og dagene, ikke bare de som vises."
+filter_none = "Ingen oppføringer passer med filteret."
 delete = "Slett"
 delete_q = "Slette denne oppføringen?"
 added = "Oppføringen er lagt til."

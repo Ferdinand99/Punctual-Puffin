@@ -10,14 +10,14 @@
 <div class="pf-bar">
   <form class="pf-add" method="post" action="/settings/tags">
     <label class="vh" for="f-name-new">{{ tr("tags.name") }}</label>
-    <input id="f-name-new" name="name" type="text" value="{{ add_value }}" placeholder="{{ tr("tags.name") }}" autocomplete="off" required>
+    <input id="f-name-new" name="name" type="text" value="{{ add_value }}" placeholder="{{ tr("tags.name") }}" autocomplete="off" required{% if !error.is_empty() && edit_id == 0 %} aria-invalid="true" aria-describedby="list-error"{% endif %}>
     {{ m::button(tr("tags.add"), "primary", "plus") }}
   </form>
 </div>
 {%- endif %}
 
 {%- if !error.is_empty() %}
-{{ m::callout("danger", error) }}
+<div id="list-error">{{ m::callout("danger", error) }}</div>
 {%- endif %}
 
 {%- if rows.is_empty() %}
@@ -38,8 +38,8 @@
             {%- if can_edit %}
             <form class="pf-rename" method="post" action="/settings/tags/{{ r.tag.id }}">
               <label class="vh" for="f-name-{{ r.tag.id }}">{{ tr("tags.name") }}</label>
-              <input id="f-name-{{ r.tag.id }}" name="name" type="text" value="{% if r.tag.id == edit_id %}{{ edit_value }}{% else %}{{ r.tag.name }}{% endif %}" autocomplete="off" required>
-              {{ m::button(tr("common.save"), "secondary", "", "submit", "sm") }}
+              <input id="f-name-{{ r.tag.id }}" name="name" type="text" value="{% if r.tag.id == edit_id %}{{ edit_value }}{% else %}{{ r.tag.name }}{% endif %}" autocomplete="off" required{% if r.tag.id == edit_id && !error.is_empty() %} aria-invalid="true" aria-describedby="list-error"{% endif %}>
+              <button type="submit" class="btn btn-secondary btn-sm" aria-label="{{ tr1("tags.save_one", "name", r.tag.name) }}"><span>{{ tr("common.save") }}</span></button>
             </form>
             {%- else %}
             {{ r.tag.name }}
@@ -49,7 +49,7 @@
           <td class="td-actions">
             {%- if can_edit %}
             <form method="post" action="/settings/tags/{{ r.tag.id }}/delete" class="toolbar" data-confirm="{{ tr("tags.delete_q") }}" data-confirm-destructive="true">
-              <button type="submit" class="btn btn-danger btn-sm">{{ m::icon("trash") }}<span>{{ tr("common.delete") }}</span></button>
+              <button type="submit" class="btn btn-danger btn-sm" aria-label="{{ tr1("tags.delete_one", "name", r.tag.name) }}">{{ m::icon("trash") }}<span>{{ tr("common.delete") }}</span></button>
             </form>
             {%- endif %}
           </td>

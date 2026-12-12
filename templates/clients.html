@@ -15,14 +15,14 @@
   {%- if can_edit %}
   <form class="pf-add" method="post" action="/settings/clients">
     <label class="vh" for="f-name-new">{{ tr("clients.name") }}</label>
-    <input id="f-name-new" name="name" type="text" value="{{ add_value }}" placeholder="{{ tr("clients.name") }}" autocomplete="off" required>
+    <input id="f-name-new" name="name" type="text" value="{{ add_value }}" placeholder="{{ tr("clients.name") }}" autocomplete="off" required{% if !error.is_empty() && edit_id == 0 %} aria-invalid="true" aria-describedby="list-error"{% endif %}>
     {{ m::button(tr("clients.add"), "primary", "plus") }}
   </form>
   {%- endif %}
 </div>
 
 {%- if !error.is_empty() %}
-{{ m::callout("danger", error) }}
+<div id="list-error">{{ m::callout("danger", error) }}</div>
 {%- endif %}
 
 {%- if rows.is_empty() %}
@@ -43,8 +43,8 @@
             {%- if can_edit %}
             <form class="pf-rename" method="post" action="/settings/clients/{{ r.client.id }}">
               <label class="vh" for="f-name-{{ r.client.id }}">{{ tr("clients.name") }}</label>
-              <input id="f-name-{{ r.client.id }}" name="name" type="text" value="{% if r.client.id == edit_id %}{{ edit_value }}{% else %}{{ r.client.name }}{% endif %}" autocomplete="off" required>
-              {{ m::button(tr("common.save"), "secondary", "", "submit", "sm") }}
+              <input id="f-name-{{ r.client.id }}" name="name" type="text" value="{% if r.client.id == edit_id %}{{ edit_value }}{% else %}{{ r.client.name }}{% endif %}" autocomplete="off" required{% if r.client.id == edit_id && !error.is_empty() %} aria-invalid="true" aria-describedby="list-error"{% endif %}>
+              <button type="submit" class="btn btn-secondary btn-sm" aria-label="{{ tr1("clients.save_one", "name", r.client.name) }}"><span>{{ tr("common.save") }}</span></button>
             </form>
             {%- else %}
             {{ r.client.name }}
@@ -56,7 +56,7 @@
             {%- if can_edit %}
             <form method="post" action="/settings/clients/{{ r.client.id }}/archive" class="toolbar">
               <input type="hidden" name="archived" value="{% if r.client.archived %}false{% else %}true{% endif %}">
-              <button type="submit" class="btn btn-secondary btn-sm">{% if r.client.archived %}{{ tr("clients.restore") }}{% else %}{{ tr("clients.archive") }}{% endif %}</button>
+              <button type="submit" class="btn btn-secondary btn-sm" aria-label="{% if r.client.archived %}{{ tr1("clients.restore_one", "name", r.client.name) }}{% else %}{{ tr1("clients.archive_one", "name", r.client.name) }}{% endif %}"><span>{% if r.client.archived %}{{ tr("clients.restore") }}{% else %}{{ tr("clients.archive") }}{% endif %}</span></button>
             </form>
             {%- endif %}
           </td>

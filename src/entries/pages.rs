@@ -259,6 +259,8 @@ struct WeekPage {
     other_name: String,
     picker: Option<Picker>,
     filters: WeekFilter,
+    /// A filter is set and no entry of the week passes it.
+    none_match: bool,
     /// The person shown, as a hidden field for the filter form (empty for
     /// the viewer's own).
     user_field: String,
@@ -917,6 +919,7 @@ async fn week_page(
             .or_default()
             .push(row_of(v, &tz, &tag_map));
     }
+    let none_match = filter.active() && by_day.is_empty();
     let groups = days
         .iter()
         .map(|&d| DayGroup {
@@ -956,6 +959,7 @@ async fn week_page(
             week_field: week.to_string(),
             can_edit: user.can_edit(),
             filters: options,
+            none_match,
             user_field: user_field(&shown),
             clear_href: format!("/entries?week={week}{user_q}"),
             other_name: shown.other_name,

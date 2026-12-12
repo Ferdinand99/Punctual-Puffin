@@ -1,7 +1,8 @@
 -- Client and tag names are unique per organisation without regard to case,
 -- also outside ASCII (Ø and ø, Å and å are the same name). The columns'
--- COLLATE NOCASE only folds ASCII, so each name gets a key: the name in
--- lower case as Rust writes it (`names::key`), with its own unique index.
+-- COLLATE NOCASE only folds ASCII, so each name gets a key: the name with
+-- full Unicode case folding as Rust writes it (`names::key`), with its own
+-- unique index.
 --
 -- Rows made before this migration (no page made any: only SQL did) get the
 -- ASCII-lowered name, which is exactly what NOCASE compared, so the new index

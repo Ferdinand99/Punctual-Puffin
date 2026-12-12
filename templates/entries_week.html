@@ -66,6 +66,9 @@
 </form>
 {%- if filters.active %}
 <p class="help">{{ tr("entries.filter_note") }}</p>
+{%- if none_match %}
+{{ m::callout("info", tr("entries.filter_none")) }}
+{%- endif %}
 {%- endif %}
 {%- endif %}
 

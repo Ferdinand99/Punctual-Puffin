@@ -290,6 +290,7 @@ pub(crate) fn name_error_text(e: &NameError) -> Option<&'static str> {
         NameError::Empty => Some(i18n::t("names.err_empty")),
         NameError::TooLong => Some(i18n::t("names.err_long")),
         NameError::Taken => Some(i18n::t("names.err_taken")),
+        NameError::BadChars => Some(i18n::t("names.err_chars")),
         NameError::NotFound | NameError::Db(_) => None,
     }
 }

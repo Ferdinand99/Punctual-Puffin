@@ -85,6 +85,7 @@ color_pink = "Pink"
 err_empty = "Enter a name."
 err_long = "The name can be at most 200 characters."
 err_taken = "There is already one with this name."
+err_chars = "The name cannot have invisible characters, control characters or characters that change the reading direction."
 
 [clients]
 title = "Clients"
@@ -104,6 +105,9 @@ added = "“{name}” is added."
 saved = "“{name}” is saved."
 archived_done = "“{name}” is archived."
 restored_done = "“{name}” is restored."
+save_one = "Save “{name}”"
+archive_one = "Archive “{name}”"
+restore_one = "Restore “{name}”"
 
 [tags]
 title = "Tags"
@@ -118,6 +122,8 @@ delete_q = "Delete this tag? It is taken off the entries and zones that have it.
 added = "“{name}” is added."
 saved = "“{name}” is saved."
 deleted = "“{name}” is deleted."
+save_one = "Save “{name}”"
+delete_one = "Delete “{name}”"
 
 [timer]
 since = "Since {time}"
@@ -186,7 +192,8 @@ filter_tag = "Tag"
 filter_all = "All"
 filter_apply = "Show"
 filter_clear = "Clear filter"
-filter_note = "The list is filtered. The totals are for the whole week."
+filter_note = "The list is filtered. The totals count all entries of the week and the days, not only those shown."
+filter_none = "No entries match the filter."
 delete = "Delete"
 delete_q = "Delete this entry?"
 added = "The entry is added."

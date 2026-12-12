@@ -1078,3 +1078,273 @@ async fn the_schema_enforces_the_key_and_fills_a_missing_one() {
     .await;
     assert!(err.contains("UNIQUE"), "{err}");
 }
+
+// ---------------------------------------------------------------------------
+// Names in every script, and what a name may contain
+// ---------------------------------------------------------------------------
+
+async fn stored_names(app: &App, table: &'static str) -> Vec<String> {
+    db(app, move |c| {
+        let mut stmt = c.prepare(&format!("SELECT name FROM {table} ORDER BY id"))?;
+        stmt.query_map([], |r| r.get(0))?.collect()
+    })
+    .await
+}
+
+#[tokio::test]
+async fn names_are_compared_with_full_case_folding_and_normalisation() {
+    let (app, _) = app().await;
+    let mut alice = Web::new(&app, "alice", "editor").await;
+    for (path, first, second) in [
+        ("/settings/tags", "Straße", "STRASSE"),
+        ("/settings/clients", "Straße", "strasse"),
+        // A composed Å and an A with a combining ring.
+        ("/settings/tags", "\u{C5}se", "A\u{30A}se"),
+        ("/settings/clients", "A\u{30A}rhus", "\u{E5}RHUS"),
+        ("/settings/tags", "ΟΔΟΣ", "οδος"),
+    ] {
+        let res = alice.post(path, &[("name", first)]).await;
+        assert!(is_see_other(&res), "{path} {first}: {}", res.body);
+        let res = alice.post(path, &[("name", second)]).await;
+        assert_eq!(
+            res.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{path} {second:?} after {first:?}"
+        );
+    }
+    // The name is stored composed, whichever way it was typed.
+    assert_eq!(
+        stored_names(&app, "clients").await,
+        ["Straße", "\u{C5}rhus"]
+    );
+    assert_eq!(
+        stored_names(&app, "tags").await,
+        ["Straße", "\u{C5}se", "ΟΔΟΣ"]
+    );
+    // Other names that merely look alike stay different.
+    let res = alice.post("/settings/tags", &[("name", "Ase")]).await;
+    assert!(is_see_other(&res), "{}", res.body);
+}
+
+#[tokio::test]
+async fn invisible_and_control_characters_are_refused_with_a_message() {
+    let (app, _) = app().await;
+    let mut alice = Web::new(&app, "alice", "editor").await;
+    for path in ["/settings/clients", "/settings/tags"] {
+        for bad in [
+            "x\u{200B}",
+            "a\u{200D}b",
+            "\u{202E}evil",
+            "a\u{2066}b",
+            "line\nbreak",
+            "nul\u{0}",
+            "\u{FEFF}",
+        ] {
+            let res = alice.post(path, &[("name", bad)]).await;
+            assert_eq!(
+                res.status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{path} {bad:?}"
+            );
+            assert!(
+                res.body.contains("invisible characters"),
+                "{path} {bad:?}: {}",
+                res.body
+            );
+        }
+    }
+    assert!(stored_names(&app, "clients").await.is_empty());
+    assert!(stored_names(&app, "tags").await.is_empty());
+    // The same for a rename; the old name stays.
+    let id = make_tag(&app, "alfa").await;
+    let res = alice
+        .post(
+            &format!("/settings/tags/{id}"),
+            &[("name", "al\u{200B}fa2")],
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", res.body);
+    assert_eq!(stored_names(&app, "tags").await, ["alfa"]);
+    // And in Norwegian.
+    db(&app, |c| {
+        vole_kit::db::settings::set(c, vole_kit::db::settings::LANGUAGE, "nb")
+    })
+    .await;
+    let res = alice.post("/settings/tags", &[("name", "x\u{200B}")]).await;
+    assert!(res.body.contains("usynlige tegn"), "{}", res.body);
+}
+
+// ---------------------------------------------------------------------------
+// Accessibility of the list pages
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn row_buttons_name_their_row_and_errors_are_tied_to_the_field() {
+    let (app, _) = app().await;
+    let a = make_tag(&app, "alfa").await;
+    make_tag(&app, "beta").await;
+    make_client(&app, "Kommune").await;
+    let mut alice = Web::new(&app, "alice", "editor").await;
+    let page = alice.get("/settings/tags").await;
+    for want in ["aria-label=\"Save “alfa”\"", "aria-label=\"Delete “beta”\""] {
+        assert!(page.body.contains(want), "{want}: {}", page.body);
+    }
+    let page = alice.get("/settings/clients").await;
+    for want in [
+        "aria-label=\"Save “Kommune”\"",
+        "aria-label=\"Archive “Kommune”\"",
+    ] {
+        assert!(page.body.contains(want), "{want}: {}", page.body);
+    }
+    assert!(!page.body.contains("aria-invalid"), "no error, no mark");
+    // A refused rename marks the row's own field, not the add field.
+    let res = alice
+        .post(&format!("/settings/tags/{a}"), &[("name", "BETA")])
+        .await;
+    assert_eq!(res.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(res.body.matches("aria-invalid=\"true\"").count(), 1);
+    assert!(res.body.contains(r#"id="list-error""#), "{}", res.body);
+    let field = res
+        .body
+        .split(r#"id="f-name-1""#)
+        .nth(1)
+        .and_then(|s| s.split('>').next())
+        .unwrap();
+    assert!(
+        field.contains(r#"aria-invalid="true" aria-describedby="list-error""#),
+        "{field}"
+    );
+    // A refused add marks the add field.
+    let res = alice.post("/settings/tags", &[("name", "beta")]).await;
+    assert_eq!(res.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let field = res
+        .body
+        .split(r#"id="f-name-new""#)
+        .nth(1)
+        .and_then(|s| s.split('>').next())
+        .unwrap();
+    assert!(field.contains(r#"aria-invalid="true""#), "{field}");
+}
+
+#[tokio::test]
+async fn a_filter_that_matches_nothing_says_so() {
+    let (app, _) = app().await;
+    let mut alice = Web::new(&app, "alice", "editor").await;
+    let (_, _, _, onsite, _) = three_entries(&mut alice, &app).await;
+    let none = alice.get("/entries?week=2026-W50&tag=999").await;
+    assert!(
+        none.body.contains("No entries match the filter."),
+        "{}",
+        none.body
+    );
+    assert!(none.body.contains("not only those shown"), "{}", none.body);
+    let some = alice
+        .get(&format!("/entries?week=2026-W50&tag={onsite}"))
+        .await;
+    assert!(!some.body.contains("No entries match"), "{}", some.body);
+    let all = alice.get("/entries?week=2026-W50").await;
+    assert!(!all.body.contains("No entries match"));
+    assert!(!all.body.contains("The list is filtered"));
+}
+
+// ---------------------------------------------------------------------------
+// A tag of another organisation, and a viewer, over HTTP
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_tag_of_another_organisation_cannot_be_put_on_anything() {
+    let (app, _) = app().await;
+    app.exec(
+        "INSERT INTO organisations (id, name) VALUES (2, 'Andre');
+         INSERT INTO tags (id, org_id, name) VALUES (60, 2, 'Fremmed')"
+            .into(),
+    )
+    .await;
+    let own = make_tag(&app, "onsite").await;
+    let mut alice = Web::new(&app, "alice", "editor").await;
+    // A new entry: refused, nothing made, and the ticked own tag stays ticked.
+    let o = own.to_string();
+    let res = add_entry(
+        &mut alice,
+        "2026-12-10",
+        &[("tags", "1"), ("tag_id", &o), ("tag_id", "60")],
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", res.body);
+    assert_eq!(app.count("SELECT COUNT(*) FROM time_entries").await, 0);
+    // An existing entry: refused, tags unchanged.
+    let res = add_entry(&mut alice, "2026-12-10", &[("tags", "1"), ("tag_id", &o)]).await;
+    assert!(is_see_other(&res), "{}", res.body);
+    let res = alice
+        .post(
+            "/entries/1",
+            &[
+                ("date", "2026-12-10"),
+                ("start", "08:00"),
+                ("end", "12:00"),
+                ("tags", "1"),
+                ("tag_id", "60"),
+            ],
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", res.body);
+    assert_eq!(entry_tag_ids(&app, 1).await, vec![own]);
+    // A zone: refused, none made.
+    let res = alice
+        .post("/zones/new", &zone_form(&[("tags", "1"), ("tag_id", "60")]))
+        .await;
+    assert_eq!(res.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", res.body);
+    assert_eq!(app.count("SELECT COUNT(*) FROM zones").await, 0);
+    // The picker and the filter bar do not offer it; asking for it lists
+    // nothing and shows no entry.
+    let form = alice.get("/entries/new").await;
+    assert!(!form.body.contains("Fremmed"), "{}", form.body);
+    let week = alice.get("/entries?week=2026-W50&tag=60").await;
+    assert_eq!(week.status, StatusCode::OK);
+    assert!(!week.body.contains("Fremmed"));
+    assert!(week.body.contains("No entries match the filter."));
+}
+
+#[tokio::test]
+async fn a_viewer_cannot_change_tags_on_an_entry() {
+    let (app, _) = app().await;
+    let onsite = make_tag(&app, "onsite").await;
+    let mut vera = Web::new(&app, "vera", "viewer").await;
+    let vera_id: i64 = db(&app, |c| {
+        c.query_row("SELECT id FROM users WHERE username = 'vera'", [], |r| {
+            r.get(0)
+        })
+    })
+    .await;
+    app.exec(format!(
+        "INSERT INTO time_entries (org_id, user_id, start_at, end_at, source)
+         VALUES (1, {vera_id}, '2026-12-10T07:00:00Z', '2026-12-10T11:00:00Z', 'manual')"
+    ))
+    .await;
+    let o = onsite.to_string();
+    let res = vera
+        .post(
+            "/entries/1",
+            &[
+                ("date", "2026-12-10"),
+                ("start", "08:00"),
+                ("end", "12:00"),
+                ("tags", "1"),
+                ("tag_id", &o),
+            ],
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN, "{}", res.body);
+    let res = add_entry(&mut vera, "2026-12-10", &[("tags", "1"), ("tag_id", &o)]).await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN, "{}", res.body);
+    let res = vera
+        .post("/zones/new", &zone_form(&[("tags", "1"), ("tag_id", &o)]))
+        .await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN, "{}", res.body);
+    assert!(entry_tag_ids(&app, 1).await.is_empty());
+    assert_eq!(app.count("SELECT COUNT(*) FROM time_entries").await, 1);
+    assert_eq!(app.count("SELECT COUNT(*) FROM zones").await, 0);
+    // A viewer still reads the entry with its tags.
+    let page = vera.get("/entries/1").await;
+    assert_eq!(page.status, StatusCode::OK);
+}
