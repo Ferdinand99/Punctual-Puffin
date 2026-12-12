@@ -1834,3 +1834,35 @@ async fn the_suggested_links_only_name_people_of_the_org() {
     let m = mapping(&app, &bundle).await;
     assert_eq!(m.members.get(&member(1)), Some(&None));
 }
+
+#[tokio::test]
+async fn an_import_audits_in_the_org_it_runs_in() {
+    let app = app().await;
+    let (admin, _) = people(&app).await;
+    let second = add_org(&app, "Andre").await;
+    let bundle = solidtime::parse(&Export::standard().zip()).unwrap();
+    // Nobody is linked: only the projects and clients are made.
+    let mut m = mapping(&app, &bundle).await;
+    for person in m.members.values_mut() {
+        *person = None;
+    }
+    let (b, w) = (bundle, m);
+    db(&app, move |c| {
+        Ok(import::apply(c, now(), Actor::User(admin), second, &b, &w).unwrap())
+    })
+    .await;
+    let (all, in_second) = db(&app, move |c| {
+        c.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(org_id = ?1), 0) FROM audit_log
+              WHERE subject_kind = 'project'",
+            [second],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        )
+    })
+    .await;
+    assert!(all > 0);
+    assert_eq!(
+        all, in_second,
+        "every project row is in the importing organisation"
+    );
+}

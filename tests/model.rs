@@ -9,7 +9,9 @@ use punctual_puffin::audit::{Actor, Subject, for_subject, record_at};
 use punctual_puffin::db::{ReviewReason, Source, Status, parse_ts, ts};
 use punctual_puffin::entries::{self, EntryError, EntryInput};
 use punctual_puffin::hooks::keys::{self, HookKind};
+use punctual_puffin::me;
 use punctual_puffin::org::{self, ORG_ID};
+use punctual_puffin::privacy;
 use punctual_puffin::summary::AbsenceKind;
 use punctual_puffin::zones::{self, ZoneError, ZoneInput};
 use rusqlite::{Connection, params};
@@ -1059,6 +1061,16 @@ async fn an_absence_for_a_person_outside_the_org_is_refused() {
         second,
         "the absence is in bob's organisation"
     );
+    assert_eq!(
+        app.count("SELECT COUNT(*) FROM audit_log WHERE subject_kind = 'absence'")
+            .await,
+        1
+    );
+    assert_eq!(
+        app.count("SELECT org_id FROM audit_log WHERE subject_kind = 'absence'")
+            .await,
+        second
+    );
 }
 
 #[tokio::test]
@@ -1187,5 +1199,154 @@ async fn member_org_makes_the_row_and_finds_the_org() {
         app.count("SELECT COUNT(*) FROM members").await,
         3,
         "the missing member row was made"
+    );
+}
+
+/// The audit rows of what is about a person's zone or data are in the
+/// person's organisation.
+#[tokio::test]
+async fn zone_and_privacy_audit_rows_follow_the_persons_org() {
+    let app = App::new().await;
+    let (_, bob, second) = two_orgs(&app).await;
+    let make = |name: &'static str| {
+        let input = ZoneInput::new(name);
+        db(&app, move |c| {
+            Ok(zones::insert(c, t0(), Actor::User(bob), bob, &input).unwrap())
+        })
+    };
+    let kept = make("Kontor").await;
+    let gone = make("Hjemme").await;
+    db(&app, move |c| {
+        let input = ZoneInput::new("Kontor 2");
+        zones::update(c, t0(), Actor::User(bob), kept, &input).unwrap();
+        // No events or entries: the zone is removed.
+        zones::delete(c, t0(), Actor::User(bob), gone).unwrap();
+        // An entry makes the next delete a deactivation.
+        c.execute(
+            "INSERT INTO time_entries (org_id, user_id, start_at, end_at, source, zone_id)
+             VALUES (?1, ?2, '2026-03-29T08:00:00Z', '2026-03-29T09:00:00Z', 'zone', ?3)",
+            params![second, bob, kept],
+        )?;
+        zones::delete(c, t0(), Actor::User(bob), kept).unwrap();
+        Ok(())
+    })
+    .await;
+    for action in ["create", "update", "delete", "deactivate"] {
+        let sql = format!(
+            "SELECT org_id FROM audit_log WHERE subject_kind = 'zone' AND action = '{action}'"
+        );
+        let orgs = db(&app, move |c| {
+            c.prepare(&sql)?
+                .query_map([], |r| r.get::<_, i64>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .await;
+        assert!(!orgs.is_empty(), "{action}: no audit row");
+        assert!(orgs.iter().all(|o| *o == second), "{action}: {orgs:?}");
+    }
+    // Deleting the person's data records itself in the person's organisation.
+    db(&app, move |c| {
+        privacy::delete_person_data(c, t0(), Actor::User(bob), bob).map(|_| ())
+    })
+    .await;
+    assert_eq!(
+        app.count("SELECT COUNT(*) FROM audit_log WHERE subject_kind = 'member'")
+            .await,
+        1
+    );
+    assert_eq!(
+        app.count("SELECT org_id FROM audit_log WHERE subject_kind = 'member'")
+            .await,
+        second
+    );
+}
+
+#[tokio::test]
+async fn a_persons_settings_are_saved_in_the_persons_org_only() {
+    let app = App::new().await;
+    let (alice, bob, second) = two_orgs(&app).await;
+    app.exec(format!(
+        "INSERT INTO projects (org_id, name) VALUES (1, 'Praksis');
+         INSERT INTO projects (org_id, name) VALUES ({second}, 'Trening');"
+    ))
+    .await;
+    let (praksis, trening) = (
+        app.count("SELECT id FROM projects WHERE name = 'Praksis'")
+            .await,
+        app.count("SELECT id FROM projects WHERE name = 'Trening'")
+            .await,
+    );
+    let today = jiff::civil::date(2026, 3, 30);
+    let wanted = |project: Option<i64>, pinned: Vec<i64>| me::MySettings {
+        weekly_target_min: Some(2250),
+        vacation_days: Some(30),
+        workout_project_id: project,
+        pinned,
+    };
+    let (outside, outside_target, own_project, own_pin) = db(&app, move |c| {
+        let w = wanted(None, vec![]);
+        Ok((
+            me::save(c, t0(), Actor::User(alice), 1, bob, today, &w),
+            me::save_target_and_days(c, t0(), Actor::User(alice), 1, bob, today, Some(2250), None),
+            // Another organisation's project, as workout project and as pin.
+            me::save(
+                c,
+                t0(),
+                Actor::User(bob),
+                second,
+                bob,
+                today,
+                &wanted(Some(praksis), vec![]),
+            ),
+            me::save(
+                c,
+                t0(),
+                Actor::User(bob),
+                second,
+                bob,
+                today,
+                &wanted(None, vec![praksis]),
+            ),
+        ))
+    })
+    .await;
+    assert!(matches!(outside, Err(me::MeError::NotFound)), "{outside:?}");
+    assert!(
+        matches!(outside_target, Err(me::MeError::NotFound)),
+        "{outside_target:?}"
+    );
+    assert!(
+        matches!(own_project, Err(me::MeError::UnknownProject)),
+        "{own_project:?}"
+    );
+    assert!(
+        matches!(own_pin, Err(me::MeError::UnknownProject)),
+        "{own_pin:?}"
+    );
+    assert_eq!(app.count("SELECT COUNT(*) FROM member_targets").await, 0);
+    assert_eq!(app.count("SELECT COUNT(*) FROM audit_log").await, 0);
+    // In bob's own organisation it is saved, and the audit row is there.
+    db(&app, move |c| {
+        me::save(
+            c,
+            t0(),
+            Actor::User(bob),
+            second,
+            bob,
+            today,
+            &wanted(Some(trening), vec![trening]),
+        )
+        .map_err(|e| rusqlite::Error::InvalidParameterName(e.to_string()))
+    })
+    .await;
+    assert_eq!(
+        app.count("SELECT COUNT(*) FROM audit_log WHERE subject_kind = 'member'")
+            .await,
+        1
+    );
+    assert_eq!(
+        app.count("SELECT org_id FROM audit_log WHERE subject_kind = 'member'")
+            .await,
+        second
     );
 }

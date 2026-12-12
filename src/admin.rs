@@ -591,6 +591,7 @@ async fn person_submit(
             Err(MeError::UnknownProject) => {
                 form.target_error = i18n::t("me.err_project").to_string()
             }
+            Err(MeError::NotFound) => return Err(ApiError::NotFound),
             Err(MeError::Db(e)) => return Err(ApiError::internal(e)),
         }
     }

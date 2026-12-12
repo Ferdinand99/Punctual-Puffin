@@ -330,6 +330,7 @@ async fn quick_log(
                     None => return Err(ApiError::internal(e)),
                 },
                 Err(QuickError::Me(MeError::UnknownProject)) => "workouts.err_project",
+                Err(QuickError::Me(MeError::NotFound)) => return Err(ApiError::NotFound),
                 Err(QuickError::Me(e)) => return Err(ApiError::internal(e)),
                 Err(QuickError::Db(e)) => return Err(ApiError::internal(e)),
             }

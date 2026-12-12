@@ -1381,6 +1381,16 @@ async fn a_garmin_workout_lands_in_the_persons_org() {
         trening
     );
     assert_eq!(
+        app.count("SELECT COUNT(*) FROM audit_log WHERE subject_kind = 'entry'")
+            .await,
+        1
+    );
+    assert_eq!(
+        app.count("SELECT COUNT(*) FROM audit_log WHERE org_id <> 1 AND subject_kind = 'entry'")
+            .await,
+        1
+    );
+    assert_eq!(
         app.count("SELECT org_id FROM audit_log WHERE subject_kind = 'entry'")
             .await,
         second
