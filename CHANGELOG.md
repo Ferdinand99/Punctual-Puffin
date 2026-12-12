@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.1](https://github.com/Ferdinand99/Punctual-Puffin/compare/v0.1.0...v0.1.1) (2026-12-12)
+
+
+### Bug Fixes
+
+* tighten workout intake, ticker health, recipe retries and triggers ([#27](https://github.com/Ferdinand99/Punctual-Puffin/issues/27)) ([20e598f](https://github.com/Ferdinand99/Punctual-Puffin/commit/20e598f73fa3e0eb4202745d94b0a7471d274b0b))
+
 ## 0.1.0 (2026-12-12)
 
 
