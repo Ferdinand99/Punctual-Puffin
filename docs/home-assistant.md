@@ -136,6 +136,10 @@ automation:
   1–24 hours, end at midnight on or off.
 - Events that arrive twice, late or in the wrong order give the same entries as if they had come in order. Events
   older than **7 days**, or more than **5 minutes** in the future, are refused.
+- If Puffin cannot be reached (a restart, for example), or answers "too many requests" or a server error, the
+  recipe tries again: at most 5 tries, 30 seconds apart. Every event carries its own time and id, so a repeat does
+  no harm. A recipe copied before version 0.1.1 sends each event once; copy it again from the zone page to get the
+  retries.
 - A zone never makes an entry over another entry of yours. If you start a timer by hand while a zone entry runs,
   the timer takes over for as long as it runs; when it stops and you are still in the zone, the zone carries on with
   a new entry. Anything the zone could not record, or closed or changed by itself, is listed under **Needs a look**.
@@ -240,7 +244,10 @@ template knows Garmin's field names: if they change, only the recipe has to chan
 - A workout that drops out of the list later is kept.
 - A new workout that overlaps another workout entry by more than half of the shorter one is kept and marked
   "Possible duplicate" (the same session logged by hand and from Garmin, for example).
-- Workouts that started more than **31 days** ago, or more than 5 minutes in the future, are refused one by one.
+- Workouts that started more than **31 days** ago, or that start or end more than 5 minutes in the future, are
+  refused one by one.
+- The workout recipe retries like the zone recipe: at most 5 tries, 30 seconds apart, when Puffin cannot be
+  reached or answers "too many requests" or a server error.
 
 To send the list again, run the `rest_command` by hand in Home Assistant (Developer tools → Actions,
 `rest_command.punctual_puffin_workouts_alice`).
