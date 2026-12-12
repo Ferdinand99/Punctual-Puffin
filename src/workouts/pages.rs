@@ -84,7 +84,9 @@ struct RecipesPage {
     secret: String,
     /// The person's workout project; empty when there is none.
     project_name: String,
-    snippet: String,
+    recipe: Option<crate::hooks::recipe::Recipe>,
+    /// Send the workouts' names (the form's checkbox; on unless unticked).
+    with_name: bool,
     /// No public address is set: the recipe uses the address of this
     /// request.
     guessed_url: bool,
@@ -377,11 +379,10 @@ async fn recipes_page(
         .await?;
     let (url, guessed_url) = base_url(stored, &headers);
     let slug = crate::zones::ha::person_slug(&user.username, user.id);
-    let snippet = if asked && sensor_error.is_empty() {
-        ha::garmin_snippet(&url, &slug, &sensor)
-    } else {
-        String::new()
-    };
+    // The form sends `with_name=0` and, when ticked, `with_name=1` after it.
+    let with_name = query_value(&uri, "with_name").is_none_or(|v| v.trim() != "0");
+    let recipe = (asked && sensor_error.is_empty())
+        .then(|| ha::garmin_snippet(&url, &slug, &sensor, with_name));
     let (ctx, jar) = PageCtx::build(
         &core,
         Some(&user),
@@ -399,7 +400,8 @@ async fn recipes_page(
             sensor_error,
             secret: ha::secret_name(&slug),
             project_name: project.map(|(_, name)| name).unwrap_or_default(),
-            snippet,
+            recipe,
+            with_name,
             guessed_url,
         }),
     ))

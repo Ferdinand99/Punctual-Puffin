@@ -675,6 +675,15 @@ async fn type_label_maps_and_falls_back() {
     assert_eq!(types::type_label_in(nb, "running"), "Løping");
     assert_eq!(types::type_label_in(Lang::EN, "running"), "Running");
     assert_eq!(types::type_label_in(nb, "kitesurfing"), "kitesurfing");
+    // Garmin's own keys.
+    assert_eq!(
+        types::type_label_in(nb, "indoor_cardio"),
+        "Kondisjon, innendørs"
+    );
+    assert_eq!(
+        types::type_label_in(Lang::EN, "skate_skiing_ws"),
+        "Skate skiing"
+    );
     assert_eq!(
         types::type_label_in(nb, "lap_swimming"),
         "Svømming, basseng"
@@ -936,9 +945,40 @@ async fn garmin_snippet_matches_fixture() {
         "https://puffin.example.com/",
         "alice",
         "sensor.alice_garmin_last_activities",
+        true,
     );
     let want = include_str!("fixtures/ha_garmin_snippet.yaml").replace("\r\n", "\n");
-    assert_eq!(got, want);
+    assert_eq!(got.text(), want);
+    assert_eq!(got.file, "packages/punctual_puffin_workouts_alice.yaml");
+    // The package is valid YAML with its rest_command and automation.
+    let package: serde_norway::Value = serde_norway::from_str(&got.package).unwrap();
+    let payload = package["rest_command"]["punctual_puffin_workouts_alice"]["payload"]
+        .as_str()
+        .unwrap();
+    assert!(payload.contains("a.get('elapsedDuration')"), "{payload}");
+    assert!(
+        payload.contains("\"name\": a.get('activityName') or ''"),
+        "{payload}"
+    );
+    assert_eq!(
+        package["automation"][0]["actions"][0]["action"].as_str(),
+        Some("rest_command.punctual_puffin_workouts_alice")
+    );
+    // Without names, the template sends no name at all.
+    let nameless = workouts::ha::garmin_snippet(
+        "https://puffin.example.com/",
+        "alice",
+        "sensor.alice_garmin_last_activities",
+        false,
+    );
+    let package: serde_norway::Value = serde_norway::from_str(&nameless.package).unwrap();
+    let payload = package["rest_command"]["punctual_puffin_workouts_alice"]["payload"]
+        .as_str()
+        .unwrap();
+    assert!(
+        !payload.contains("\"name\"") && !payload.contains("activityName"),
+        "{payload}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1063,17 +1103,134 @@ async fn two_people_keep_their_own_workouts() {
     assert_eq!(entries_of(&app, alice).await.len(), 1);
     assert_eq!(entries_of(&app, bob).await.len(), 1);
     // Their recipes use their own names in one Home Assistant.
-    let a = workouts::ha::garmin_snippet("https://p.example", "alice", "sensor.alice_garmin");
-    let b = workouts::ha::garmin_snippet("https://p.example", "bob", "sensor.bob_garmin");
-    for name in [
-        "puffin_workout_key_alice",
-        "punctual_puffin_workouts_alice",
-        "punctual_puffin_alice_garmin_workouts",
-        "sensor.alice_garmin",
-    ] {
-        assert!(a.contains(name), "{a}");
-        assert!(!b.contains(name), "{b}");
+    let a = workouts::ha::garmin_snippet("https://p.example", "alice", "sensor.alice_garmin", true);
+    let b = workouts::ha::garmin_snippet("https://p.example", "bob", "sensor.bob_garmin", true);
+    let (na, nb) = (ha_names(&a), ha_names(&b));
+    assert_eq!(
+        na,
+        [
+            "file packages/punctual_puffin_workouts_alice.yaml",
+            "secret puffin_workout_key_alice",
+            "rest_command punctual_puffin_workouts_alice",
+            "id punctual_puffin_workouts_alice",
+        ]
+    );
+    for n in &na {
+        assert!(!nb.contains(n), "{n} is in both recipes");
     }
+    assert!(!b.text().contains("alice"), "{}", b.text());
+    // Nor do they meet a zone recipe's names in the same Home Assistant.
+    let zone = punctual_puffin::zones::Zone {
+        id: 1,
+        org_id: 1,
+        user_id: alice,
+        public_id: "pz_AAAAAAAAAAAAAAAA".into(),
+        name: "Office".into(),
+        project_id: None,
+        enter_delay_s: 180,
+        leave_grace_s: 600,
+        max_open_h: 12,
+        close_at_midnight: true,
+        active: true,
+        active_since: now(),
+        tag_ids: Vec::new(),
+    };
+    let z = punctual_puffin::zones::ha::snippet(
+        "https://p.example",
+        &zone,
+        "alice",
+        "person.alice",
+        "zone.office",
+    );
+    for n in ha_names(&z) {
+        assert!(!na.contains(&n), "{n} is in a zone and a workout recipe");
+    }
+}
+
+/// The names a recipe puts into Home Assistant, read from its package as
+/// YAML: the file, the secret, each `rest_command` and each automation id.
+fn ha_names(r: &punctual_puffin::hooks::recipe::Recipe) -> Vec<String> {
+    let package: serde_norway::Value =
+        serde_norway::from_str(&r.package).unwrap_or_else(|e| panic!("{e}: {}", r.package));
+    let mut names = vec![
+        format!("file {}", r.file),
+        format!("secret {}", r.secret.split(':').next().unwrap()),
+    ];
+    for name in package["rest_command"].as_mapping().unwrap().keys() {
+        names.push(format!("rest_command {}", name.as_str().unwrap()));
+    }
+    for a in package["automation"].as_sequence().unwrap() {
+        names.push(format!("id {}", a["id"].as_str().unwrap()));
+    }
+    names
+}
+
+#[tokio::test]
+async fn an_unexpected_error_fails_only_its_workout() {
+    let (app, _) = app().await;
+    let (alice, _) = person(&app, "alice").await;
+    let k = key(&app, alice, HookKind::Workout).await;
+    // The database refuses one workout.
+    app.exec(
+        "CREATE TRIGGER t15_refuse BEFORE INSERT ON workouts
+          WHEN NEW.external_id = '1000000002'
+         BEGIN SELECT RAISE(ABORT, 'refused'); END"
+            .into(),
+    )
+    .await;
+    let res = post(&app, &k, &template_body(&pick(&activities(), &[0, 1, 2]))).await;
+    assert_eq!(statuses(&res), ["created", "invalid", "created"]);
+    // Its entry is undone with it; the others stand.
+    assert_eq!(entries_of(&app, alice).await.len(), 2);
+    assert_eq!(app.count("SELECT COUNT(*) FROM workouts").await, 2);
+}
+
+#[tokio::test]
+async fn a_viewers_keys_are_read_only() {
+    let (app, _) = app().await;
+    let (alice, p) = person(&app, "alice").await;
+    let wk = key(&app, alice, HookKind::Workout).await;
+    let zk = key(&app, alice, HookKind::Zone).await;
+    let zone = db(&app, move |c| {
+        let input = punctual_puffin::zones::ZoneInput {
+            project_id: Some(p),
+            ..punctual_puffin::zones::ZoneInput::new("Office")
+        };
+        let id = punctual_puffin::zones::insert(c, now(), Actor::User(alice), alice, &input)
+            .expect("the zone is saved");
+        Ok(punctual_puffin::zones::get(c, id)?.unwrap())
+    })
+    .await;
+    // Alice becomes a viewer: her keys still say who she is, but write
+    // nothing.
+    app.exec(format!(
+        "UPDATE users SET role = 'viewer' WHERE id = {alice}"
+    ))
+    .await;
+    let res = post(&app, &wk, &template_body(&pick(&activities(), &[0]))).await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN, "{}", res.body);
+    assert_eq!(code_of(&res), "read_only");
+    let event = json!({ "zone": zone.public_id, "event": "enter", "at": "2026-11-20T11:00:00Z" });
+    let res = app
+        .send(
+            Request::post("/api/hooks/ha")
+                .header(header::AUTHORIZATION, format!("Bearer {zk}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(event.to_string()))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN, "{}", res.body);
+    assert_eq!(code_of(&res), "read_only");
+    assert_eq!(app.count("SELECT COUNT(*) FROM workouts").await, 0);
+    assert_eq!(app.count("SELECT COUNT(*) FROM zone_events").await, 0);
+    // As an editor again, both work.
+    app.exec(format!(
+        "UPDATE users SET role = 'editor' WHERE id = {alice}"
+    ))
+    .await;
+    let res = post(&app, &wk, &template_body(&pick(&activities(), &[0]))).await;
+    assert_eq!(statuses(&res), ["created"]);
 }
 
 // ---------------------------------------------------------------------------
@@ -1109,6 +1266,28 @@ async fn recipe_page_fills_in_the_sensor() {
         good.body
     );
     assert!(good.body.contains("/api/hooks/workout"), "{}", good.body);
+    assert!(
+        good.body
+            .contains("packages/punctual_puffin_workouts_alice.yaml"),
+        "{}",
+        good.body
+    );
+    assert!(
+        good.body.contains("packages: !include_dir_named packages"),
+        "{}",
+        good.body
+    );
+    assert!(good.body.contains("activityName"), "{}", good.body);
+    // Unticked, the names are left out.
+    let nameless = alice
+        .get("/settings/me/workouts?sensor=sensor.alice_garmin_last_activities&with_name=0")
+        .await;
+    assert!(nameless.body.contains("rest_command:"), "{}", nameless.body);
+    assert!(!nameless.body.contains("activityName"), "{}", nameless.body);
+    let ticked = alice
+        .get("/settings/me/workouts?sensor=sensor.alice_garmin_last_activities&with_name=0&with_name=1")
+        .await;
+    assert!(ticked.body.contains("activityName"), "{}", ticked.body);
     // The Keys page names a workout key's secret line after its kind.
     let res = alice.post("/settings/keys", &[("kind", "workout")]).await;
     assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);

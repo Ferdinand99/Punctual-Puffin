@@ -6,7 +6,8 @@
 use vole_kit::i18n::{self, Lang};
 
 /// The types the catalog names (`workout_type.<type>`), in the order the
-/// "Log a workout" form lists them. `other` is last.
+/// "Log a workout" form lists them: the common ones, with Garmin's own keys
+/// (`indoor_cardio`, `skate_skiing_ws`, …). `other` is last.
 pub const KNOWN: &[&str] = &[
     "running",
     "trail_running",
@@ -17,16 +18,22 @@ pub const KNOWN: &[&str] = &[
     "road_biking",
     "mountain_biking",
     "indoor_cycling",
+    "virtual_ride",
+    "gravel_cycling",
     "lap_swimming",
     "open_water_swimming",
     "cross_country_skiing_ws",
+    "skate_skiing_ws",
+    "resort_skiing_snowboarding_ws",
     "strength_training",
     "cardio",
+    "indoor_cardio",
     "hiit",
     "yoga",
     "pilates",
     "elliptical",
     "indoor_rowing",
+    "fitness_equipment",
     "other",
 ];
 

@@ -4,6 +4,7 @@
 
 pub mod ha;
 pub mod keys;
+pub mod recipe;
 pub mod workout;
 
 use std::collections::HashMap;

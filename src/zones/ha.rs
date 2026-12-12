@@ -1,4 +1,5 @@
-//! The Home Assistant recipe for a zone: a `rest_command` that posts to
+//! The Home Assistant recipe for a zone: a package file
+//! ([`crate::hooks::recipe`]) with a `rest_command` that posts to
 //! `/api/hooks/ha` and an automation that calls it when the person enters or
 //! leaves the Home Assistant zone.
 //!
@@ -8,14 +9,22 @@
 //!
 //! Several Puffin people can share one Home Assistant, so the secret, the
 //! `rest_command` and the automation carry the person's slug
-//! ([`person_slug`]): each person's events go out with their own key.
+//! ([`person_slug`]): each person's events go out with their own key. The
+//! package, its `rest_command` and its automation also carry the zone's id,
+//! so every zone has its own file and nothing is defined twice.
+//!
+//! An earlier recipe put `rest_command: punctual_puffin_zone_<slug>` straight
+//! into `configuration.yaml`. That keeps working; the package's names differ
+//! from it, so the two can live side by side.
 
 use super::Zone;
+use crate::hooks::recipe::Recipe;
 
 /// The start of the secret's name; the person's slug follows.
 pub const SECRET_PREFIX: &str = "puffin_zone_key_";
-/// The start of the `rest_command`'s name; the person's slug follows.
-pub const REST_COMMAND_PREFIX: &str = "punctual_puffin_zone_";
+/// The start of the package's, the `rest_command`'s and the automation's
+/// name; the person's slug and the zone's id follow.
+pub const NAME_PREFIX: &str = "punctual_puffin_zone_";
 
 /// The person's part of the names in Home Assistant: the Puffin username in
 /// lowercase `a`-`z`, `0`-`9` and `_` (anything else becomes `_`, runs of
@@ -95,27 +104,22 @@ pub fn snippet(
     slug: &str,
     person_entity: &str,
     ha_zone_entity: &str,
-) -> String {
+) -> Recipe {
     let url = format!("{}/api/hooks/ha", base_url.trim_end_matches('/'));
     let secret = secret_name(slug);
-    let command = format!("{REST_COMMAND_PREFIX}{slug}");
-    let id = format!("punctual_puffin_{slug}_{}", zone.public_id);
+    let name = format!("{NAME_PREFIX}{slug}_{}", zone.id);
     let alias = format!("Punctual Puffin – {} ({slug})", zone.name);
     let triggers: String = ["enter", "leave"]
         .iter()
         .map(|event| {
             format!(
-                "    - trigger: zone\n      entity_id: {person_entity}\n      zone: {ha_zone_entity}\n      event: {event}\n"
+                "      - trigger: zone\n        entity_id: {person_entity}\n        zone: {ha_zone_entity}\n        event: {event}\n"
             )
         })
         .collect();
-    format!(
-        "# secrets.yaml
-{secret}: \"Bearer pfh_…\"  # your zone key, shown once when it is made
-
-# configuration.yaml (then restart Home Assistant)
-rest_command:
-  {command}:
+    let package = format!(
+        "rest_command:
+  {name}:
     url: {url}
     method: post
     headers:
@@ -123,24 +127,29 @@ rest_command:
     content_type: \"application/json\"
     payload: '{{\"zone\":\"{{{{ zone }}}}\",\"event\":\"{{{{ event }}}}\",\"at\":\"{{{{ at }}}}\",\"event_id\":\"{{{{ event_id }}}}\"}}'
 
-# automations.yaml
-- id: {id}
-  alias: {alias}
-  mode: queued
-  triggers:
-{triggers}  actions:
-    - action: rest_command.{command}
-      data:
-        zone: {public_id}
-        event: \"{{{{ trigger.event }}}}\"
-        at: \"{{{{ trigger.to_state.last_updated.isoformat() }}}}\"
-        event_id: \"{{{{ trigger.to_state.context.id }}}}\"
+automation:
+  - id: {id}
+    alias: {alias}
+    mode: queued
+    triggers:
+{triggers}    actions:
+      - action: rest_command.{name}
+        data:
+          zone: {public_id}
+          event: \"{{{{ trigger.event }}}}\"
+          at: \"{{{{ trigger.to_state.last_updated.isoformat() }}}}\"
+          event_id: \"{{{{ trigger.to_state.context.id }}}}\"
 ",
         url = quoted(&url),
-        id = quoted(&id),
+        id = quoted(&name),
         alias = quoted(&alias),
         public_id = quoted(&zone.public_id),
-    )
+    );
+    Recipe {
+        secret: format!("{secret}: \"Bearer pfh_…\"  # your zone key, shown once when it is made"),
+        file: format!("packages/{name}.yaml"),
+        package,
+    }
 }
 
 #[cfg(test)]

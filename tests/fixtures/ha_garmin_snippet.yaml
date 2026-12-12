@@ -1,7 +1,13 @@
+# configuration.yaml, once for all recipes (skip it when it is there already;
+# under an existing homeassistant: section, add only the packages: line)
+homeassistant:
+  packages: !include_dir_named packages
+
 # secrets.yaml
 puffin_workout_key_alice: "Bearer pfh_…"  # your workout key, shown once when it is made
 
-# configuration.yaml (then restart Home Assistant)
+# packages/punctual_puffin_workouts_alice.yaml (a new file in the packages folder next to configuration.yaml,
+# then restart Home Assistant)
 rest_command:
   punctual_puffin_workouts_alice:
     url: "https://puffin.example.com/api/hooks/workout"
@@ -12,26 +18,28 @@ rest_command:
     payload: >-
       {% set ns = namespace(items=[]) %}
       {% for a in state_attr('sensor.alice_garmin_last_activities', 'last_activities') or [] %}
-      {% set t = a.activityType.typeKey if a.activityType is mapping else a.activityType %}
+      {% set t = a.get('activityType') %}
+      {% set t = t.get('typeKey') if t is mapping else t %}
+      {% set s = a.get('startTime') %}
       {% set ns.items = ns.items + [{
-           "external_id": a.activityId | string,
-           "start": (a.startTime if a.startTime is string else a.startTime.isoformat()),
-           "duration_s": (a.elapsedDuration or a.duration or 0) | round(0) | int,
+           "external_id": a.get('activityId') | string,
+           "start": (s if s is string else s.isoformat()),
+           "duration_s": (a.get('elapsedDuration') or a.get('duration') or 0) | round(0) | int,
            "type": t | string,
-           "name": a.activityName | default('', true) }] %}
+           "name": a.get('activityName') or '' }] %}
       {% endfor %}
       {{ {"source": "garmin", "workouts": ns.items} | to_json }}
 
-# automations.yaml
-- id: "punctual_puffin_alice_garmin_workouts"
-  alias: "Punctual Puffin – Garmin workouts (alice)"
-  mode: queued
-  triggers:
-    # A change of the state or of an attribute (a new or changed workout).
-    - trigger: state
-      entity_id: sensor.alice_garmin_last_activities
-  conditions:
-    - condition: template
-      value_template: "{{ (state_attr('sensor.alice_garmin_last_activities', 'last_activities') or []) | count > 0 }}"
-  actions:
-    - action: rest_command.punctual_puffin_workouts_alice
+automation:
+  - id: "punctual_puffin_workouts_alice"
+    alias: "Punctual Puffin – Garmin workouts (alice)"
+    mode: queued
+    triggers:
+      # A change of the state or of an attribute (a new or changed workout).
+      - trigger: state
+        entity_id: sensor.alice_garmin_last_activities
+    conditions:
+      - condition: template
+        value_template: "{{ (state_attr('sensor.alice_garmin_last_activities', 'last_activities') or []) | count > 0 }}"
+    actions:
+      - action: rest_command.punctual_puffin_workouts_alice

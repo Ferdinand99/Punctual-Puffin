@@ -21,7 +21,8 @@
 //! one result per workout in the order sent (statuses: `created`,
 //! `updated`, `unchanged`, `kept_edited`, `dismissed`, `possible_duplicate`,
 //! `too_old`, `in_future`, `invalid`), so one bad workout does not stop the
-//! others; `409 no_workout_project`; `401 unauthorized`; `400 bad_request`;
+//! others; `409 no_workout_project`; `401 unauthorized`; `403 read_only`
+//! (the key's person is a viewer); `400 bad_request`;
 //! `415 unsupported_media_type`; `429` with `Retry-After`.
 
 use std::time::Instant;
@@ -36,7 +37,7 @@ use vole_kit::auth::guard::PeerAddr;
 use vole_kit::auth::{session, tokens};
 use vole_kit::http::ratelimit::{Rate, too_many_requests};
 
-use super::ha::{FAIL_RATE, error, is_json};
+use super::ha::{FAIL_RATE, error, is_json, read_only};
 use super::keys::{self, HookKind};
 use crate::Puffin;
 use crate::org;
@@ -53,8 +54,9 @@ fn bad_request(message: &str) -> Response {
     error(StatusCode::BAD_REQUEST, "bad_request", message)
 }
 
-/// The key's id and person for a working workout key in `headers`, or the
-/// answer: `401`, or `429` once the address has failed too often. As for
+/// The key's id and person for a working workout key in `headers`, and
+/// whether the person may write; or the answer: `401`, or `429` once the
+/// address has failed too often. As for
 /// the zone webhook, the key is looked up before the per-address failure
 /// budget is checked, so a working key is never locked out by others'
 /// failures behind the same address.
@@ -63,11 +65,18 @@ async fn authenticate(
     peer: Option<std::net::SocketAddr>,
     headers: &HeaderMap,
     now: Timestamp,
-) -> Result<(i64, i64), Response> {
+) -> Result<(i64, i64, bool), Response> {
     let key = tokens::token_from_headers(headers).unwrap_or_default();
     let found = if keys::is_well_formed(&key) {
         p.core
-            .with_conn(move |c| keys::authenticate(c, now, &key, HookKind::Workout))
+            .with_conn(move |c| {
+                Ok(match keys::authenticate(c, now, &key, HookKind::Workout)? {
+                    Some((key_id, user_id)) => {
+                        Some((key_id, user_id, keys::can_write(c, user_id)?))
+                    }
+                    None => None,
+                })
+            })
             .await
             .map_err(IntoResponse::into_response)?
     } else {
@@ -151,12 +160,15 @@ pub async fn receive(
     body: Body,
 ) -> Response {
     let now = p.clock.now();
-    let (key_id, user_id) = match authenticate(&p, peer, &headers, now).await {
+    let (key_id, user_id, writer) = match authenticate(&p, peer, &headers, now).await {
         Ok(found) => found,
         Err(answer) => return answer,
     };
     if let Err(wait) = p.hook_budgets.take(&key_id, KEY_RATE, Instant::now()) {
         return too_many_requests(wait);
+    }
+    if !writer {
+        return read_only();
     }
     if !is_json(&headers) {
         return error(
@@ -203,10 +215,16 @@ pub async fn receive(
             for item in &items {
                 let result = match item {
                     None => (IntakeStatus::Invalid, None),
+                    // One workout's write is its own: an error undoes only
+                    // it, and the others (saved or still to come) stand. So
+                    // an unexpected error is that workout's `invalid`,
+                    // never a 500 after others were saved.
                     Some(w) => match workouts::intake(c, user_id, &member, origin, w, now) {
                         Ok(result) => result,
-                        Err(IntakeError::Db(e)) => return Err(e),
-                        Err(e) => return Ok(Err(e)),
+                        Err(e) => {
+                            tracing::warn!(error = %e, "a workout could not be taken in");
+                            (IntakeStatus::Invalid, None)
+                        }
                     },
                 };
                 results.push(result);
@@ -216,14 +234,13 @@ pub async fn receive(
         .await;
     let results = match done {
         Ok(Ok(results)) => results,
-        Ok(Err(IntakeError::NoWorkoutProject)) => {
+        Ok(Err(_)) => {
             return error(
                 StatusCode::CONFLICT,
                 "no_workout_project",
                 "Choose a project for workouts in Puffin (Settings → Me) first.",
             );
         }
-        Ok(Err(e)) => return vole_kit::http::ApiError::internal(e).into_response(),
         Err(err) => return err.into_response(),
     };
     let results: Vec<Value> = results

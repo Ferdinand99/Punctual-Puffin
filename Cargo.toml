@@ -58,3 +58,6 @@ tower = "0.5.3"
 # is well-formed XML.
 roxmltree = "0.21"
 zip = { version = "9.3.0", default-features = false, features = ["deflate-flate2"] }
+# Reads the Home Assistant recipes back in the tests and checks that each is
+# valid YAML with its own names.
+serde_norway = "0.9.42"

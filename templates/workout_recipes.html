@@ -20,23 +20,28 @@
 <form class="form form-narrow" method="get" action="/settings/me/workouts">
   <div class="card">
     {{ m::field_text("sensor", tr("workouts.sensor"), sensor, "text", "sensor.alice_garmin_last_activities", tr("workouts.sensor_help"), true, "off", sensor_error) }}
+    <input type="hidden" name="with_name" value="0">
+    <label class="check">
+      <input type="checkbox" name="with_name" value="1"{% if with_name %} checked{% endif %}>
+      <span class="check-text">
+        <span class="check-label">{{ tr("workouts.with_name") }}</span>
+        <span class="help">{{ tr("workouts.with_name_help") }}</span>
+      </span>
+    </label>
   </div>
   <div class="form-actions">
     {{ m::button(tr("zones.make_recipe"), "primary", "code") }}
   </div>
 </form>
 
-{%- if !snippet.is_empty() %}
+{%- if let Some(rc) = recipe %}
 <section aria-labelledby="recipe-title">
   <h2 class="section-title" id="recipe-title">{{ tr("workouts.recipe") }}</h2>
   {%- if guessed_url %}
   {{ m::callout("warning", tr("zones.guessed_url")) }}
   {%- endif %}
   {{ m::callout("info", tr("workouts.privacy")) }}
-  <div class="card">
-    <pre class="code" id="recipe"><code>{{ snippet }}</code></pre>
-    <button type="button" class="btn btn-secondary btn-sm" data-copy="#recipe">{{ m::icon("copy") }}<span>{{ tr("common.copy") }}</span></button>
-  </div>
+  {% include "partials/recipe.html" %}
   <p class="help">{{ tr("workouts.recipe_help") }}</p>
 </section>
 {%- endif %}

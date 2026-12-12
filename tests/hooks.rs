@@ -766,7 +766,8 @@ async fn snippet_matches_fixture() {
         "zone.office",
     );
     let want = include_str!("fixtures/ha_snippet.yaml").replace("\r\n", "\n");
-    assert_eq!(got, want);
+    assert_eq!(got.text(), want);
+    assert_eq!(got.file, "packages/punctual_puffin_zone_alice_1.yaml");
     // A name with quotes cannot break out of its YAML string.
     let odd = Zone {
         name: "A \"quoted\"\nname".into(),
@@ -780,27 +781,42 @@ async fn snippet_matches_fixture() {
         "zone.office",
     );
     assert!(
-        got.contains("  alias: \"Punctual Puffin – A \\\"quoted\\\"name (alice)\"\n"),
-        "{got}"
+        got.package
+            .contains("    alias: \"Punctual Puffin – A \\\"quoted\\\"name (alice)\"\n"),
+        "{}",
+        got.package
+    );
+    let parsed: serde_norway::Value = serde_norway::from_str(&got.package).unwrap();
+    assert_eq!(
+        parsed["automation"][0]["alias"].as_str(),
+        Some("Punctual Puffin – A \"quoted\"name (alice)")
     );
 }
 
-/// The names a recipe puts into Home Assistant: the secret, the
-/// `rest_command` and the automation id.
-fn ha_names(yaml: &str) -> Vec<String> {
-    yaml.lines()
-        .filter_map(|l| {
-            let l = l.trim_start();
-            if let Some(id) = l.strip_prefix("- id: ") {
-                return Some(format!("id {id}"));
-            }
-            let name = l
-                .strip_suffix(':')
-                .or_else(|| l.split_once(": \"Bearer").map(|(n, _)| n))?;
-            (name.starts_with("puffin_zone_key") || name.starts_with("punctual_puffin_zone"))
-                .then(|| name.to_string())
-        })
-        .collect()
+/// The names a recipe puts into Home Assistant, read from its package as
+/// YAML (so the package must be valid YAML): the package (its file), the
+/// secret, each `rest_command` and each automation id.
+fn ha_names(r: &punctual_puffin::hooks::recipe::Recipe) -> Vec<String> {
+    let package: serde_norway::Value =
+        serde_norway::from_str(&r.package).unwrap_or_else(|e| panic!("{e}: {}", r.package));
+    let top: Vec<&str> = package
+        .as_mapping()
+        .unwrap()
+        .keys()
+        .map(|k| k.as_str().unwrap())
+        .collect();
+    assert_eq!(top, ["rest_command", "automation"], "{}", r.package);
+    let mut names = vec![
+        format!("file {}", r.file),
+        format!("secret {}", r.secret.split(':').next().unwrap()),
+    ];
+    for name in package["rest_command"].as_mapping().unwrap().keys() {
+        names.push(format!("rest_command {}", name.as_str().unwrap()));
+    }
+    for a in package["automation"].as_sequence().unwrap() {
+        names.push(format!("id {}", a["id"].as_str().unwrap()));
+    }
+    names
 }
 
 #[tokio::test]
@@ -837,17 +853,56 @@ async fn two_people_in_one_home_assistant_never_collide() {
         "zone.office",
     );
     let (na, nb) = (ha_names(&a), ha_names(&b));
-    assert_eq!(na.len(), 3, "{na:?}");
-    assert_eq!(nb.len(), 3, "{nb:?}");
+    assert_eq!(na.len(), 4, "{na:?}");
+    assert_eq!(nb.len(), 4, "{nb:?}");
     for n in &na {
         assert!(!nb.contains(n), "{n} is in both recipes");
     }
     // Each recipe uses its own secret and its own rest_command.
-    assert!(a.contains("authorization: !secret puffin_zone_key_alice\n"));
-    assert!(a.contains("action: rest_command.punctual_puffin_zone_alice\n"));
-    assert!(b.contains("authorization: !secret puffin_zone_key_bob\n"));
-    assert!(b.contains("action: rest_command.punctual_puffin_zone_bob\n"));
-    assert!(!b.contains("alice"));
+    assert!(
+        a.package
+            .contains("authorization: !secret puffin_zone_key_alice\n")
+    );
+    assert!(
+        a.package
+            .contains("action: rest_command.punctual_puffin_zone_alice_1\n")
+    );
+    assert!(
+        b.package
+            .contains("authorization: !secret puffin_zone_key_bob\n")
+    );
+    assert!(
+        b.package
+            .contains("action: rest_command.punctual_puffin_zone_bob_2\n")
+    );
+    assert!(!b.text().contains("alice"));
+    // Two zones of one person are two packages with their own names, and
+    // none of them is the earlier recipe's `punctual_puffin_zone_alice`.
+    let a2 = zones::ha::snippet(
+        "https://p.example",
+        &zone(3, "pz_CCCCCCCCCCCCCCCC"),
+        &a_slug,
+        "person.alice",
+        "zone.gym",
+    );
+    let n2 = ha_names(&a2);
+    for n in &n2 {
+        if !n.starts_with("secret ") {
+            assert!(!na.contains(n), "{n} is in both of alice's recipes");
+        }
+        assert_ne!(n, "rest_command punctual_puffin_zone_alice");
+    }
+    // The configuration lines are valid YAML that reads the packages folder.
+    let config: serde_norway::Value = serde_norway::from_str(a.configuration()).unwrap();
+    assert!(
+        matches!(
+            &config["homeassistant"]["packages"],
+            serde_norway::Value::Tagged(t) if t.tag == "!include_dir_named"
+        ),
+        "{config:?}"
+    );
+    // The whole text, as the fixture holds it, is valid YAML too.
+    serde_norway::from_str::<serde_norway::Value>(&a.text()).unwrap();
 }
 
 #[tokio::test]
@@ -1090,7 +1145,7 @@ async fn recipe_page_fills_in_the_entities() {
         "rest_command:",
         "punctual_puffin_zone_alice",
         "!secret puffin_zone_key_alice",
-        "id: &#34;punctual_puffin_alice_",
+        "packages: !include_dir_named packages",
         "entity_id: person.alice",
         "zone: zone.office",
         "https://puffin.example.com/api/hooks/ha",
@@ -1098,6 +1153,12 @@ async fn recipe_page_fills_in_the_entities() {
         "!secret puffin_zone_key",
     ] {
         assert!(page.body.contains(part), "{part}: {}", page.body);
+    }
+    for part in [
+        format!("id: &#34;punctual_puffin_zone_alice_{}&#34;", z.id),
+        format!("packages/punctual_puffin_zone_alice_{}.yaml", z.id),
+    ] {
+        assert!(page.body.contains(&part), "{part}: {}", page.body);
     }
     let bad = alice
         .get(&format!(
