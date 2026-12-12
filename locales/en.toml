@@ -348,6 +348,9 @@ refused_when = "{day} from {time}"
 refused_note = "You were in the zone, but your other entries already cover that time, so it made no entry. Check those entries."
 
 [timesheet]
+file_err_date = "Choose both dates of the period (YYYY-MM-DD)."
+file_err_reversed = "The period ends before it starts."
+file_err_too_long = "A timesheet covers at most 366 days."
 title = "Timesheet"
 short = "Sheet"
 sub = "Your hours for a period, ready to hand in as a Word or PDF file."
@@ -402,6 +405,8 @@ confirm_back = "Back to the timesheet"
 warn_holiday_absence = "Full day of absence on a public holiday: {days}. The holiday is not part of the target, but the absence counts in the sum."
 
 [sheet]
+pdf_shortened = "A very long note is shortened in the PDF (…); the Word file has it in full."
+pdf_placeholder = "Characters the PDF’s font lacks (such as emoji) are shown as {sign}."
 title = "Timesheet"
 name = "Name: {name}"
 period = "Period: {from}–{to}"
@@ -678,6 +683,11 @@ package_help = "A new file with this name in the packages folder (make the folde
 older = "Pasted an earlier Puffin recipe straight into configuration.yaml? It keeps working, and the package’s names differ from it. Put new recipes, such as the Garmin one, into package files: Home Assistant adds their rest_command to the one in configuration.yaml instead of replacing it."
 
 [reports]
+file_err_date = "Choose both dates of the period (YYYY-MM-DD)."
+file_err_reversed = "The period ends before it starts."
+file_err_too_long = "A report covers at most 366 days."
+file_err_group = "There is no such grouping."
+file_err_filter = "A filter is not a valid choice."
 title = "Reports"
 short = "Reports"
 sub = "Your hours grouped and filtered, as a table, CSV, PDF or Word."

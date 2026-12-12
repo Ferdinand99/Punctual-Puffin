@@ -319,8 +319,8 @@ pub fn build(
         ApiError::bad_request(i18n::t_in(
             lang,
             match e {
-                PeriodError::Reversed => "reports.err_reversed",
-                PeriodError::TooLong => "reports.err_too_long",
+                PeriodError::Reversed => "reports.file_err_reversed",
+                PeriodError::TooLong => "reports.file_err_too_long",
             },
         ))
     })?;
@@ -403,9 +403,12 @@ pub fn build(
                 let (id, label) = none("reports.no_tag");
                 vec![(id, label, String::new())]
             }
+            // Filtered by a tag: only that tag's row (the entries' other
+            // tags would show hours the filter did not ask for).
             GroupBy::Tag => it
                 .tags
                 .iter()
+                .filter(|(id, _)| q.filter.tag.is_none_or(|t| t == *id))
                 .map(|(id, name)| (Some(*id), name.clone(), name.clone()))
                 .collect(),
             GroupBy::Person => {
@@ -837,6 +840,19 @@ fn asked(uri: &Uri, today: civil::Date) -> Result<Asked, &'static str> {
     })
 }
 
+/// The message for a file that can not be made: the page's message without
+/// "showing this week instead".
+fn file_message(key: &'static str) -> &'static str {
+    match key {
+        "reports.err_date" => "reports.file_err_date",
+        "reports.err_reversed" => "reports.file_err_reversed",
+        "reports.err_too_long" => "reports.file_err_too_long",
+        "reports.err_group" => "reports.file_err_group",
+        "reports.err_filter" => "reports.file_err_filter",
+        other => other,
+    }
+}
+
 /// The ids of the people asked for. `All` is everyone in the organisation
 /// for a viewer who sees others, and "not found" for anyone else.
 fn user_ids(
@@ -1144,7 +1160,7 @@ async fn download(
         if key == "reports.err_person" {
             ApiError::NotFound
         } else {
-            ApiError::bad_request(i18n::t(key))
+            ApiError::bad_request(i18n::t(file_message(key)))
         }
     })?;
     let query = query_string(&a);

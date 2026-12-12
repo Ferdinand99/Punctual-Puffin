@@ -661,6 +661,19 @@ pub fn note_text(lang: Lang, text: &str, marks: &[Mark]) -> String {
     parts.join(". ")
 }
 
+/// Where the marks start in [`note_text`] (a byte index), so that a file
+/// that must shorten a long note cuts only the description, never the
+/// marks; `None` without marks.
+pub fn marks_start(text: &str, marks: &[Mark]) -> Option<usize> {
+    if marks.is_empty() {
+        None
+    } else if text.trim().is_empty() {
+        Some(0)
+    } else {
+        Some(text.trim().len() + ". ".len())
+    }
+}
+
 /// `Ferie`, `Sykdom – hel dag`.
 pub fn kind_text(lang: Lang, kind: AbsenceKind, full_day: bool) -> String {
     let name = match kind {
@@ -817,6 +830,8 @@ pub struct SheetLine {
     pub cells: [String; 7],
     /// The day's sum (bold).
     pub sum: bool,
+    /// Where the marks start in the note (see [`marks_start`]).
+    pub marks_at: Option<usize>,
 }
 
 /// `ma 07.12`.
@@ -851,12 +866,13 @@ pub fn day_lines(d: &DayBlock) -> Vec<SheetLine> {
                 note.to_string(),
             ],
             sum: false,
+            marks_at: None,
         }];
     }
     let mut out = Vec::new();
     for (i, r) in d.rows.iter().enumerate() {
         let date = if i == 0 { label.clone() } else { String::new() };
-        let cells = match r {
+        let (cells, marks_at) = match r {
             Row::Work {
                 project,
                 from,
@@ -868,7 +884,7 @@ pub fn day_lines(d: &DayBlock) -> Vec<SheetLine> {
                 ..
             } => {
                 let running = marks.contains(&Mark::Running);
-                [
+                let cells = [
                     date,
                     project_text(nb, project.as_deref()),
                     from.clone(),
@@ -884,7 +900,8 @@ pub fn day_lines(d: &DayBlock) -> Vec<SheetLine> {
                         period::fmt_hours(*seconds)
                     },
                     note_text(nb, description, marks),
-                ]
+                ];
+                (cells, marks_start(description, marks))
             }
             Row::Absence {
                 kind,
@@ -892,17 +909,24 @@ pub fn day_lines(d: &DayBlock) -> Vec<SheetLine> {
                 seconds,
                 note,
                 marks,
-            } => [
-                date,
-                kind_text(nb, *kind, *full_day),
-                String::new(),
-                String::new(),
-                String::new(),
-                period::fmt_hours(*seconds),
-                note_text(nb, note, marks),
-            ],
+            } => (
+                [
+                    date,
+                    kind_text(nb, *kind, *full_day),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    period::fmt_hours(*seconds),
+                    note_text(nb, note, marks),
+                ],
+                marks_start(note, marks),
+            ),
         };
-        out.push(SheetLine { cells, sum: false });
+        out.push(SheetLine {
+            cells,
+            sum: false,
+            marks_at,
+        });
     }
     let mut notes = Vec::new();
     if d.holiday_absence {
@@ -927,6 +951,7 @@ pub fn day_lines(d: &DayBlock) -> Vec<SheetLine> {
             notes.join(". "),
         ],
         sum: true,
+        marks_at: None,
     });
     out
 }

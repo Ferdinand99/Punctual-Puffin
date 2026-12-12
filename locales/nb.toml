@@ -348,6 +348,9 @@ refused_when = "{day} fra {time}"
 refused_note = "Du var i sonen, men de andre oppføringene dine dekker allerede den tiden, så den laget ingen oppføring. Sjekk de oppføringene."
 
 [timesheet]
+file_err_date = "Velg begge datoene i perioden (ÅÅÅÅ-MM-DD)."
+file_err_reversed = "Perioden slutter før den begynner."
+file_err_too_long = "En timeliste dekker høyst 366 dager."
 title = "Timeliste"
 short = "Timeliste"
 sub = "Timene dine for en periode, klare til å leveres som Word- eller PDF-fil."
@@ -402,6 +405,8 @@ confirm_back = "Tilbake til timelista"
 warn_holiday_absence = "Hel fraværsdag på en helligdag: {days}. Helligdagen er ikke med i målet, men fraværet telles i summen."
 
 [sheet]
+pdf_shortened = "En svært lang merknad er kortet ned i PDF-en (…); Word-fila har den i sin helhet."
+pdf_placeholder = "Tegn som skriften i PDF-en mangler (som emoji), vises som {sign}."
 title = "Timeliste"
 name = "Navn: {name}"
 period = "Periode: {from}–{to}"
@@ -678,6 +683,11 @@ package_help = "En ny fil med dette navnet i mappa packages (lag mappa første g
 older = "Har du limt en tidligere Puffin-oppskrift rett inn i configuration.yaml? Den virker fortsatt, og pakkens navn er andre enn dens. Legg nye oppskrifter, som Garmin-oppskriften, i pakkefiler: Home Assistant legger da deres rest_command til den i configuration.yaml i stedet for å erstatte den."
 
 [reports]
+file_err_date = "Velg begge datoene i perioden (ÅÅÅÅ-MM-DD)."
+file_err_reversed = "Perioden slutter før den begynner."
+file_err_too_long = "En rapport dekker høyst 366 dager."
+file_err_group = "Den grupperingen finnes ikke."
+file_err_filter = "Et filter er ikke et gyldig valg."
 title = "Rapporter"
 short = "Rapporter"
 sub = "Timene dine gruppert og filtrert, som tabell, CSV, PDF eller Word."

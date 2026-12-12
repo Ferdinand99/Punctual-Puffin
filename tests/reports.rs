@@ -322,6 +322,34 @@ fn squeeze(texts: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// The notes only the PDF has (a shortened note, a placeholder sign).
+fn pdf_only_notes(lang: Lang) -> [String; 2] {
+    [
+        vole_kit::i18n::t_in(lang, "sheet.pdf_shortened").to_string(),
+        vole_kit::i18n::interpolate(
+            vole_kit::i18n::t_in(lang, "sheet.pdf_placeholder"),
+            &[("sign", &pdf::placeholder().to_string())],
+        ),
+    ]
+}
+
+/// The text the PDF draws, without the notes only the PDF has.
+fn drawn(pages: &[pdf::PdfPage], lang: Lang) -> Vec<String> {
+    let notes = pdf_only_notes(lang);
+    pdf::drawn_text(pages)
+        .into_iter()
+        .filter(|t| !notes.contains(t))
+        .collect()
+}
+
+/// The Word file's paragraphs as the PDF's font can draw them.
+fn word_as_drawn(bytes: &[u8]) -> Vec<String> {
+    word_paragraphs(bytes)
+        .iter()
+        .map(|p| pdf::printable_text(p, false))
+        .collect()
+}
+
 /// A CSV file as rows of fields (the files here quote only where tested).
 fn csv_rows(text: &str, sep: char) -> Vec<Vec<String>> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
@@ -614,6 +642,22 @@ async fn groups_by_client_person_day_and_week_and_filters() {
     )
     .await;
     assert_eq!(labels(&only_tag), vec![("alice".into(), 2 * H)]);
+    // Filtered by a tag and grouped by tag: only that tag's row, even when
+    // the entries carry other tags too.
+    let kurs_tag = tag(&app, "Kurs-tag").await;
+    tag_entry(&app, e, kurs_tag).await;
+    let by_tag = get(
+        GroupBy::Tag,
+        Filter {
+            tag: Some(reise),
+            ..Filter::default()
+        },
+    )
+    .await;
+    assert_eq!(labels(&by_tag), vec![("Reise".into(), 2 * H)]);
+    assert_eq!(by_tag.total_s, 2 * H);
+    let unfiltered = get(GroupBy::Tag, Filter::default()).await;
+    assert!(unfiltered.rows.iter().any(|r| r.label == "Kurs-tag"));
 }
 
 #[tokio::test]
@@ -840,6 +884,13 @@ async fn pdf_says_what_word_says() {
         let word = squeeze(&word_paragraphs(&docx::render(&ts)));
         let pdf = squeeze(&pdf_cells(&pdf::timesheet_lines(&ts)));
         assert_eq!(pdf, word, "signature {signature}");
+        // And the text as it is drawn: wrapped, on its pages.
+        let pages = pdf::layout_timesheet(&ts);
+        assert_eq!(
+            squeeze(&drawn(&pages, Lang::NB)),
+            squeeze(&word_as_drawn(&docx::render(&ts))),
+            "drawn, signature {signature}"
+        );
         // The draft line and the marks are there, in red and in words.
         let lines = pdf::timesheet_lines(&ts);
         assert!(
@@ -1002,8 +1053,103 @@ async fn worst_case_text_renders() {
     );
     assert!(bytes.starts_with(b"%PDF-"));
     let word = squeeze(&word_paragraphs(&docx::render(&ts)));
-    let pdf = squeeze(&pdf_cells(&pdf::timesheet_lines(&ts)));
-    assert_eq!(pdf, word);
+    let lines = pdf::timesheet_lines(&ts);
+    let notes = pdf_only_notes(Lang::NB);
+    let model: Vec<String> = pdf_cells(&lines)
+        .into_iter()
+        .filter(|t| !notes.contains(t))
+        .collect();
+    assert_eq!(squeeze(&model), word);
+    // Drawn: the emoji are the visible placeholder, said in a note; the
+    // rest is the Word file's text.
+    let pages = pdf::layout_timesheet(&ts);
+    let all = pdf::drawn_text(&pages);
+    assert_ne!(pdf::placeholder(), '?');
+    assert!(all.contains(&notes[1]), "{all:?}");
+    assert!(!all.iter().any(|t| t.contains('\u{1f600}')));
+    assert!(all.iter().any(|t| t.contains(pdf::placeholder())));
+    assert_eq!(
+        squeeze(&drawn(&pages, Lang::NB)),
+        squeeze(&word_as_drawn(&docx::render(&ts)))
+    );
+}
+
+/// A note too tall for a page is shortened in its description only: the
+/// marks ("Må sjekkes", "Endret av …") are always drawn, and a note under
+/// the sheet says the Word file has it in full.
+#[tokio::test]
+async fn a_very_long_note_keeps_its_marks() {
+    let app = app().await;
+    let alice = add_user(&app, "alice", "editor").await;
+    let bob = add_user(&app, "bob", "editor").await;
+    app.exec(format!(
+        "UPDATE users SET display_name = 'Bob Bobsen' WHERE id = {bob}"
+    ))
+    .await;
+    let praksis = project(&app, "Praksis", true).await;
+    // 997 lines within the 2000 characters a description may have.
+    let long = format!("s\n{}z", "a\n".repeat(995));
+    assert_eq!(long.lines().count(), 997);
+    let id = work_with(
+        &app,
+        alice,
+        Some(praksis),
+        "2026-12-07",
+        "08:00",
+        "12:00",
+        &long,
+    )
+    .await;
+    flag(&app, id, "late_event").await;
+    app.exec(format!(
+        "UPDATE time_entries SET updated_by = {bob} WHERE id = {id}"
+    ))
+    .await;
+    let ts = sheet(
+        &app,
+        alice,
+        date(2026, 12, 7),
+        date(2026, 12, 13),
+        Options::default(),
+    )
+    .await;
+    let pages = pdf::layout_timesheet(&ts);
+    let all = pdf::drawn_text(&pages);
+    let note = all
+        .iter()
+        .find(|t| t.starts_with("s\na\n"))
+        .expect("the note is drawn");
+    assert!(note.contains('\u{2026}'), "{note}");
+    assert!(
+        note.ends_with("Må sjekkes. Endret av Bob Bobsen"),
+        "{}",
+        &note[note.len().saturating_sub(200)..]
+    );
+    assert!(
+        !note.contains("\nz"),
+        "the end of the description is left out"
+    );
+    let notes = pdf_only_notes(Lang::NB);
+    assert!(all.contains(&notes[0]), "the shortening is said");
+
+    // Everything else is the Word file's text; the note is Word's note with
+    // the middle of its description left out.
+    let word = squeeze(&word_as_drawn(&docx::render(&ts)));
+    let pdf = squeeze(&drawn(&pages, Lang::NB));
+    assert_eq!(pdf.len(), word.len());
+    let mut shortened = 0;
+    for (p, w) in pdf.iter().zip(&word) {
+        if p != w {
+            let (head, tail) = p
+                .split_once('\u{2026}')
+                .expect("only a shortened note differs");
+            assert!(w.starts_with(head) && w.ends_with(tail), "{p} / {w}");
+            shortened += 1;
+        }
+    }
+    assert_eq!(shortened, 1);
+    // Every row fits on its page: nothing passes the foot of a page.
+    assert!(pages.len() >= 2);
 }
 
 // ---------------------------------------------------------------------------
@@ -1376,9 +1522,17 @@ async fn reports_docx_has_table() {
     ] {
         assert!(paras.iter().any(|p| p == text), "{text}: {paras:?}");
     }
-    // The PDF of the report says the same.
+    // The PDF of the report says the same, drawn too, with room above the
+    // table as in the Word file.
     let pdf = squeeze(&pdf_cells(&pdf::report_lines(&r)));
     assert_eq!(pdf, squeeze(&paras));
+    assert_eq!(
+        squeeze(&drawn(&pdf::layout_report(&r), Lang::NB)),
+        squeeze(&paras)
+    );
+    let lines = pdf::report_lines(&r);
+    let head = lines.iter().position(|l| l.kind == LineKind::Head).unwrap();
+    assert_eq!(lines[head - 1].kind, LineKind::Gap);
     let bytes = pdf::render(
         &pdf::layout_report(&r),
         &DocInfo {
@@ -1407,6 +1561,17 @@ async fn a_bad_report_query_is_explained_or_refused() {
         assert!(page.body.contains(text), "{q}: {}", page.body);
         let file = web.get(&format!("/reports.csv?{q}")).await;
         assert_eq!(file.status, StatusCode::BAD_REQUEST, "{q}");
+        // A file shows nothing instead, so it does not say so.
+        assert!(!file.body.contains("instead"), "{q}: {}", file.body);
+    }
+    for q in [
+        "from=2026-12-09",
+        "from=2026-12-11&to=2026-12-09",
+        "from=2020-01-01&to=2026-12-09",
+    ] {
+        let file = web.get(&format!("/timesheet.pdf?{q}")).await;
+        assert_eq!(file.status, StatusCode::BAD_REQUEST, "{q}");
+        assert!(!file.body.contains("instead"), "{q}: {}", file.body);
     }
     assert_eq!(app.count("SELECT count(*) FROM exports").await, 0);
 }
@@ -1470,4 +1635,43 @@ async fn write_samples() {
     )
     .unwrap();
     std::fs::write(dir.join("report.csv"), report_csv(&r, Dialect::NB)).unwrap();
+
+    // A note too tall for a page, with emoji in the project's name.
+    let bob = add_user(&app, "bob", "editor").await;
+    let odd = project(&app, "Kurs \u{1f9ea}", true).await;
+    let long = format!("s\n{}z", "a\n".repeat(995));
+    let id = work_with(
+        &app,
+        alice,
+        Some(odd),
+        "2026-12-14",
+        "08:00",
+        "12:00",
+        &long,
+    )
+    .await;
+    flag(&app, id, "late_event").await;
+    app.exec(format!(
+        "UPDATE time_entries SET updated_by = {bob} WHERE id = {id}"
+    ))
+    .await;
+    let ts = sheet(
+        &app,
+        alice,
+        date(2026, 12, 14),
+        date(2026, 12, 20),
+        Options::default(),
+    )
+    .await;
+    std::fs::write(
+        dir.join("long.pdf"),
+        pdf::render(
+            &pdf::layout_timesheet(&ts),
+            &DocInfo {
+                title: "Timeliste".into(),
+                lang: Lang::NB,
+            },
+        ),
+    )
+    .unwrap();
 }

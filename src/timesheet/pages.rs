@@ -492,7 +492,15 @@ async fn download(
     let org = load_org(&core).await?;
     let shown = shown_person(&core, &user, &org, query_value(&uri, "user")).await?;
     let today = period::local_date(now, &period::tz_of(&org));
-    let range = asked_period(&uri, today).map_err(|key| ApiError::bad_request(i18n::t(key)))?;
+    let range = asked_period(&uri, today).map_err(|key| {
+        // A file request shows nothing instead: the message says only
+        // what is wrong.
+        ApiError::bad_request(i18n::t(match key {
+            "timesheet.err_reversed" => "timesheet.file_err_reversed",
+            "timesheet.err_too_long" => "timesheet.file_err_too_long",
+            _ => "timesheet.file_err_date",
+        }))
+    })?;
     let opts = Options {
         signature: truthy(query_value(&uri, "signature")),
     };

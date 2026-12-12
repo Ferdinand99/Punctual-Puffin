@@ -136,6 +136,10 @@ pub struct PdfLine {
     pub keep_with_next: bool,
     /// A table head repeated at the top of a page (not in the model).
     pub repeated: bool,
+    /// Where the marks start in the last cell (a byte index): a cell too
+    /// tall for a page is shortened in its description only, never in its
+    /// marks.
+    pub marks_at: Option<usize>,
 }
 
 impl PdfLine {
@@ -148,6 +152,7 @@ impl PdfLine {
             columns: Columns::Full,
             keep_with_next: kind == LineKind::Heading,
             repeated: false,
+            marks_at: None,
         }
     }
 
@@ -160,6 +165,7 @@ impl PdfLine {
             columns,
             keep_with_next: false,
             repeated: false,
+            marks_at: None,
         }
     }
 
@@ -172,6 +178,7 @@ impl PdfLine {
             columns: Columns::Full,
             keep_with_next,
             repeated: false,
+            marks_at: None,
         }
     }
 
@@ -256,6 +263,7 @@ pub fn timesheet_lines(ts: &Timesheet) -> Vec<PdfLine> {
         for (i, d) in days.into_iter().enumerate() {
             let kind = if d.sum { LineKind::Sum } else { LineKind::Row };
             let mut line = PdfLine::row(kind, Columns::Week, d.cells.to_vec());
+            line.marks_at = d.marks_at;
             // A day's rows stay with its sum; the last line of the week
             // stays with the week's sums.
             line.keep_with_next = !d.sum || i + 1 == n;
@@ -301,6 +309,7 @@ pub fn timesheet_lines(ts: &Timesheet) -> Vec<PdfLine> {
         }
     }
     out.push(PdfLine::text(LineKind::Small, tx(nb, "sheet.footnote")));
+    out.extend(pdf_notes(nb, &out));
     if ts.signature {
         out.push(PdfLine::text(
             LineKind::Signature,
@@ -325,6 +334,8 @@ pub fn report_lines(r: &Report) -> Vec<PdfLine> {
     for line in reports::draft_lines(r) {
         out.push(PdfLine::draft(line));
     }
+    // As in the Word file: a little room above the table.
+    out.push(PdfLine::gap(false));
     let table = reports::table_lines(r);
     let n = table.len();
     for (i, (cells, kind)) in table.into_iter().enumerate() {
@@ -341,6 +352,35 @@ pub fn report_lines(r: &Report) -> Vec<PdfLine> {
     out.push(PdfLine::gap(false));
     for note in reports::notes(r) {
         out.push(PdfLine::text(LineKind::Small, note));
+    }
+    out.extend(pdf_notes(r.lang, &out));
+    out
+}
+
+/// The notes only the PDF needs: that a long note was shortened (the Word
+/// file has it in full), and what a character the fonts lack looks like.
+fn pdf_notes(lang: Lang, lines: &[PdfLine]) -> Vec<PdfLine> {
+    let (mut cut, mut replaced) = (false, false);
+    for line in lines {
+        let cells = layout_cells(line);
+        cut |= cells.cut;
+        replaced |= cells.replaced;
+    }
+    let mut out = Vec::new();
+    if cut {
+        out.push(PdfLine::text(
+            LineKind::Small,
+            i18n::t_in(lang, "sheet.pdf_shortened"),
+        ));
+    }
+    if replaced {
+        out.push(PdfLine::text(
+            LineKind::Small,
+            i18n::interpolate(
+                i18n::t_in(lang, "sheet.pdf_placeholder"),
+                &[("sign", &placeholder().to_string())],
+            ),
+        ));
     }
     out
 }
@@ -364,8 +404,6 @@ const BOTTOM: f32 = MARGIN;
 /// Room inside a table cell.
 const PAD_X: f32 = 3.0;
 const PAD_Y: f32 = 2.0;
-/// A cell shows at most this many lines (a very long description is cut).
-const MAX_CELL_LINES: usize = 60;
 
 fn font_size(kind: LineKind) -> f32 {
     match kind {
@@ -401,30 +439,145 @@ fn font_of(line: &PdfLine) -> usize {
     usize::from(line.bold)
 }
 
-/// The cells of a line, each broken into the lines that fit its width.
-fn wrap(line: &PdfLine) -> Vec<Vec<String>> {
+/// The most lines a cell may have, so that its line fits on an empty page.
+fn max_lines(line: &PdfLine) -> usize {
+    let (before, after) = spacing(line);
+    let pad = if line.kind.is_table() {
+        2.0 * PAD_Y
+    } else {
+        0.0
+    };
+    let room = TOP - BOTTOM - before - after - pad;
+    ((room / leading(font_size(line.kind))).floor() as usize).max(1)
+}
+
+/// The cells of a line as drawn.
+struct Cells {
+    /// Each cell broken into the lines that fit its width.
+    lines: Vec<Vec<String>>,
+    /// A cell was too tall for a page and was shortened.
+    cut: bool,
+    /// A character the font lacks was replaced by [`placeholder`].
+    replaced: bool,
+}
+
+/// Shortens `lines` to `max` with `…` at the end.
+fn shorten(mut lines: Vec<String>, max: usize) -> Vec<String> {
+    if lines.len() > max {
+        lines.truncate(max.max(1));
+        if let Some(last) = lines.last_mut() {
+            last.push('\u{2026}');
+        }
+    }
+    lines
+}
+
+/// The cells of a line, wrapped to their widths. A cell that would not fit
+/// on a page is shortened: a note in its description only (its marks are
+/// always shown), any other cell at its end.
+fn layout_cells(line: &PdfLine) -> Cells {
     let font = font_of(line);
     let size = font_size(line.kind);
-    let widths = line.columns.widths();
-    line.cells
+    let max = max_lines(line);
+    let last = line.cells.len().saturating_sub(1);
+    let (mut cut, mut replaced) = (false, false);
+    let lines = line
+        .cells
         .iter()
-        .zip(widths)
-        .map(|(text, w)| {
+        .zip(line.columns.widths())
+        .enumerate()
+        .map(|(i, (text, w))| {
             let inner = if line.kind.is_table() {
                 w - 2.0 * PAD_X
             } else {
                 w
             };
-            let mut lines = wrap_text(font, size, &clean(text), inner);
-            if lines.len() > MAX_CELL_LINES {
-                lines.truncate(MAX_CELL_LINES);
-                if let Some(last) = lines.last_mut() {
-                    last.push('\u{2026}');
-                }
+            let mut wrapped = |t: &str| {
+                let (t, r) = printable(font, t);
+                replaced |= r;
+                wrap_text(font, size, &t, inner)
+            };
+            let all = wrapped(text);
+            if all.len() <= max {
+                return all;
             }
-            lines
+            let split = line
+                .marks_at
+                .filter(|k| i == last && *k <= text.len() && text.is_char_boundary(*k));
+            let out = match split {
+                Some(k) => {
+                    let marks = shorten(wrapped(&text[k..]), max);
+                    let room = max.saturating_sub(marks.len()).max(1);
+                    let mut out = if k == 0 {
+                        Vec::new()
+                    } else {
+                        shorten(wrapped(text[..k].trim_end()), room)
+                    };
+                    out.extend(marks);
+                    out
+                }
+                None => shorten(all, max),
+            };
+            cut |= out.iter().any(|l| l.ends_with('\u{2026}'));
+            out
         })
+        .collect();
+    Cells {
+        lines,
+        cut,
+        replaced,
+    }
+}
+
+/// The text of every cell as the PDF draws it, page by page and line by
+/// line (without the repeated table heads and the page numbers): the lines
+/// of a cell joined by line breaks; empty cells left out.
+pub fn drawn_text(pages: &[PdfPage]) -> Vec<String> {
+    pages
+        .iter()
+        .flat_map(|p| &p.lines)
+        .filter(|l| !l.repeated)
+        .flat_map(|l| layout_cells(l).lines)
+        .map(|lines| lines.join("\n"))
+        .filter(|t| !t.is_empty())
         .collect()
+}
+
+/// `text` as the PDF draws it with the regular (`bold = false`) or bold
+/// font: without control characters, and with [`placeholder`] for each
+/// character the font lacks.
+pub fn printable_text(text: &str, bold: bool) -> String {
+    printable(usize::from(bold), text).0
+}
+
+/// The sign drawn for a character the fonts lack (an emoji, for example).
+pub fn placeholder() -> char {
+    static SIGN: OnceLock<char> = OnceLock::new();
+    *SIGN.get_or_init(|| {
+        ['\u{25a1}', '\u{fffd}', '\u{2610}']
+            .into_iter()
+            .find(|c| fonts().iter().all(|f| f.charmap.map(*c).is_some()))
+            .unwrap_or('?')
+    })
+}
+
+/// [`clean`] text with [`placeholder`] for what the font lacks; whether it
+/// replaced anything.
+fn printable(font: usize, text: &str) -> (String, bool) {
+    let f = &fonts()[font];
+    let mut replaced = false;
+    let out = clean(text)
+        .chars()
+        .map(|c| {
+            if c == '\n' || f.charmap.map(c).is_some() {
+                c
+            } else {
+                replaced = true;
+                placeholder()
+            }
+        })
+        .collect();
+    (out, replaced)
 }
 
 /// The height of a line on the page, with its spacing.
@@ -434,7 +587,13 @@ fn height(line: &PdfLine) -> f32 {
         return before + after;
     }
     let size = font_size(line.kind);
-    let rows = wrap(line).iter().map(Vec::len).max().unwrap_or(1).max(1);
+    let rows = layout_cells(line)
+        .lines
+        .iter()
+        .map(Vec::len)
+        .max()
+        .unwrap_or(1)
+        .max(1);
     let body = rows as f32 * leading(size);
     let pad = if line.kind.is_table() {
         2.0 * PAD_Y
@@ -694,7 +853,7 @@ fn draw_line(content: &mut Content, glyphs: &mut Glyphs, line: &PdfLine, top: f3
     let size = font_size(line.kind);
     let lead = leading(size);
     let font = font_of(line);
-    let cells = wrap(line);
+    let cells = layout_cells(line).lines;
     let rows = cells.iter().map(Vec::len).max().unwrap_or(1).max(1);
     let table = line.kind.is_table();
     let box_top = top - before;
@@ -950,6 +1109,50 @@ mod tests {
         assert_eq!(glyph(f, 'Ø').1, 'Ø');
         assert_eq!(glyph(f, '\u{2212}').1, '\u{2212}');
         assert_eq!(clean("a\u{1}\tb\r\nc\u{feff}"), "a b\nc");
+    }
+
+    #[test]
+    fn no_line_is_taller_than_a_page() {
+        let names = "Navn Navnesen, ".repeat(2000);
+        for line in [
+            PdfLine::text(LineKind::Text, names.clone()),
+            PdfLine::row(
+                LineKind::Row,
+                Columns::Report,
+                vec![names.clone(), "1,00".into(), "1,00".into()],
+            ),
+        ] {
+            assert!(height(&line) <= TOP - BOTTOM, "{:?}", line.kind);
+            let cells = layout_cells(&line);
+            assert!(cells.cut);
+            assert!(cells.lines[0].last().unwrap().ends_with('\u{2026}'));
+        }
+        // The marks of a note are never cut.
+        let mut row = PdfLine::row(
+            LineKind::Row,
+            Columns::Week,
+            vec![String::new(); 6]
+                .into_iter()
+                .chain([format!("{}. Må sjekkes", "x\n".repeat(400).trim_end())])
+                .collect(),
+        );
+        row.marks_at = Some("x\n".repeat(400).trim_end().len() + 2);
+        let cells = layout_cells(&row);
+        assert!(cells.cut);
+        assert_eq!(cells.lines[6].last().unwrap(), "Må sjekkes");
+        assert!(height(&row) <= TOP - BOTTOM);
+    }
+
+    #[test]
+    fn a_missing_character_is_a_visible_sign() {
+        assert_ne!(placeholder(), '?');
+        let (text, replaced) = printable(0, "a\u{1f600}b");
+        assert!(replaced);
+        assert_eq!(text, format!("a{}b", placeholder()));
+        assert_eq!(
+            printable(0, "Åse Ødegård"),
+            ("Åse Ødegård".to_string(), false)
+        );
     }
 
     #[test]
