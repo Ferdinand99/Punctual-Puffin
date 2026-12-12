@@ -1,0 +1,57 @@
+{% extends "kit/settings_layout.html" %}
+{% import "kit/macros.html" as m %}
+{% import "partials/pf.html" as pf %}
+
+{% block settings_content %}
+<link rel="stylesheet" href="/static/puffin.css">
+{{ pf::head("upload", tr("import.title"), tr("import.sub")) }}
+
+{%- if !error.is_empty() %}
+<div id="import-error">{{ m::callout("danger", error, tr("import.err_title")) }}</div>
+{%- endif %}
+
+<form class="form form-narrow" method="post" action="/settings/import" enctype="multipart/form-data">
+  <div class="card">
+    <div class="field">
+      <label class="label" for="f-file">{{ tr("import.file") }}</label>
+      <input id="f-file" name="file" type="file" accept=".zip,application/zip" required aria-describedby="f-file-help">
+      <p class="help" id="f-file-help">{{ tr1("import.file_help", "mb", max_mb) }}</p>
+    </div>
+    <p class="help">{{ tr("import.how") }}</p>
+    <p class="help" id="import-how-failed">{{ tr("import.how_failed") }}</p>
+  </div>
+  <div class="form-actions">
+    {{ m::button(tr("import.read"), "primary", "upload") }}
+  </div>
+</form>
+
+{%- if !runs.is_empty() %}
+<section class="section" aria-labelledby="runs-title">
+  {% call m::section_head(tr("import.runs"), "", "runs-title") %}{% endcall %}
+  <div class="pf-listcard">
+    <div class="table-wrap">
+      <table class="table table-stack" id="runs">
+        <thead><tr>
+          <th>{{ tr("import.run_at") }}</th>
+          <th>{{ tr("import.run_result") }}</th>
+          <th class="num">{{ tr("import.r_entries_created") }}</th>
+          <th class="num">{{ tr("import.r_entries_updated") }}</th>
+          <th><span class="vh">{{ tr("common.actions") }}</span></th>
+        </tr></thead>
+        <tbody>
+          {%- for r in runs %}
+          <tr>
+            <td class="td-primary">{{ r.at }}</td>
+            <td data-label="{{ tr("import.run_result") }}">{% if r.done %}{{ tr("import.run_done") }}{% else %}<span class="badge">{{ tr("import.run_failed") }}</span>{% endif %}</td>
+            <td data-label="{{ tr("import.r_entries_created") }}" class="num">{{ r.created }}</td>
+            <td data-label="{{ tr("import.r_entries_updated") }}" class="num">{{ r.updated }}</td>
+            <td class="td-actions">{% if r.done %}<a class="btn btn-secondary btn-sm" href="{{ r.href }}"><span>{{ tr("import.run_open") }}</span></a>{% endif %}</td>
+          </tr>
+          {%- endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
+{%- endif %}
+{% endblock %}

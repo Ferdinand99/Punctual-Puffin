@@ -1,0 +1,30 @@
+{% extends "kit/settings_layout.html" %}
+{% import "kit/macros.html" as m %}
+{% import "partials/pf.html" as pf %}
+
+{% block settings_content %}
+<link rel="stylesheet" href="/static/puffin.css">
+{{ pf::head("upload", tr("import.done_title"), tr1("import.done_sub", "at", at)) }}
+
+{%- if done %}
+<div class="pf-listcard">
+  <div class="table-wrap">
+    <table class="table" id="report">
+      <tbody>
+        {%- for l in lines %}
+        <tr><td>{{ l.label }}</td><td class="num">{{ l.n }}</td></tr>
+        {%- endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{%- else %}
+{{ m::callout("danger", tr("import.run_failed_text")) }}
+<p class="help">{{ tr("import.how_failed") }}</p>
+{%- endif %}
+
+<div class="form-actions">
+  {{ m::link_button("/entries", tr("import.see_entries"), "primary") }}
+  {{ m::link_button("/settings/import", tr("import.back")) }}
+</div>
+{% endblock %}
