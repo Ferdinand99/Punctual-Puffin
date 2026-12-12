@@ -19,8 +19,10 @@
 //!   left out), and the other entries are marked `possible_duplicate` once.
 //!   When no piece is left (or a running entry cannot be stopped: it started
 //!   in the same second or later, or a person took it over), the refusal is
-//!   always recorded (`zone_refusals`, once per stay) and the other entries
-//!   that are still ok and not taken over are marked that one time.
+//!   always recorded (`zone_refusals`, once per stay; the person sees it on
+//!   the review page) and the other entries that are still ok and not taken
+//!   over are marked that one time. When only the zone's own entries cover
+//!   the stay, it is recorded by them: nothing is refused.
 //! - A deleted zone entry leaves a tombstone over its hours
 //!   (`zone_tombstones`: the entry's start to its end, or for a running one
 //!   the rest of its stay): those hours are never made into an entry again,
@@ -50,17 +52,19 @@
 //!   `auto_closed`); an open entry that closes at its deadline is marked
 //!   `auto_closed`. A piece that the stay no longer reaches (it now ends
 //!   before the piece began) is removed (`discard` in the audit log, with
-//!   its breaks), unless a person changed it: then it is kept and marked
-//!   `late_event`. An entry never starts after now.
+//!   its breaks), unless a person changed or approved it (a break alone does
+//!   not count here): then it is kept and marked `late_event`. An entry
+//!   never starts after now.
 //! - An entry no derived entry belongs to, that the system made and no
-//!   person touched, and that no part of the log backs any more (no derived
-//!   entry and no time between a raw enter and leave overlaps it: say a
-//!   blip, an enter and a leave in the same second, whose enter came in
-//!   alone), is removed (`discard`). Any other such entry is kept. When it
-//!   is open and the log no longer has the person inside, it is closed where
-//!   the log last had them (the end of the derived entry over its start,
-//!   else the first leave after it) and marked `late_event`; without such a
-//!   time it runs on until its deadline (`auto_closed`).
+//!   person touched (changed it or its breaks, or approved it), and that no
+//!   part of the log backs any more (no derived entry and no time between a
+//!   raw enter and leave overlaps it, and no leave was recorded while it
+//!   ran: say a blip, an enter and a leave in the same second, whose enter
+//!   came in alone), is removed (`discard`). Any other such entry is kept.
+//!   When it is open and the log no longer has the person inside, it is
+//!   closed where the log last had them (the end of the derived entry over
+//!   its start, else the first leave after it) and marked `late_event`;
+//!   without such a time it runs on until its deadline (`auto_closed`).
 //! - An entry a person has taken over (`locked`) keeps its times. It is
 //!   marked `late_event` when news in the log has the person out before the
 //!   entry ends, or no longer inside at its start.
@@ -589,13 +593,17 @@ impl<'a> Run<'a> {
     }
 
     /// Whether entry `x`, which no derived entry belongs to, is an orphan:
-    /// made and kept by the system only, its stay inside the act window (so
-    /// the loaded log is complete for it), and no part of it backed by the
-    /// log (no derived entry and no time the raw events have the person
-    /// inside overlaps it). For example a blip (an enter and a leave in the
-    /// same second) whose enter came in alone: the entry made from it has
-    /// no stay left at all. Such an entry is removed; one the log still
-    /// backs in part is closed at the leave instead (see [`Run::unmatched`]).
+    /// made and kept by the system only (no person changed it or one of its
+    /// breaks, or approved it), its stay inside the act window (so the
+    /// loaded log is complete for it), and no part of it backed by the log:
+    /// no derived entry and no time the raw events have the person inside
+    /// overlaps it, and no leave was recorded while it ran. For example a
+    /// blip (an enter and a leave in the same second) whose enter came in
+    /// alone: the entry made from it has no stay left at all. Such an entry
+    /// is removed; one the log still backs in part is closed at the leave
+    /// instead (see [`Run::unmatched`]). This needs the recorded events of
+    /// at least [`LOOKBACK`]: pruning them sooner would make entries look
+    /// unbacked.
     fn orphan(&self, x: &Seen) -> rusqlite::Result<bool> {
         let e = &x.entry;
         if e.locked || x.zone_start < plus(self.now, -ACT_WINDOW) {
@@ -608,10 +616,18 @@ impl<'a> Run<'a> {
             .map(|d| (d.start, d.end))
             .chain(presence(&self.events, self.now))
             .any(|(from, to)| overlaps(span, from, to));
-        if backed {
+        // A recorded leave while the entry ran: the person was inside before
+        // it (a late leave that makes the arrival a blip never takes the
+        // day away).
+        let end = e.end.unwrap_or(self.now);
+        let left = self
+            .events
+            .iter()
+            .any(|l| l.ev.kind == Kind::Leave && l.ev.at > e.start && l.ev.at <= end);
+        if backed || left {
             return Ok(false);
         }
-        Ok(!self.edited_by_person(e.id)?)
+        Ok(!self.edited_by_person(e.id, true)?)
     }
 
     /// Makes the entries of stay `d` from `from` on (its start, or
@@ -666,8 +682,9 @@ impl<'a> Run<'a> {
         }
         let pieces = self.pieces(d, from, &others, &tombs);
         if pieces.is_empty() {
-            if others.is_empty() {
-                // Only hours the person deleted.
+            if others.iter().all(|y| y.entry.zone_id == Some(self.zone.id)) {
+                // Only hours the person deleted, or the zone's own entries
+                // (the same stay, recorded by them): nothing was refused.
                 return Ok(());
             }
             // Record the refusal (always), and ask about the other entries
@@ -899,25 +916,30 @@ impl<'a> Run<'a> {
         Ok(out)
     }
 
-    /// Whether a person ever changed entry `id` (its times, project,
-    /// description or tags; breaks do not count).
-    fn edited_by_person(&self, id: i64) -> rusqlite::Result<bool> {
+    /// Whether a person ever touched entry `id`: changed it (its times,
+    /// project, description or tags) or approved it, and with `breaks`, also
+    /// changed one of its breaks (Pause and Resume count).
+    fn edited_by_person(&self, id: i64, breaks: bool) -> rusqlite::Result<bool> {
         self.conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM audit_log
-                             WHERE subject_kind = 'entry' AND subject_id = ?1
-                               AND actor_user_id IS NOT NULL)",
-            params![id],
+                             WHERE actor_user_id IS NOT NULL
+                               AND ((subject_kind = 'entry' AND subject_id = ?1)
+                                 OR (?2 AND subject_kind = 'break'
+                                     AND (json_extract(before_json, '$.entry_id') = ?1
+                                       OR json_extract(after_json, '$.entry_id') = ?1))))",
+            params![id, breaks],
             |r| r.get(0),
         )
     }
 
     /// A piece the stay no longer reaches (it now ends before the piece
-    /// began). Made and kept by the system only: removed. A person changed
-    /// it: kept and marked `late_event`, and an open one is then handled as
-    /// an entry no stay belongs to.
+    /// began). Made and kept by the system only (a break by the person
+    /// aside): removed, with its breaks in the audit row. A person changed or
+    /// approved it: kept and marked `late_event`, and an open one is then
+    /// handled as an entry no stay belongs to.
     fn gone(&mut self, x: &Seen, open_elsewhere: bool) -> rusqlite::Result<()> {
         let e = &x.entry;
-        if !self.edited_by_person(e.id)? {
+        if !self.edited_by_person(e.id, false)? {
             return self.discard(e);
         }
         self.flag(e, ReviewReason::LateEvent)?;
@@ -1240,7 +1262,7 @@ mod tests {
             ),
             vec![(t("08:00:00"), Some(t("12:00:00"))), (t("13:00:00"), None)]
         );
-        // Out and straight back in within one second: one stay goes on.
+        // Out and straight back in within one second: the spans touch.
         assert_eq!(
             presence(
                 &log(&[

@@ -3,7 +3,10 @@
 -- that are never used again.
 
 -- A refused stay needs a look until the person has seen it (seen_at). Its
--- id is never reused, so the audit log never points at another row.
+-- id is never reused, so the audit log never points at another row. Rows
+-- from before this upgrade count as seen: earlier versions also recorded
+-- stays that only the zone's own entries covered (recorded by them, so
+-- nothing was refused), and those cannot be told apart here.
 CREATE TABLE zone_refusals_new (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     zone_id INTEGER NOT NULL REFERENCES zones(id) ON DELETE CASCADE,
@@ -13,8 +16,10 @@ CREATE TABLE zone_refusals_new (
     seen_at TEXT,
     UNIQUE (zone_id, zone_start_at)
 );
-INSERT INTO zone_refusals_new (zone_id, user_id, zone_start_at, created_at)
-SELECT zone_id, user_id, zone_start_at, created_at FROM zone_refusals
+INSERT INTO zone_refusals_new (zone_id, user_id, zone_start_at, created_at, seen_at)
+SELECT zone_id, user_id, zone_start_at, created_at,
+       strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+  FROM zone_refusals
  ORDER BY created_at, zone_id, zone_start_at;
 DROP TABLE zone_refusals;
 ALTER TABLE zone_refusals_new RENAME TO zone_refusals;

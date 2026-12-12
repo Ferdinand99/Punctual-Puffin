@@ -3315,3 +3315,109 @@ async fn a_stay_from_before_the_zone_was_made_ends_at_the_leave() {
         vec![review(thu("10:00"), Some(thu("10:20")), "late_event")]
     );
 }
+
+#[tokio::test]
+async fn a_late_blip_leave_after_a_whole_day_keeps_the_day() {
+    // Review probe P2: the enter at 08:00 and the leave at 16:00 make the
+    // day. Then a leave stamped 08:00 comes in late: with the enter it is a
+    // blip, so the log no longer has the stay. The recorded leave at 16:00
+    // still says the person was inside: the day is kept and marked.
+    let (app, clock) = app().await;
+    let alice = add_user(&app, "alice", "editor").await;
+    let office = project(&app, "Praksis").await;
+    let zone = work_zone(&app, alice, office).await;
+    ev(&app, &zone, Kind::Enter, thu("08:00")).await;
+    tick(&app, &clock, thu("08:05")).await;
+    ev(&app, &zone, Kind::Leave, thu("16:00")).await;
+    tick(&app, &clock, thu("16:15")).await;
+    assert_eq!(
+        spans(&app, alice).await,
+        vec![ok(thu("08:00"), Some(thu("16:00")))]
+    );
+    late(&app, &zone, Kind::Leave, thu("08:00"), thu("16:30")).await;
+    tick(&app, &clock, thu("16:30")).await;
+    assert_eq!(
+        spans(&app, alice).await,
+        vec![review(thu("08:00"), Some(thu("16:00")), "late_event")]
+    );
+    assert_eq!(discards(&app).await, 0);
+    assert_eq!(tick(&app, &clock, thu("17:00")).await.entries, NOTHING);
+}
+
+#[tokio::test]
+async fn an_orphan_entry_with_the_persons_break_is_kept() {
+    // Review probe P3: Pause and Resume on the entry count as touching it.
+    let (app, clock) = app().await;
+    let alice = add_user(&app, "alice", "editor").await;
+    let office = project(&app, "Praksis").await;
+    let zone = work_zone(&app, alice, office).await;
+    ev(&app, &zone, Kind::Enter, thu("08:00")).await;
+    tick(&app, &clock, thu("08:05")).await;
+    db(&app, move |c| {
+        for (at, button) in [
+            (thu("08:06"), breaks::BreakButton::Start),
+            (thu("08:08"), breaks::BreakButton::End),
+        ] {
+            breaks::break_button(c, at, Actor::User(alice), 1, alice, button).unwrap();
+        }
+        Ok(())
+    })
+    .await;
+    late(&app, &zone, Kind::Leave, thu("08:00"), thu("08:10")).await;
+    tick(&app, &clock, thu("08:10")).await;
+    assert_eq!(rows(&app, alice).await.len(), 1);
+    assert_eq!(discards(&app).await, 0);
+}
+
+#[tokio::test]
+async fn a_long_stay_cut_by_its_own_entries_records_no_refusal() {
+    // Review probe P6: a zone without the midnight rule and a person inside
+    // for twelve days with flaps every few hours. The window's phase shifts
+    // overlap only the zone's own entries: the stay is recorded by them, so
+    // nothing is refused, nothing needs a look as "not recorded", and
+    // nothing is removed.
+    let (app, clock) = app().await;
+    let alice = add_user(&app, "alice", "editor").await;
+    let office = project(&app, "Praksis").await;
+    let zone = zone_with(
+        &app,
+        alice,
+        ZoneInput {
+            project_id: Some(office),
+            close_at_midnight: false,
+            ..ZoneInput::new("Site")
+        },
+    )
+    .await;
+    let start = utc("2026-11-20T06:00:00Z");
+    ev(&app, &zone, Kind::Enter, start).await;
+    let mut t = start;
+    let mut k = 0i64;
+    let end = start + SignedDuration::from_hours(24 * 12);
+    let mut next_flap = start + SignedDuration::from_secs(3 * 3600 + 17 * 60);
+    while t < end {
+        if t >= next_flap {
+            ev(&app, &zone, Kind::Leave, next_flap).await;
+            ev(
+                &app,
+                &zone,
+                Kind::Enter,
+                next_flap + SignedDuration::from_secs(120),
+            )
+            .await;
+            k += 1;
+            next_flap += SignedDuration::from_secs(2 * 3600 + (k * 2311) % 7200);
+        }
+        tick(&app, &clock, t).await;
+        t += SignedDuration::from_secs(1800);
+    }
+    assert_eq!(app.count("SELECT COUNT(*) FROM zone_refusals").await, 0);
+    let pending = db(&app, move |c| punctual_puffin::review::pending(c, 1, alice)).await;
+    assert!(
+        pending
+            .iter()
+            .all(|i| !matches!(i.subject, Subject::ZoneRefusal(_))),
+        "{pending:?}"
+    );
+    assert_eq!(discards(&app).await, 0);
+}

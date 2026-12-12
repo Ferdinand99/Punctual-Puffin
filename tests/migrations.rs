@@ -145,14 +145,18 @@ fn a_database_with_zone_reconciliation_upgrades_to_the_fresh_one() {
          DELETE FROM zone_tombstones WHERE id = 2;",
     )
     .unwrap();
+    let before = jiff::Timestamp::now().as_second();
     let applied = apply_migrations_with(&mut old, &MIGRATIONS).unwrap();
+    let after = jiff::Timestamp::now().as_second();
     assert_eq!(applied, vec!["0003_followups.sql".to_string()]);
 
     let mut fresh = open();
     apply_migrations_with(&mut fresh, &MIGRATIONS).unwrap();
     assert_eq!(schema(&old), schema(&fresh));
 
-    // Every refusal is kept, with an id (oldest first) and still to be seen.
+    // Every refusal is kept, with an id (oldest first), and counts as seen
+    // at the upgrade (earlier versions also recorded stays only the zone's
+    // own entries covered).
     let refusals: Vec<(i64, String, Option<String>)> = old
         .prepare("SELECT id, zone_start_at, seen_at FROM zone_refusals ORDER BY id")
         .unwrap()
@@ -160,13 +164,18 @@ fn a_database_with_zone_reconciliation_upgrades_to_the_fresh_one() {
         .unwrap()
         .collect::<rusqlite::Result<_>>()
         .unwrap();
+    let ids: Vec<(i64, &str)> = refusals.iter().map(|r| (r.0, r.1.as_str())).collect();
     assert_eq!(
-        refusals,
-        vec![
-            (1, "2026-12-01T07:00:00Z".to_string(), None),
-            (2, "2026-12-02T07:00:00Z".to_string(), None),
-        ]
+        ids,
+        vec![(1, "2026-12-01T07:00:00Z"), (2, "2026-12-02T07:00:00Z")]
     );
+    for (_, _, seen) in &refusals {
+        let seen: jiff::Timestamp = seen.as_deref().expect("seen").parse().unwrap();
+        assert!(
+            (before..=after).contains(&seen.as_second()),
+            "{seen} is not the time of the upgrade"
+        );
+    }
     // A refused stay is still refused once.
     assert_eq!(
         old.execute(
