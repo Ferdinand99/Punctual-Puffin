@@ -42,21 +42,87 @@ fn migrations() -> Vec<(String, String)> {
         .collect()
 }
 
-/// Run after the migrations at every start: puts back what a later kit
-/// migration could have dropped. Migration 0005's trigger lives on the
-/// kit's `users` table, and SQLite drops a table's triggers when a migration
-/// rebuilds the table; without it, deleting an account would leave its
-/// import links behind.
+/// Run after the migrations at every start: puts back every trigger that a
+/// later migration could have dropped. SQLite drops a table's triggers when
+/// a migration rebuilds the table (the usual way to change a column), and
+/// nothing would notice: deleted workouts and imported entries would come
+/// back, and an account's import links would outlive it. The `users`
+/// trigger sits on the kit's table, which a kit migration may rebuild; the
+/// others sit on Puffin's own tables.
 fn after_migrations(conn: &mut Connection) -> Result<(), MigrationError> {
-    conn.execute_batch(IMPORT_LINKS_TRIGGER)?;
+    for trigger in TRIGGERS {
+        conn.execute_batch(trigger)?;
+    }
     Ok(())
 }
 
-/// The trigger of `0005_privacy.sql`, created when it is missing.
-pub const IMPORT_LINKS_TRIGGER: &str = "
+/// Every trigger the migrations leave in the database, each created at
+/// start when it is missing. The text after `IF NOT EXISTS` is exactly what
+/// the migrations leave, so a trigger put back is the same as on a fresh
+/// install; a test compares this list with the triggers of a database made
+/// by the migrations alone (names and SQL).
+///
+/// The list follows the schema, not the migration files:
+/// - a migration that adds a trigger adds its constant here;
+/// - a migration that redefines a trigger (drops it and creates it again
+///   under the same name) changes that trigger's constant to the new
+///   definition; it never adds a second one with the same name;
+/// - a migration that drops a trigger for good removes its constant, or
+///   every start would bring the trigger back.
+///
+/// `IF NOT EXISTS` matches by name only, and an existing trigger costs no
+/// schema write at start.
+pub const TRIGGERS: &[&str] = &[
+    WORKOUT_DISMISS_TRIGGER,
+    CLIENTS_NAME_KEY_TRIGGER,
+    TAGS_NAME_KEY_TRIGGER,
+    IMPORT_LINKS_TRIGGER,
+    IMPORT_TOMBSTONE_TRIGGER,
+];
+
+/// The trigger of `0001_puffin.sql`: deleting an entry marks its workout
+/// dismissed, so the workout is never made into an entry again.
+pub const WORKOUT_DISMISS_TRIGGER: &str = "\
+CREATE TRIGGER IF NOT EXISTS entries_dismiss_workout BEFORE DELETE ON time_entries
+BEGIN
+    UPDATE workouts SET dismissed = 1 WHERE entry_id = OLD.id;
+END;";
+
+/// The first trigger of `0004_clients_tags.sql`: a client added without a
+/// name key gets one.
+pub const CLIENTS_NAME_KEY_TRIGGER: &str = "\
+CREATE TRIGGER IF NOT EXISTS clients_name_key_default AFTER INSERT ON clients
+WHEN NEW.name_key = ''
+BEGIN
+    UPDATE clients SET name_key = lower(NEW.name) WHERE id = NEW.id;
+END;";
+
+/// The second trigger of `0004_clients_tags.sql`: a tag added without a
+/// name key gets one.
+pub const TAGS_NAME_KEY_TRIGGER: &str = "\
+CREATE TRIGGER IF NOT EXISTS tags_name_key_default AFTER INSERT ON tags
+WHEN NEW.name_key = ''
+BEGIN
+    UPDATE tags SET name_key = lower(NEW.name) WHERE id = NEW.id;
+END;";
+
+/// The trigger of `0005_privacy.sql`: deleting an account removes its
+/// import links.
+pub const IMPORT_LINKS_TRIGGER: &str = "\
 CREATE TRIGGER IF NOT EXISTS users_delete_import_links AFTER DELETE ON users
 BEGIN
     DELETE FROM import_map WHERE kind = 'member' AND local_id = OLD.id;
+END;";
+
+/// The trigger of `0006_import.sql`: deleting an imported entry leaves a
+/// tombstone, so importing the file again does not bring it back.
+pub const IMPORT_TOMBSTONE_TRIGGER: &str = "\
+CREATE TRIGGER IF NOT EXISTS entries_import_tombstone BEFORE DELETE ON time_entries
+WHEN OLD.source = 'import' AND OLD.external_source IS NOT NULL AND OLD.external_id IS NOT NULL
+BEGIN
+    INSERT OR IGNORE INTO import_tombstones (org_id, source, external_id, deleted_at)
+    VALUES (OLD.org_id, OLD.external_source, OLD.external_id,
+            strftime('%Y-%m-%dT%H:%M:%SZ', 'now'));
 END;";
 
 /// The kit's core set first, then Puffin's (a fresh product: nothing to adopt).
@@ -232,6 +298,52 @@ mod tests {
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
     use super::*;
+
+    fn nothing_after(_: &mut Connection) -> Result<(), MigrationError> {
+        Ok(())
+    }
+
+    /// Puffin's migrations without the start-up step that puts triggers back.
+    static MIGRATIONS_ONLY: MigrationSet = MigrationSet {
+        core: migrate::CORE,
+        adopt_core: None,
+        migrations,
+        fk_off_marker: "-- pf:foreign_keys=off",
+        baseline: None,
+        after: nothing_after,
+    };
+
+    /// [`TRIGGERS`] is exactly the triggers a database made by the
+    /// migrations alone has: the same names, each once, and each constant
+    /// without `IF NOT EXISTS` is the SQL SQLite stores for it.
+    #[test]
+    fn the_start_up_triggers_are_the_migrations_own() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate::apply_migrations_with(&mut conn, &MIGRATIONS_ONLY).unwrap();
+        let stored: Vec<(String, String)> = conn
+            .prepare("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' ORDER BY name")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let mut listed: Vec<(String, String)> = TRIGGERS
+            .iter()
+            .map(|trigger| {
+                let rest = trigger
+                    .strip_prefix("CREATE TRIGGER IF NOT EXISTS ")
+                    .unwrap_or_else(|| panic!("not CREATE TRIGGER IF NOT EXISTS: {trigger}"));
+                let name = rest.split_whitespace().next().unwrap().to_string();
+                let sql = format!("CREATE TRIGGER {}", rest.trim_end_matches(';'));
+                (name, sql)
+            })
+            .collect();
+        listed.sort();
+        let mut names: Vec<&str> = listed.iter().map(|(name, _)| name.as_str()).collect();
+        names.dedup();
+        assert_eq!(names.len(), TRIGGERS.len(), "a name is listed twice");
+        assert_eq!(listed, stored);
+    }
 
     fn table() -> Connection {
         let conn = Connection::open_in_memory().unwrap();

@@ -13,12 +13,15 @@
 //! package, its `rest_command` and its automation also carry the zone's id,
 //! so every zone has its own file and nothing is defined twice.
 //!
+//! The automation tries the call again while Puffin cannot be reached
+//! ([`retried_call`]), so an event sent during an update is not lost.
+//!
 //! An earlier recipe put `rest_command: punctual_puffin_zone_<slug>` straight
 //! into `configuration.yaml`. That keeps working; the package's names differ
 //! from it, so the two can live side by side.
 
 use super::Zone;
-use crate::hooks::recipe::Recipe;
+use crate::hooks::recipe::{Recipe, retried_call};
 
 /// The start of the secret's name; the person's slug follows.
 pub const SECRET_PREFIX: &str = "puffin_zone_key_";
@@ -133,17 +136,25 @@ automation:
     mode: queued
     triggers:
 {triggers}    actions:
-      - action: rest_command.{name}
-        data:
-          zone: {public_id}
-          event: \"{{{{ trigger.event }}}}\"
-          at: \"{{{{ trigger.to_state.last_updated.isoformat() }}}}\"
-          event_id: \"{{{{ trigger.to_state.context.id }}}}\"
-",
+{actions}",
         url = quoted(&url),
         id = quoted(&name),
         alias = quoted(&alias),
-        public_id = quoted(&zone.public_id),
+        actions = retried_call(
+            &format!("rest_command.{name}"),
+            &[
+                ("zone", quoted(&zone.public_id)),
+                ("event", "\"{{ trigger.event }}\"".to_string()),
+                (
+                    "at",
+                    "\"{{ trigger.to_state.last_updated.isoformat() }}\"".to_string()
+                ),
+                (
+                    "event_id",
+                    "\"{{ trigger.to_state.context.id }}\"".to_string()
+                ),
+            ],
+        ),
     );
     Recipe {
         secret: format!("{secret}: \"Bearer pfh_…\"  # your zone key, shown once when it is made"),

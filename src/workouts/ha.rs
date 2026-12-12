@@ -19,7 +19,7 @@
 //! automation carry the person's slug (`zones::ha::person_slug`), so several
 //! people can share one Home Assistant.
 
-use crate::hooks::recipe::Recipe;
+use crate::hooks::recipe::{Recipe, retried_call};
 use crate::zones::ha::quoted;
 
 /// The start of the secret's name; the person's slug follows.
@@ -94,11 +94,11 @@ automation:
       - condition: template
         value_template: \"{{{{ ({list} or []) | count > 0 }}}}\"
     actions:
-      - action: rest_command.{name}
-",
+{actions}",
         url = quoted(&url),
         id = quoted(&name),
         alias = quoted(&alias),
+        actions = retried_call(&format!("rest_command.{name}"), &[]),
     );
     Recipe {
         secret: format!(

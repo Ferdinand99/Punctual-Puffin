@@ -29,7 +29,8 @@ use crate::org::Member;
 
 /// The oldest start taken: 31 days before now.
 pub const MAX_AGE: SignedDuration = SignedDuration::from_hours(31 * 24);
-/// The latest start taken: 5 minutes after now (clocks drift).
+/// The latest start, and the latest end, taken: 5 minutes after now
+/// (clocks drift).
 pub const MAX_AHEAD: SignedDuration = SignedDuration::from_mins(5);
 /// The shortest workout, in seconds.
 pub const MIN_DURATION_S: i64 = 60;
@@ -103,7 +104,7 @@ pub enum IntakeStatus {
     PossibleDuplicate,
     /// Started more than 31 days ago.
     TooOld,
-    /// Starts more than 5 minutes from now.
+    /// Starts or ends more than 5 minutes from now.
     InFuture,
     /// A length, type, name or id out of bounds.
     Invalid,
@@ -202,9 +203,13 @@ fn refusal(w: &WorkoutIn, now: Timestamp) -> Option<IntakeStatus> {
     {
         return Some(IntakeStatus::TooOld);
     }
+    // A workout comes in finished: neither its start nor its end may be
+    // later than now (give or take the clocks' drift). Otherwise it would
+    // count before the hours exist and cut a zone stay for its whole length.
+    let end = w.start.checked_add(SignedDuration::from_secs(w.duration_s));
     if now
         .checked_add(MAX_AHEAD)
-        .is_ok_and(|latest| w.start > latest)
+        .is_ok_and(|latest| w.start > latest || end.is_ok_and(|end| end > latest))
     {
         return Some(IntakeStatus::InFuture);
     }
@@ -555,8 +560,29 @@ mod tests {
         assert_eq!(refusal(&old, now), Some(IntakeStatus::TooOld));
         let ahead = w(None, "2026-12-10T12:05:01Z", "running");
         assert_eq!(refusal(&ahead, now), Some(IntakeStatus::InFuture));
-        let just = w(None, "2026-12-10T12:05:00Z", "running");
+        // The shortest workout, ending right at the drift's limit.
+        let just = WorkoutIn {
+            duration_s: 60,
+            ..w(None, "2026-12-10T12:04:00Z", "running")
+        };
         assert_eq!(refusal(&just, now), None);
+        // A finished workout cannot end after now: the end is bounded too,
+        // with the same 5 minutes of drift.
+        let ends_tomorrow = WorkoutIn {
+            duration_s: 86_400,
+            ..w(None, "2026-12-10T12:00:00Z", "running")
+        };
+        assert_eq!(refusal(&ends_tomorrow, now), Some(IntakeStatus::InFuture));
+        let ends_just_in_time = WorkoutIn {
+            duration_s: 7_500,
+            ..ok.clone()
+        };
+        assert_eq!(refusal(&ends_just_in_time, now), None);
+        let ends_too_late = WorkoutIn {
+            duration_s: 7_501,
+            ..ok.clone()
+        };
+        assert_eq!(refusal(&ends_too_late, now), Some(IntakeStatus::InFuture));
     }
 
     #[test]

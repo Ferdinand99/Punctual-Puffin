@@ -101,7 +101,7 @@ pub static KIT: KitConfig = KitConfig {
     embeddable_prefixes: &[],
     static_file,
     machine_path_prefixes: &["/static/", "/api/"],
-    machine_paths: &["/healthz"],
+    machine_paths: &["/healthz", "/healthz/ticker"],
     browser_language_prefixes: &[],
     docs: &DOCS,
     locales: &[

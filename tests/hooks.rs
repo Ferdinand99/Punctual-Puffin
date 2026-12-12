@@ -793,6 +793,101 @@ async fn snippet_matches_fixture() {
     );
 }
 
+/// The Home Assistant guide shows the recipes exactly as Puffin makes them:
+/// its complete recipes (the YAML blocks that start with the configuration
+/// lines) are the fixtures, which the fixture tests hold to the generators.
+#[test]
+fn the_guide_shows_the_recipes_as_puffin_makes_them() {
+    let guide = include_str!("../docs/home-assistant.md").replace("\r\n", "\n");
+    let recipes: Vec<&str> = guide
+        .split("```yaml\n")
+        .skip(1)
+        .filter_map(|block| block.split_once("```").map(|(body, _)| body))
+        .filter(|body| body.starts_with("# configuration.yaml"))
+        .collect();
+    let fixtures = [
+        include_str!("fixtures/ha_snippet.yaml").replace("\r\n", "\n"),
+        include_str!("fixtures/ha_garmin_snippet.yaml").replace("\r\n", "\n"),
+    ];
+    assert_eq!(recipes.len(), fixtures.len(), "{recipes:?}");
+    for (shown, fixture) in recipes.iter().zip(&fixtures) {
+        assert_eq!(*shown, fixture.as_str());
+    }
+}
+
+/// The zone recipe tries again while Puffin cannot be reached (a restart):
+/// at most five tries, 30 seconds apart, until Puffin itself answers; after
+/// the last one, or on a refusal from Puffin, the run ends as an error.
+/// Each event carries its time and id, so a repeat is harmless.
+#[test]
+fn the_zone_recipe_tries_again_while_puffin_is_away() {
+    let zone = Zone {
+        id: 1,
+        org_id: 1,
+        user_id: 1,
+        public_id: "pz_0123456789ABCDEF".into(),
+        name: "Office".into(),
+        project_id: None,
+        enter_delay_s: 180,
+        leave_grace_s: 600,
+        max_open_h: 12,
+        close_at_midnight: true,
+        active: true,
+        active_since: morning(),
+        tag_ids: Vec::new(),
+    };
+    let got = zones::ha::snippet(
+        "https://puffin.example.com",
+        &zone,
+        "alice",
+        "person.alice",
+        "zone.office",
+    );
+    let package: serde_norway::Value = serde_norway::from_str(&got.package).unwrap();
+    let actions = &package["automation"][0]["actions"];
+    let repeat = &actions[0]["repeat"];
+    assert_eq!(repeat["count"].as_u64(), Some(5));
+    let call = &repeat["sequence"][0];
+    assert_eq!(
+        call["action"].as_str(),
+        Some("rest_command.punctual_puffin_zone_alice_1")
+    );
+    assert_eq!(call["continue_on_error"].as_bool(), Some(true));
+    let answer = call["response_variable"].as_str().unwrap();
+    assert_eq!(call["data"]["zone"].as_str(), Some("pz_0123456789ABCDEF"));
+    for field in ["event", "at", "event_id"] {
+        assert!(call["data"][field].as_str().is_some(), "{field}");
+    }
+    // Below 400, Puffin took it: the run ends cleanly.
+    let took = &repeat["sequence"][1];
+    let cond = took["if"][0].as_str().unwrap();
+    assert!(cond.contains(&format!("{answer}.status < 400")), "{cond}");
+    assert!(took["then"][0]["stop"].as_str().is_some());
+    assert!(took["then"][0]["error"].is_null(), "{took:?}");
+    // A 4xx (not 429) with a JSON body is Puffin's own refusal: the run ends
+    // as an error. A 4xx with a text body (a proxy's 404 page while Puffin
+    // restarts), 429, 5xx and no answer go on to the next try.
+    let refused = &repeat["sequence"][2];
+    let cond = refused["if"][0].as_str().unwrap();
+    for part in [
+        format!("{answer}.status < 500"),
+        format!("{answer}.status != 429"),
+        format!("{answer}.content is mapping"),
+    ] {
+        assert!(cond.contains(&part), "{part}: {cond}");
+    }
+    assert!(refused["then"][0]["stop"].as_str().is_some());
+    assert_eq!(refused["then"][0]["error"].as_bool(), Some(true));
+    let wait = &repeat["sequence"][3];
+    assert!(
+        wait["if"][0].as_str().unwrap().contains("repeat.index < 5"),
+        "{wait:?}"
+    );
+    assert_eq!(wait["then"][0]["delay"].as_u64(), Some(30));
+    assert_eq!(actions[1]["error"].as_bool(), Some(true));
+    assert!(actions[1]["stop"].as_str().is_some());
+}
+
 /// The names a recipe puts into Home Assistant, read from its package as
 /// YAML (so the package must be valid YAML): the package (its file), the
 /// secret, each `rest_command` and each automation id.
@@ -1151,6 +1246,10 @@ async fn recipe_page_fills_in_the_entities() {
         "https://puffin.example.com/api/hooks/ha",
         z.public_id.as_str(),
         "!secret puffin_zone_key",
+        // The recipe tries again, and the page says that an older one does
+        // not and can be replaced.
+        "count: 5",
+        "replace its package file with this one to get the retries",
     ] {
         assert!(page.body.contains(part), "{part}: {}", page.body);
     }

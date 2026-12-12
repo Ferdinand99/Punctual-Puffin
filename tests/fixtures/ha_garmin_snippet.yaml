@@ -42,4 +42,29 @@ automation:
       - condition: template
         value_template: "{{ (state_attr('sensor.alice_garmin_last_activities', 'last_activities') or []) | count > 0 }}"
     actions:
-      - action: rest_command.punctual_puffin_workouts_alice
+      # Up to 5 tries, 30 seconds apart, until Puffin itself answers.
+      # No answer, 429, 5xx or a proxy's own error page (while Puffin
+      # restarts, for example) means try again; trying again is harmless,
+      # as Puffin knows a call it has already taken. A refusal from Puffin
+      # ends the run as an error, so the trace shows it.
+      - repeat:
+          count: 5
+          sequence:
+            - action: rest_command.punctual_puffin_workouts_alice
+              continue_on_error: true
+              response_variable: puffin_answer
+            - if:
+                - "{{ puffin_answer is defined and puffin_answer.status is defined and puffin_answer.status < 400 }}"
+              then:
+                - stop: "Puffin answered"
+            - if:
+                - "{{ puffin_answer is defined and puffin_answer.status is defined and puffin_answer.status < 500 and puffin_answer.status != 429 and puffin_answer.content is mapping }}"
+              then:
+                - stop: "Puffin refused the call"
+                  error: true
+            - if:
+                - "{{ repeat.index < 5 }}"
+              then:
+                - delay: 30
+      - stop: "Puffin could not be reached"
+        error: true

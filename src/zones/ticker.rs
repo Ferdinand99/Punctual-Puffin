@@ -9,11 +9,13 @@
 //! on. "Now" is always the app's clock (`Puffin::clock`), so tests drive the
 //! ticker with a manual clock through [`tick`] and [`wake`].
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, Instant};
 
-use jiff::Timestamp;
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
+use jiff::{SignedDuration, Timestamp};
 use rusqlite::{Connection, params};
 use vole_kit::http::ApiError;
 
@@ -28,6 +30,57 @@ use crate::{org, period, privacy};
 pub const INTERVAL: Duration = Duration::from_secs(30);
 /// The local hour of the nightly clean-up.
 pub const PRUNE_HOUR: i8 = 3;
+
+/// How old the last full tick may get before `/healthz/ticker` answers 503: ten
+/// intervals, so one slow tick or a busy database does not set it off.
+pub const STALE_AFTER: SignedDuration = SignedDuration::from_mins(5);
+
+/// When the ticker last finished a full tick, by the app clock; shared with
+/// `/healthz/ticker`, so a ticker that died or hangs shows on that check.
+/// Empty until a ticker is started in this process.
+#[derive(Clone, Debug)]
+pub struct LastTick(Arc<AtomicI64>);
+
+/// The value of a [`LastTick`] no ticker has stamped.
+const NO_TICKER: i64 = i64::MIN;
+
+impl Default for LastTick {
+    fn default() -> Self {
+        LastTick(Arc::new(AtomicI64::new(NO_TICKER)))
+    }
+}
+
+impl LastTick {
+    /// Records a full tick (or a ticker start) at `at`.
+    pub fn stamp(&self, at: Timestamp) {
+        self.0.store(at.as_second(), Ordering::Relaxed);
+    }
+
+    /// The last stamp, if a ticker has made one.
+    pub fn get(&self) -> Option<Timestamp> {
+        match self.0.load(Ordering::Relaxed) {
+            NO_TICKER => None,
+            secs => Timestamp::from_second(secs).ok(),
+        }
+    }
+}
+
+/// How long ago the last full tick was, when that is more than
+/// [`STALE_AFTER`] at the app clock's now. `None` while the ticker keeps up,
+/// and when no ticker was started in this process.
+///
+/// It reads the app clock, as the stamps do (so tests can drive it), and in
+/// production that is the wall clock. A forward step of the system clock
+/// by more than [`STALE_AFTER`] (NTP correcting a board without a
+/// real-time clock after boot, say) shows a stall until the next full tick,
+/// at most one [`INTERVAL`] later; a backward step hides a real stall for
+/// the size of the step. Both are short-lived or rare, which is acceptable
+/// for a health check.
+pub fn stalled(p: &Puffin) -> Option<SignedDuration> {
+    let last = p.last_tick.get()?;
+    let age = p.clock.now().duration_since(last);
+    (age > STALE_AFTER).then_some(age)
+}
 
 /// What one tick did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -50,6 +103,8 @@ pub fn spawn(p: Puffin) -> tokio::task::JoinHandle<()> {
 /// many wakes come in between, so a stream of zone events never holds up
 /// the forgotten-timer close, other zones' deadlines or the clean-up.
 pub fn spawn_every(p: Puffin, interval: Duration) -> tokio::task::JoinHandle<()> {
+    // A fresh ticker counts as on time until its first full tick is due.
+    p.last_tick.stamp(p.clock.now());
     tokio::spawn(async move {
         let mut pruned: Option<Date> = None;
         let mut seen_event = 0;
@@ -63,8 +118,9 @@ pub fn spawn_every(p: Puffin, interval: Duration) -> tokio::task::JoinHandle<()>
                     Ok(id) => seen_event = id,
                     Err(err) => tracing::warn!(%err, "zone ticker: no event log"),
                 }
-                if let Err(err) = tick(&p).await {
-                    tracing::warn!(%err, "zone ticker failed");
+                match tick(&p).await {
+                    Ok(_) => p.last_tick.stamp(p.clock.now()),
+                    Err(err) => tracing::warn!(%err, "zone ticker failed"),
                 }
                 match prune_if_due(&p, pruned).await {
                     Ok(day) => pruned = day,

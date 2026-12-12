@@ -11,7 +11,14 @@ pub async fn run(config: Config) -> Result<(), crate::StartError> {
     // Notifications and other work outside a request use the site language.
     vole_kit::i18n::site_language(&puffin.core).await;
     // Zones, forgotten timers and the nightly clean-up run on the app clock.
-    crate::zones::ticker::spawn(puffin.clone());
+    // The ticker never returns; if it panics, say so (`/healthz/ticker`
+    // then turns 503 once its last full tick is too old).
+    let ticker = crate::zones::ticker::spawn(puffin.clone());
+    tokio::spawn(async move {
+        if let Err(err) = ticker.await {
+            tracing::error!(%err, "the zone ticker stopped");
+        }
+    });
 
     let addr = config.bind_addr();
     let listener = tokio::net::TcpListener::bind(addr)

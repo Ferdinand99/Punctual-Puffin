@@ -225,3 +225,94 @@ fn a_database_with_zone_reconciliation_upgrades_to_the_fresh_one() {
             .is_empty()
     );
 }
+
+/// Every trigger in the database, as `(name, table, sql)`.
+fn triggers(c: &Connection) -> Vec<(String, String, String)> {
+    c.prepare("SELECT name, tbl_name, sql FROM sqlite_master WHERE type = 'trigger' ORDER BY name")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+/// SQLite drops a table's triggers when a migration rebuilds the table, and
+/// nothing would notice: deleted workouts and imported entries would come
+/// back. Every start puts each of Puffin's triggers back, exactly as the
+/// migrations made them.
+#[test]
+fn a_start_puts_back_every_dropped_trigger() {
+    let mut db = open();
+    apply_migrations_with(&mut db, &MIGRATIONS).unwrap();
+    let fresh = triggers(&db);
+    let names: Vec<&str> = fresh.iter().map(|(name, _, _)| name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "clients_name_key_default",
+            "entries_dismiss_workout",
+            "entries_import_tombstone",
+            "tags_name_key_default",
+            "users_delete_import_links",
+        ]
+    );
+    for name in &names {
+        db.execute_batch(&format!("DROP TRIGGER {name};")).unwrap();
+    }
+    assert!(triggers(&db).is_empty());
+    // A restart applies nothing and puts them all back.
+    assert!(
+        apply_migrations_with(&mut db, &MIGRATIONS)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(triggers(&db), fresh);
+    let mut other = open();
+    apply_migrations_with(&mut other, &MIGRATIONS).unwrap();
+    assert_eq!(schema(&db), schema(&other));
+
+    // And they work again.
+    db.execute_batch(
+        "INSERT INTO users (username, password_hash, role) VALUES ('alice', 'x', 'editor');
+         INSERT INTO clients (org_id, name) VALUES (1, 'Acme');
+         INSERT INTO tags (org_id, name) VALUES (1, 'Travel');",
+    )
+    .unwrap();
+    let keys: (String, String) = db
+        .query_row(
+            "SELECT (SELECT name_key FROM clients), (SELECT name_key FROM tags)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(keys, ("acme".to_string(), "travel".to_string()));
+    db.execute_batch(
+        "INSERT INTO time_entries (org_id, user_id, start_at, end_at, source)
+         VALUES (1, 1, '2026-12-02T07:00:00Z', '2026-12-02T08:00:00Z', 'workout');
+         INSERT INTO workouts (user_id, dedupe_key, origin, start_at, duration_s,
+                               activity_type, entry_id, first_seen_at, last_seen_at)
+         VALUES (1, 'x:garmin:1', 'garmin', '2026-12-02T07:00:00Z', 3600, 'running',
+                 1, '2026-12-02T09:00:00Z', '2026-12-02T09:00:00Z');
+         INSERT INTO time_entries (org_id, user_id, start_at, end_at, source,
+                                   external_source, external_id)
+         VALUES (1, 1, '2026-12-03T07:00:00Z', '2026-12-03T08:00:00Z', 'import',
+                 'solidtime', 'e-1');
+         DELETE FROM time_entries;",
+    )
+    .unwrap();
+    let dismissed: bool = db
+        .query_row("SELECT dismissed FROM workouts", [], |r| r.get(0))
+        .unwrap();
+    assert!(
+        dismissed,
+        "the deleted workout entry did not dismiss its workout"
+    );
+    let tombstones: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM import_tombstones WHERE external_id = 'e-1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(tombstones, 1);
+}

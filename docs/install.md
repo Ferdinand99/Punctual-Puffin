@@ -102,6 +102,13 @@ behind a VPN when Home Assistant is there too. If it must be reachable from the 
 `PUFFIN_TRUST_PROXY=1` and `PUFFIN_PUBLIC_URL` to the HTTPS address, and give every person a passkey or a strong
 password. The webhooks only take requests with a webhook key, and they are rate limited.
 
+### Health checks
+
+- `GET /healthz` answers 200 "ok" while Puffin runs. Point the container health check and a reverse proxy at it.
+- `GET /healthz/ticker` answers 503 when the background job that turns zone events into entries has not finished
+  a round for more than 5 minutes, and 200 "ok" otherwise. Point an uptime monitor at it, not the reverse proxy:
+  the web pages keep working while the job is stopped.
+
 ## After the first sign-in
 
 1. **Settings → General**: the site name and the public URL.

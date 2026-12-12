@@ -686,9 +686,10 @@ impl Step {
     }
 }
 
-/// Who a project (or a task) belongs to while the import is planned.
+/// The parent of a project (its client) or of a task (its project) while
+/// the import is planned.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum Owner {
+enum Parent {
     None,
     Here(i64),
     /// Made by this import from the solidtime id given.
@@ -771,13 +772,13 @@ impl Catalog {
     }
 }
 
-/// The owner a step stands for, for the ones after it.
-fn owner_of(id: &str, step: Option<&Step>) -> Owner {
+/// The parent a step stands for, for the ones after it.
+fn parent_of(id: &str, step: Option<&Step>) -> Parent {
     match step {
-        Some(Step::Keep(local) | Step::Match(local)) => Owner::Here(*local),
-        Some(Step::Create) => Owner::New(id.to_string()),
-        Some(Step::SameAs(first)) => Owner::New(first.clone()),
-        _ => Owner::None,
+        Some(Step::Keep(local) | Step::Match(local)) => Parent::Here(*local),
+        Some(Step::Create) => Parent::New(id.to_string()),
+        Some(Step::SameAs(first)) => Parent::New(first.clone()),
+        _ => Parent::None,
     }
 }
 
@@ -863,7 +864,7 @@ fn plan_catalog(conn: &Connection, org_id: i64, bundle: &Bundle) -> rusqlite::Re
         .into_iter()
         .map(|p| (names::key(&p.name), p.client_id, p.id))
         .collect();
-    let mut new_projects: HashMap<(String, Owner), String> = HashMap::new();
+    let mut new_projects: HashMap<(String, Parent), String> = HashMap::new();
     let mut project_steps = Vec::new();
     for p in &bundle.projects {
         let step = if let Some(local) = mapped(conn, org_id, "project", &p.id)? {
@@ -879,24 +880,24 @@ fn plan_catalog(conn: &Connection, org_id: i64, bundle: &Bundle) -> rusqlite::Re
             }
         } else if let Some(name) = usable(&p.name) {
             let key = names::key(name);
-            let owner = match &p.client_id {
-                None => Owner::None,
-                Some(c) => owner_of(c, client_steps.get(c.as_str()).copied()),
+            let parent = match &p.client_id {
+                None => Parent::None,
+                Some(c) => parent_of(c, client_steps.get(c.as_str()).copied()),
             };
-            let found = match &owner {
-                Owner::None => here.iter().find(|(k, c, _)| *k == key && c.is_none()),
-                Owner::Here(client) => here
+            let found = match &parent {
+                Parent::None => here.iter().find(|(k, c, _)| *k == key && c.is_none()),
+                Parent::Here(client) => here
                     .iter()
                     .find(|(k, c, _)| *k == key && *c == Some(*client)),
-                Owner::New(_) => None,
+                Parent::New(_) => None,
             }
             .map(|(_, _, id)| *id);
             match found {
                 Some(local) => Step::Match(local),
-                None => match new_projects.get(&(key.clone(), owner.clone())) {
+                None => match new_projects.get(&(key.clone(), parent.clone())) {
                     Some(first) => Step::SameAs(first.clone()),
                     None => {
-                        new_projects.insert((key, owner), p.id.clone());
+                        new_projects.insert((key, parent), p.id.clone());
                         Step::Create
                     }
                 },
@@ -912,7 +913,7 @@ fn plan_catalog(conn: &Connection, org_id: i64, bundle: &Bundle) -> rusqlite::Re
         .iter()
         .map(|(id, s)| (id.as_str(), s))
         .collect();
-    let mut new_tasks: HashMap<(String, Owner), String> = HashMap::new();
+    let mut new_tasks: HashMap<(String, Parent), String> = HashMap::new();
     let mut task_steps = Vec::new();
     for t in &bundle.tasks {
         let step = if let Some(local) = mapped(conn, org_id, "task", &t.id)? {
@@ -928,17 +929,17 @@ fn plan_catalog(conn: &Connection, org_id: i64, bundle: &Bundle) -> rusqlite::Re
                 Step::Deleted
             }
         } else {
-            let owner = match &t.project_id {
-                None => Owner::None,
-                Some(p) => owner_of(p, project_by_id.get(p.as_str()).copied()),
+            let parent = match &t.project_id {
+                None => Parent::None,
+                Some(p) => parent_of(p, project_by_id.get(p.as_str()).copied()),
             };
-            match (&owner, usable(&t.name)) {
-                (Owner::None, _) => Step::NoPlace,
+            match (&parent, usable(&t.name)) {
+                (Parent::None, _) => Step::NoPlace,
                 (_, None) => Step::BadName,
                 (_, Some(name)) => {
                     let key = names::key(name);
-                    let found = match &owner {
-                        Owner::Here(project) => {
+                    let found = match &parent {
+                        Parent::Here(project) => {
                             let names_here: Vec<(i64, String)> = conn
                                 .prepare(
                                     "SELECT id, name FROM tasks WHERE project_id = ?1 ORDER BY id",
@@ -954,10 +955,10 @@ fn plan_catalog(conn: &Connection, org_id: i64, bundle: &Bundle) -> rusqlite::Re
                     };
                     match found {
                         Some(local) => Step::Match(local),
-                        None => match new_tasks.get(&(key.clone(), owner.clone())) {
+                        None => match new_tasks.get(&(key.clone(), parent.clone())) {
                             Some(first) => Step::SameAs(first.clone()),
                             None => {
-                                new_tasks.insert((key, owner), t.id.clone());
+                                new_tasks.insert((key, parent), t.id.clone());
                                 Step::Create
                             }
                         },
