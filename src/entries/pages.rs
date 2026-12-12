@@ -292,7 +292,7 @@ fn project_label(p: Option<&Project>) -> (String, String) {
     }
 }
 
-fn row_of(v: &EntryView, tz: &TimeZone) -> EntryRow {
+pub(crate) fn row_of(v: &EntryView, tz: &TimeZone) -> EntryRow {
     let (project, color) = project_label(v.project.as_ref());
     EntryRow {
         href: format!("/entries/{}", v.entry.id),
@@ -309,7 +309,7 @@ fn row_of(v: &EntryView, tz: &TimeZone) -> EntryRow {
 
 /// The entries as work lines for `summary::totals` (the day an entry starts
 /// on is the day it belongs to).
-fn work_lines(views: &[EntryView], tz: &TimeZone) -> Vec<WorkLine> {
+pub(crate) fn work_lines(views: &[EntryView], tz: &TimeZone) -> Vec<WorkLine> {
     views
         .iter()
         .map(|v| WorkLine {

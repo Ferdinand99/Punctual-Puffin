@@ -1,0 +1,66 @@
+{% extends "kit/layout.html" %}
+{% import "kit/macros.html" as m %}
+{% import "partials/pf.html" as pf %}
+
+{% block content %}
+<link rel="stylesheet" href="/static/puffin.css">
+<link rel="stylesheet" href="/static/calendar.css">
+{{ pf::head("calendar", title.as_str(), subtitle.as_str()) }}
+
+<div class="pf-bar">
+  <nav class="pf-pills" aria-label="{{ tr("calendar.month_nav") }}">
+    <a class="btn btn-secondary btn-sm" href="{{ prev_href }}">{{ m::icon("chevron-left") }}<span>{{ tr("calendar.prev") }}</span></a>
+    {%- if !is_current %}
+    <a class="btn btn-secondary btn-sm" href="{{ today_href }}"><span>{{ tr("calendar.this_month") }}</span></a>
+    {%- endif %}
+    <a class="btn btn-secondary btn-sm" href="{{ next_href }}"><span>{{ tr("calendar.next") }}</span>{{ m::icon("chevron-right") }}</a>
+  </nav>
+  <nav class="pf-pills" aria-label="{{ tr("calendar.view") }}">
+    <a class="chip" href="{{ week_href }}">{{ tr("calendar.view_week") }}</a>
+    <a class="chip pf-chip-on" href="{{ month_href }}" aria-current="page">{{ tr("calendar.view_month") }}</a>
+  </nav>
+  {%- if let Some(p) = picker %}
+  {{ pf::picker(p, "/calendar", "month", month_field.as_str()) }}
+  {%- endif %}
+  {%- if can_edit %}
+  <div class="pf-bar-end">{{ m::link_button(add_href.as_str(), tr("entries.add"), "primary", "plus") }}</div>
+  {%- endif %}
+</div>
+{%- if !other_name.is_empty() %}
+{{ m::callout("info", tr1("people.viewing", "name", other_name)) }}
+{%- endif %}
+
+<div class="pf-listcard cal-card">
+  <div class="pf-listcard-head pf-strip">
+    <span class="pf-strip-title">{{ title }}</span>
+    {% include "partials/week_strip.html" %}
+  </div>
+  <table class="cal-month" aria-label="{{ tr("calendar.month_grid") }}">
+    <thead>
+      <tr>
+        <th scope="col" class="cal-wk"><span class="vh">{{ tr("calendar.week_short") }}</span></th>
+        {%- for w in weekdays %}
+        <th scope="col">{{ w }}</th>
+        {%- endfor %}
+      </tr>
+    </thead>
+    <tbody>
+      {%- for week in weeks %}
+      <tr>
+        <th scope="row" class="cal-wk"><a href="{{ week.href }}" title="{{ tr("calendar.open_week") }}"><span class="vh">{{ tr("calendar.week_short") }} </span>{{ week.number }}</a></th>
+        {%- for c in week.cells %}
+        <td class="cal-cell{% if !c.in_month %} is-outside{% endif %}{% if c.today %} is-today{% endif %}{% if c.holiday %} is-holiday{% endif %}" data-day="{{ c.date }}"{% if c.holiday %} data-holiday{% endif %}{% if c.review %} data-review{% endif %}>
+          <a class="cal-cell-link" href="{{ c.href }}" aria-label="{{ c.summary }}">
+            <span class="cal-cell-num num">{{ c.number }}</span>
+            {%- if !c.hours.is_empty() %}<span class="cal-cell-hours num">{{ c.hours }}</span>{% endif %}
+            {%- if !c.absence.is_empty() %}<span class="cal-cell-absence {% if c.sickness %}is-sickness{% else %}is-holiday{% endif %}"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#{% if c.sickness %}heart{% else %}sun{% endif %}"></use></svg><span class="cal-cell-absence-text">{{ c.absence }}</span></span>{% endif %}
+            {%- if c.review %}<span class="cal-flag" title="{{ tr("calendar.needs_look") }}"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#alert-circle"></use></svg></span>{% endif %}
+          </a>
+        </td>
+        {%- endfor %}
+      </tr>
+      {%- endfor %}
+    </tbody>
+  </table>
+</div>
+{% endblock %}
