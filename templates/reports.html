@@ -1,0 +1,127 @@
+{% extends "kit/layout.html" %}
+{% import "kit/macros.html" as m %}
+{% import "partials/pf.html" as pf %}
+
+{% block content %}
+<link rel="stylesheet" href="/static/puffin.css">
+<link rel="stylesheet" href="/static/timesheet.css">
+{%- if people.is_empty() %}
+{{ pf::head("chart-bar", tr("reports.title"), tr("reports.sub")) }}
+{%- else %}
+{{ pf::head("chart-bar", tr("reports.title"), tr("reports.sub_admin")) }}
+{%- endif %}
+
+<form class="pf-listcard pf-report-form" method="get" action="/reports" aria-label="{{ tr("reports.filters") }}">
+  <label class="pf-sheet-field"><span class="pf-person-label">{{ tr("reports.from") }}</span><input type="date" name="from" value="{{ from }}" required></label>
+  <label class="pf-sheet-field"><span class="pf-person-label">{{ tr("reports.to") }}</span><input type="date" name="to" value="{{ to }}" required></label>
+  <label class="pf-sheet-field"><span class="pf-person-label">{{ tr("reports.group") }}</span>
+    <select name="group">
+      {%- for g in groups %}
+      <option value="{{ g.value }}"{% if g.selected %} selected{% endif %}>{{ g.label }}</option>
+      {%- endfor %}
+    </select>
+  </label>
+  {%- if !people.is_empty() %}
+  <label class="pf-sheet-field"><span class="pf-person-label">{{ tr("reports.person") }}</span>
+    <select name="user">
+      {%- for p in people %}
+      <option value="{{ p.value }}"{% if p.selected %} selected{% endif %}>{{ p.label }}</option>
+      {%- endfor %}
+    </select>
+  </label>
+  {%- endif %}
+  <label class="pf-sheet-field"><span class="pf-person-label">{{ tr("reports.project") }}</span>
+    <select name="project">
+      <option value="">{{ tr("reports.any") }}</option>
+      {%- for p in projects %}
+      <option value="{{ p.value }}"{% if p.selected %} selected{% endif %}>{{ p.label }}</option>
+      {%- endfor %}
+    </select>
+  </label>
+  {%- if !clients.is_empty() %}
+  <label class="pf-sheet-field"><span class="pf-person-label">{{ tr("reports.client") }}</span>
+    <select name="client">
+      <option value="">{{ tr("reports.any") }}</option>
+      {%- for c in clients %}
+      <option value="{{ c.value }}"{% if c.selected %} selected{% endif %}>{{ c.label }}</option>
+      {%- endfor %}
+    </select>
+  </label>
+  {%- endif %}
+  {%- if !tags.is_empty() %}
+  <label class="pf-sheet-field"><span class="pf-person-label">{{ tr("reports.tag") }}</span>
+    <select name="tag">
+      <option value="">{{ tr("reports.any") }}</option>
+      {%- for t in tags %}
+      <option value="{{ t.value }}"{% if t.selected %} selected{% endif %}>{{ t.label }}</option>
+      {%- endfor %}
+    </select>
+  </label>
+  {%- endif %}
+  {{ m::button(tr("reports.show"), "secondary", "", "submit", "sm") }}
+</form>
+
+{%- if !error.is_empty() %}
+{{ m::callout("danger", error) }}
+{%- endif %}
+{%- if needs_review > 0 %}
+<div class="callout status-warning" id="report-review">
+  {{ m::icon("alert") }}
+  <div class="callout-body">{{ trn("reports.warn_review", needs_review) }} <a href="/review">{{ tr("reports.go_review") }}</a></div>
+</div>
+{%- endif %}
+{%- if running > 0 %}
+{{ m::callout("warning", trn("reports.warn_running", running)) }}
+{%- endif %}
+
+<section class="pf-listcard pf-sheet-download" aria-labelledby="files-title">
+  <div class="pf-sheet-download-text">
+    <h2 class="section-title" id="files-title">{{ tr("reports.files_title") }} · <span class="num">{{ period_label }}</span></h2>
+    <p class="section-sub">{{ people_line }}{% for f in filters %} · {{ f }}{% endfor %}</p>
+    <p class="section-sub">{{ tr("reports.files_sub") }}</p>
+  </div>
+  <div class="pf-sheet-download-buttons" id="report-files">
+    <a class="btn btn-secondary" href="/reports.csv?{{ query }}"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#download"></use></svg><span>{{ tr("reports.download_csv") }}</span></a>
+    <a class="btn btn-secondary" href="/reports.pdf?{{ query }}"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#download"></use></svg><span>{{ tr("reports.download_pdf") }}</span></a>
+    <a class="btn btn-secondary" href="/reports.docx?{{ query }}"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#download"></use></svg><span>{{ tr("reports.download_docx") }}</span></a>
+  </div>
+</section>
+
+<section class="pf-listcard" aria-labelledby="report-title">
+  <div class="pf-listcard-head">
+    <h2 class="pf-listcard-title" id="report-title">{{ group_label }}</h2>
+  </div>
+  {%- if rows.is_empty() %}
+  <p class="list-empty">{{ tr("reports.empty") }}</p>
+  {%- else %}
+  <div class="table-wrap">
+    <table class="table pf-sheet-table" id="report">
+      <thead>
+        <tr>
+          <th scope="col">{{ group_label }}</th>
+          <th scope="col" class="num">{{ tr("reports.col_hours") }}</th>
+          <th scope="col" class="num">{{ tr("reports.col_counted") }}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {%- for r in rows %}
+        <tr>
+          <th scope="row">{{ r.label }}</th>
+          <td class="num">{{ r.hours }}</td>
+          <td class="num">{{ r.counted }}</td>
+        </tr>
+        {%- endfor %}
+        <tr class="pf-sheet-sum" id="report-total">
+          <td>{{ tr("reports.total") }}</td>
+          <td class="num">{{ total }}</td>
+          <td class="num">{{ counted }}</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+  {%- endif %}
+  {%- for n in notes %}
+  <p class="pf-sheet-vacation pf-sheet-footnote">{{ n }}</p>
+  {%- endfor %}
+</section>
+{% endblock %}

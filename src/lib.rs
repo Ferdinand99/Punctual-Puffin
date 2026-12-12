@@ -11,6 +11,7 @@ pub mod absences;
 pub mod access;
 pub mod admin;
 pub mod audit;
+pub mod calendar;
 pub mod clients;
 pub mod clock;
 pub mod config;
@@ -25,6 +26,7 @@ pub mod period;
 pub mod privacy;
 pub mod product;
 pub mod projects;
+pub mod reports;
 pub mod review;
 pub mod server;
 pub mod shell;
@@ -136,12 +138,14 @@ pub fn router(puffin: Puffin) -> Router {
         .route("/settings", get(settings_home))
         .merge(entries::pages::router())
         .merge(absences::router())
+        .merge(calendar::router())
         .merge(me::router())
         .merge(projects::router())
         .merge(clients::router())
         .merge(tags::router())
         .merge(review::router())
         .merge(timesheet::pages::router())
+        .merge(reports::router())
         .merge(admin::router())
         .merge(zones::pages::router())
         .merge(hooks::router())

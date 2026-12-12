@@ -11,8 +11,10 @@
 //! seconds; rounding happens only when a number is written, so three rows of
 //! 7 h 20 min (each shown as 7,33) add up to 22,00.
 
+pub mod csv;
 pub mod docx;
 pub mod pages;
+pub mod pdf;
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -158,6 +160,8 @@ pub enum Row {
         seconds: i64,
         description: String,
         marks: Vec<Mark>,
+        /// How the entry was made.
+        source: Source,
     },
     Absence {
         kind: AbsenceKind,
@@ -452,6 +456,7 @@ pub fn build(
             seconds,
             description: e.description.clone(),
             marks: work_marks(v, user_id, &names, counts),
+            source: e.source,
         });
     }
     unchecked.sort_by_key(|u| u.date);
@@ -656,6 +661,19 @@ pub fn note_text(lang: Lang, text: &str, marks: &[Mark]) -> String {
     parts.join(". ")
 }
 
+/// Where the marks start in [`note_text`] (a byte index), so that a file
+/// that must shorten a long note cuts only the description, never the
+/// marks; `None` without marks.
+pub fn marks_start(text: &str, marks: &[Mark]) -> Option<usize> {
+    if marks.is_empty() {
+        None
+    } else if text.trim().is_empty() {
+        Some(0)
+    } else {
+        Some(text.trim().len() + ". ".len())
+    }
+}
+
 /// `Ferie`, `Sykdom – hel dag`.
 pub fn kind_text(lang: Lang, kind: AbsenceKind, full_day: bool) -> String {
     let name = match kind {
@@ -805,6 +823,222 @@ pub fn vacation_line(lang: Lang, v: &VacationYear, date: &str) -> Option<String>
     Some(line)
 }
 
+/// One line of a week table in the files (Word and PDF), always in
+/// Norwegian: Dato, Aktivitet, Fra, Til, Pause, Timer, Merknad.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SheetLine {
+    pub cells: [String; 7],
+    /// The day's sum (bold).
+    pub sum: bool,
+    /// Where the marks start in the note (see [`marks_start`]).
+    pub marks_at: Option<usize>,
+}
+
+/// `ma 07.12`.
+pub fn day_label_nb(d: civil::Date) -> String {
+    format!(
+        "{} {:02}.{:02}",
+        period::weekday_short_nb(d),
+        d.day(),
+        d.month()
+    )
+}
+
+/// The lines of one day in the files: a `–` line for an empty weekday, or
+/// the day's rows (the date on the first) and its sum.
+pub fn day_lines(d: &DayBlock) -> Vec<SheetLine> {
+    let nb = Lang::NB;
+    let label = day_label_nb(d.date);
+    if d.rows.is_empty() {
+        let note = if d.holiday {
+            tx(nb, "sheet.public_holiday")
+        } else {
+            ""
+        };
+        return vec![SheetLine {
+            cells: [
+                label,
+                "\u{2013}".to_string(),
+                String::new(),
+                String::new(),
+                String::new(),
+                period::fmt_hours(0),
+                note.to_string(),
+            ],
+            sum: false,
+            marks_at: None,
+        }];
+    }
+    let mut out = Vec::new();
+    for (i, r) in d.rows.iter().enumerate() {
+        let date = if i == 0 { label.clone() } else { String::new() };
+        let (cells, marks_at) = match r {
+            Row::Work {
+                project,
+                from,
+                to,
+                break_min,
+                seconds,
+                description,
+                marks,
+                ..
+            } => {
+                let running = marks.contains(&Mark::Running);
+                let cells = [
+                    date,
+                    project_text(nb, project.as_deref()),
+                    from.clone(),
+                    to.clone(),
+                    if *break_min > 0 {
+                        txf(nb, "sheet.break_min", &[("n", &break_min.to_string())])
+                    } else {
+                        String::new()
+                    },
+                    if running {
+                        "\u{2013}".to_string()
+                    } else {
+                        period::fmt_hours(*seconds)
+                    },
+                    note_text(nb, description, marks),
+                ];
+                (cells, marks_start(description, marks))
+            }
+            Row::Absence {
+                kind,
+                full_day,
+                seconds,
+                note,
+                marks,
+            } => (
+                [
+                    date,
+                    kind_text(nb, *kind, *full_day),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    period::fmt_hours(*seconds),
+                    note_text(nb, note, marks),
+                ],
+                marks_start(note, marks),
+            ),
+        };
+        out.push(SheetLine {
+            cells,
+            sum: false,
+            marks_at,
+        });
+    }
+    let mut notes = Vec::new();
+    if d.holiday_absence {
+        notes.push(tx(nb, "sheet.holiday_absence"));
+    } else if d.holiday {
+        notes.push(tx(nb, "sheet.public_holiday"));
+    }
+    if d.conflict {
+        notes.push(tx(nb, "sheet.conflict"));
+    }
+    if d.only_uncounted() {
+        notes.push(tx(nb, "sheet.not_counted_day"));
+    }
+    out.push(SheetLine {
+        cells: [
+            String::new(),
+            tx(nb, "sheet.day_sum").to_string(),
+            String::new(),
+            String::new(),
+            String::new(),
+            period::fmt_hours(d.sum_s()),
+            notes.join(". "),
+        ],
+        sum: true,
+        marks_at: None,
+    });
+    out
+}
+
+/// The lines of the hours per project in the files (Prosjekt, Timer,
+/// Teller mot ukemålet), the sum last (`true`).
+pub fn project_lines(ts: &Timesheet) -> Vec<([String; 3], bool)> {
+    let nb = Lang::NB;
+    let mut out = Vec::new();
+    let mut sum = 0;
+    for p in &ts.projects {
+        sum += p.seconds;
+        out.push((
+            [
+                project_text(nb, p.name.as_deref()),
+                period::fmt_hours(p.seconds),
+                tx(nb, if p.counts { "sheet.yes" } else { "sheet.no" }).to_string(),
+            ],
+            false,
+        ));
+    }
+    out.push((
+        [
+            tx(nb, "sheet.total").to_string(),
+            period::fmt_hours(sum),
+            String::new(),
+        ],
+        true,
+    ));
+    out
+}
+
+/// The lines at the top of the files under the title: name, period, the
+/// weekly target (when there is one, or that it changes) and when the sheet
+/// was made.
+pub fn head_lines(ts: &Timesheet) -> Vec<String> {
+    let nb = Lang::NB;
+    let mut out = vec![
+        txf(nb, "sheet.name", &[("name", &ts.person)]),
+        txf(
+            nb,
+            "sheet.period",
+            &[
+                ("from", &period::fmt_date_nb(ts.from)),
+                ("to", &period::fmt_date_nb(ts.to)),
+            ],
+        ),
+    ];
+    if let Some(min) = ts.weekly_target_min {
+        out.push(txf(
+            nb,
+            "sheet.target",
+            &[("hours", &period::fmt_hours(min * 60))],
+        ));
+    } else if ts.target_varies {
+        out.push(tx(nb, "sheet.target_varies").to_string());
+    }
+    let made = ts.generated_at.datetime();
+    out.push(txf(
+        nb,
+        "sheet.made",
+        &[
+            ("date", &period::fmt_date_nb(made.date())),
+            ("time", &format!("{:02}:{:02}", made.hour(), made.minute())),
+        ],
+    ));
+    out
+}
+
+/// The red draft lines of the files: entries that need a look, entries that
+/// still run.
+pub fn draft_lines(ts: &Timesheet) -> Vec<String> {
+    let n = |x: usize| i64::try_from(x).unwrap_or(i64::MAX);
+    let mut out = Vec::new();
+    if ts.needs_review > 0 {
+        out.push(i18n::tn_in(
+            Lang::NB,
+            "sheet.draft_unchecked",
+            n(ts.needs_review),
+        ));
+    }
+    if ts.running > 0 {
+        out.push(i18n::tn_in(Lang::NB, "sheet.draft_running", n(ts.running)));
+    }
+    out
+}
+
 /// A file name part from a display name: lower case ASCII letters and
 /// digits, Norwegian letters spelled out, anything else a dash.
 pub fn slug(name: &str) -> String {
@@ -842,7 +1076,12 @@ pub fn slug(name: &str) -> String {
 
 /// The file name of the Word file: `timeliste-<name>-<from>-<to>.docx`.
 pub fn file_name(ts: &Timesheet) -> String {
-    format!("timeliste-{}-{}-{}.docx", slug(&ts.person), ts.from, ts.to)
+    file_name_as(ts, "docx")
+}
+
+/// The file name with another extension (`pdf`, `csv`).
+pub fn file_name_as(ts: &Timesheet, ext: &str) -> String {
+    format!("timeliste-{}-{}-{}.{ext}", slug(&ts.person), ts.from, ts.to)
 }
 
 #[cfg(test)]
