@@ -4,10 +4,21 @@
 # and the Dockerfile's RUST_VERSION.
 name: CI
 
+# Docs, website and licence changes don't touch the server: skip the checks for them.
 on:
   pull_request:
+    paths-ignore:
+      - '**.md'
+      - 'site/**'
+      - 'docs/**'
+      - 'LICENSE'
   push:
     branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'site/**'
+      - 'docs/**'
+      - 'LICENSE'
 
 concurrency:
   group: ci-${{ github.ref }}

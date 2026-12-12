@@ -10,7 +10,7 @@
     <title>Punctual Puffin — self-hosted time tracking that starts and stops itself</title>
     <meta
       name="description"
-      content="Punctual Puffin is self-hosted, open source time tracking with location-based entries: Home Assistant tells it when you arrive and leave, and it starts and stops the timer for you. Projects, breaks, absence, a weekly target and Word timesheets. In development, not released yet."
+      content="Punctual Puffin is self-hosted, open source time tracking with location-based entries: Home Assistant tells it when you arrive and leave, and it starts and stops the timer for you. Timer, projects, breaks, absence, a weekly target and Word timesheets already work. Pre-release: no published version yet."
     />
     <script>document.documentElement.classList.add("js");</script>
     <link rel="canonical" href="https://hedgerow.tools/Punctual-Puffin/" />
@@ -27,7 +27,7 @@
     <meta property="og:title" content="Punctual Puffin — self-hosted time tracking that starts and stops itself" />
     <meta
       property="og:description"
-      content="Time tracking that starts and stops itself when you arrive and leave. Self-hosted, open source, only enter and leave times are stored. In development."
+      content="Time tracking that starts and stops itself when you arrive and leave. Self-hosted, open source, only enter and leave times are stored. Pre-release."
     />
     <meta property="og:image" content="https://hedgerow.tools/Punctual-Puffin/og-image.png" />
     <meta property="og:image:type" content="image/png" />
@@ -38,7 +38,7 @@
     <meta name="twitter:title" content="Punctual Puffin — self-hosted time tracking that starts and stops itself" />
     <meta
       name="twitter:description"
-      content="Time tracking that starts and stops itself when you arrive and leave. Self-hosted, open source, only enter and leave times are stored. In development."
+      content="Time tracking that starts and stops itself when you arrive and leave. Self-hosted, open source, only enter and leave times are stored. Pre-release."
     />
     <meta name="twitter:image" content="https://hedgerow.tools/Punctual-Puffin/og-image.png" />
     <link rel="preload" href="fonts/InterVariable.woff2" as="font" type="font/woff2" crossorigin />
@@ -48,7 +48,7 @@
         "@context": "https://schema.org",
         "@type": "SoftwareApplication",
         "name": "Punctual Puffin",
-        "description": "Self-hosted time tracking with location-based entries: Home Assistant zones start and stop tracking when you arrive and leave. Projects, breaks, absence, a weekly target and Word, PDF and CSV timesheets. In development, not released yet.",
+        "description": "Self-hosted time tracking with location-based entries: Home Assistant zones start and stop tracking when you arrive and leave. Timer, projects, breaks, absence, a weekly target, workouts from Garmin and Word timesheets. Pre-release: not published yet.",
         "url": "https://hedgerow.tools/Punctual-Puffin/",
         "applicationCategory": "BusinessApplication",
         "operatingSystem": "Linux (Docker)",
@@ -107,7 +107,7 @@
             </div>
             <a class="live-pill" href="#status">
               <span class="dot is-live" aria-hidden="true"></span>
-              <span>In development — not released yet</span>
+              <span>Pre-release — the core works, not published yet</span>
               <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#chevron-right"></use></svg>
             </a>
             <h1 class="display" id="hero-title">Time tracking that starts<br class="br-wide" /> and stops itself.</h1>
@@ -134,11 +134,11 @@
             <div
               class="mock"
               role="img"
-              aria-label="Concept illustration of a week on an example timesheet. Monday: Office, 08:04 to 15:36 with a 30 minute break, 7 hours 2 minutes, entered automatically. Tuesday: Course, 09:00 to 15:00, 6 hours, entered by hand. Wednesday: Home working, 5 hours 30 minutes, tracked with the timer. Wednesday: Training, 17:10 to 18:00, 50 minutes, imported from a workout. Thursday: Office, 07:55 to 19:55, 12 hours, ended by the 12-hour limit and marked as needing a check. Friday: Vacation, 8 hours. The week adds up to 31 hours 22 minutes of work and 8 hours of vacation against a target of 40 hours, 38 minutes short. The data is made up."
+              aria-label="Illustration of a week on an example timesheet. Monday: Office, 08:04 to 15:36 with a 30 minute break, 7 hours 2 minutes, entered automatically. Tuesday: Course, 09:00 to 15:00, 6 hours, entered by hand. Wednesday: Home working, 5 hours 30 minutes, tracked with the timer. Wednesday: Training, 17:10 to 18:00, 50 minutes, imported from a workout. Thursday: Office, 07:55 to 19:55, 12 hours, ended by the 12-hour limit and marked as needing a look. Friday: Vacation, 8 hours. The week adds up to 31 hours 22 minutes of work and 8 hours of vacation against a target of 40 hours, 38 minutes short. The data is made up."
             >
               <div class="mock-bar">
                 <span class="mock-title">This week</span>
-                <span class="pill status-accent"><span class="dot"></span>Concept</span>
+                <span class="pill status-accent"><span class="dot"></span>Example</span>
               </div>
               <ul class="list">
                 <li>
@@ -177,7 +177,7 @@
                   <div class="list-row">
                     <span class="list-icon status-warning"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#alert"></use></svg></span>
                     <span class="list-main"><span class="list-title">Office</span><span class="list-sub">Thu · 07:55–19:55 · ended by the 12-hour limit</span></span>
-                    <span class="pill status-warning">Needs a check</span>
+                    <span class="pill status-warning">Needs a look</span>
                     <span class="when">12:00</span>
                   </div>
                 </li>
@@ -195,7 +195,7 @@
                 <span>Deviation −0:38</span>
               </div>
             </div>
-            <figcaption>Concept illustration with made-up data. Punctual Puffin has no interface to show yet; it will follow the family design system.</figcaption>
+            <figcaption>Illustration with made-up data, not a screenshot. The app itself uses the Hedgerow sidebar design.</figcaption>
           </figure>
         </div>
       </section>
@@ -206,9 +206,9 @@
           <header class="section-head center reveal">
             <h2 class="headline" id="features-title">A timesheet that fills itself in.</h2>
             <p class="sub">
-              Punctual Puffin is being built to do what a good time tracker does, with the place
-              you work built in rather than bolted on. These are the features planned for the
-              first version.
+              Punctual Puffin does what a good time tracker does, with the place you work built in
+              rather than bolted on. These parts work on the main branch today; what is still
+              coming is listed below.
             </p>
           </header>
 
@@ -216,12 +216,12 @@
             <li class="card feature reveal">
               <span class="list-icon status-accent"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#play"></use></svg></span>
               <h3>Timer and manual entries</h3>
-              <p>Start and stop a timer, or add an entry by hand. Edit or delete any entry and give it a description. See your time as a day or week list, in a calendar, or as a timesheet for a period.</p>
+              <p>Start and stop a timer, or add an entry by hand. Edit or delete any entry and give it a description. Pin your usual projects and one tap on the Today page starts the timer. See your time as a day list, a week list, or a timesheet for a period.</p>
             </li>
             <li class="card feature reveal d1">
               <span class="list-icon status-accent"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#folder"></use></svg></span>
-              <h3>Projects, clients and tags</h3>
-              <p>Sort time by project, client and tag. Every activity, such as a placement, a course or working from home, can be a project of its own, and the timesheet shows the hours for each one as well as the total.</p>
+              <h3>Projects</h3>
+              <p>Sort time by project. Every activity, such as a placement, a course or working from home, can be a project of its own, with a switch for whether it counts towards the weekly target. The timesheet shows the hours for each one as well as the total.</p>
             </li>
             <li class="card feature reveal d2">
               <span class="list-icon status-accent"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#pause"></use></svg></span>
@@ -231,34 +231,40 @@
             <li class="card feature reveal">
               <span class="list-icon status-accent"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#calendar"></use></svg></span>
               <h3>Holiday and sickness</h3>
-              <p>Register holiday or sickness for a whole day or a number of hours, with an optional note. A yearly holiday balance shows how many days you have used and how many are left.</p>
+              <p>Register holiday or sickness for a whole day or a number of hours, with an optional note. A yearly vacation balance shows how many days you have used and how many are left, and a built-in Norwegian public-holiday calendar is taken into account.</p>
             </li>
             <li class="card feature reveal d1">
               <span class="list-icon status-accent"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#chart-bar"></use></svg></span>
               <h3>Weekly target</h3>
-              <p>Give each person a target in hours per week, and choose which projects count towards it. Views and timesheets show the hours that count, absence, and how far you are from the target.</p>
+              <p>Give each person a target in hours per week, effective from a date so earlier weeks keep the target they had, and choose which projects count towards it. Views and timesheets show the hours that count, absence, and how far you are from the target.</p>
             </li>
             <li class="card feature reveal d2">
               <span class="list-icon status-accent"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#map-pin"></use></svg></span>
               <h3>Zones</h3>
-              <p>A zone belongs to one person and is linked to a project. Coming into the zone starts tracking, and leaving it stops. <a href="#location">See how it works.</a></p>
+              <p>A zone belongs to one person and is linked to a project. Coming into the zone starts tracking, and leaving it stops. Home Assistant tells Puffin through a webhook, with a ready-made recipe. <a href="#location">See how it works.</a></p>
             </li>
             <li class="card feature reveal">
               <span class="list-icon status-accent"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#pulse"></use></svg></span>
               <h3>Workouts</h3>
-              <p>Training can count towards the target as its own project. Workouts from a Garmin watch reach Punctual Puffin through Home Assistant, and only their start, length and type are sent. An iPhone Shortcut reading Apple Health is the planned fallback.</p>
+              <p>Training can count towards the target as its own project. Workouts from a Garmin watch reach Punctual Puffin through Home Assistant, and only their id, start, length, type and an optional name are sent. A “Log a workout” form adds one by hand.</p>
             </li>
             <li class="card feature reveal d1">
               <span class="list-icon status-accent"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#file"></use></svg></span>
-              <h3>Word, PDF and CSV timesheets</h3>
-              <p>One ready-to-review timesheet per person and period, as a Word document, with the same data as PDF and CSV. <a href="#timesheets">See what is in it.</a></p>
+              <h3>Word timesheet</h3>
+              <p>One ready-to-review timesheet per person and period, as a page in the app and as a Word document. <a href="#timesheets">See what is in it.</a></p>
             </li>
             <li class="card feature reveal d2">
-              <span class="list-icon status-accent"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#upload"></use></svg></span>
-              <h3>Import from solidtime</h3>
-              <p>Bring your existing data across from solidtime, including billable time, rates and tasks where you have them. The import can be run again without making duplicates, so you can use both side by side for a while.</p>
+              <span class="list-icon status-accent"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#alert"></use></svg></span>
+              <h3>Needs a look</h3>
+              <p>Anything the app closed or changed by itself, and any change someone else made to your time, is listed until you approve it or undo it. An administrator can see and correct everyone’s time, if the organisation allows it.</p>
             </li>
           </ul>
+
+          <p class="later reveal">
+            <strong>Coming before the first release:</strong> clients and tags, a calendar,
+            reports with PDF and CSV export, import from solidtime, and a privacy page with
+            deletion of a person’s data. None of these are in the app yet.
+          </p>
         </div>
       </section>
 
@@ -283,17 +289,17 @@
             <li class="step reveal d1">
               <div class="step-head"><span class="step-n" aria-hidden="true">2</span></div>
               <h3>A short wait</h3>
-              <p>Tracking starts once you have been inside for a few minutes, so driving past a zone doesn’t log anything. The planned default is 3 minutes, set per zone.</p>
+              <p>Tracking starts once you have been inside for a few minutes, so driving past a zone doesn’t log anything. The default is 3 minutes, and each zone can change it.</p>
             </li>
             <li class="step reveal d2">
               <div class="step-head"><span class="step-n" aria-hidden="true">3</span></div>
               <h3>You leave</h3>
-              <p>Tracking stops after you have been outside for a while, planned at 10 minutes, so a jumpy GPS doesn’t cut your day in two. The end time is when you <strong>left</strong>, not when the wait ended.</p>
+              <p>Tracking stops after you have been outside for a while, 10 minutes by default, so a jumpy GPS doesn’t cut your day in two. The end time is when you <strong>left</strong>, not when the wait ended.</p>
             </li>
             <li class="step reveal d3">
               <div class="step-head"><span class="step-n" aria-hidden="true">4</span></div>
               <h3>You check</h3>
-              <p>The entry is marked as automatic. If you step out and back in within the wait, it simply carries on as the same entry.</p>
+              <p>The entry is marked as automatic, and a forgotten stop after 12 hours (or at midnight, if the zone is set to) is marked as needing a look. If you step out and back in within the wait, it simply carries on as the same entry.</p>
             </li>
           </ol>
 
@@ -312,7 +318,7 @@
               <p>
                 <span class="callout-title">It never guesses in silence</span>
                 Everything is editable. Anything the app fixed by itself, such as a forgotten
-                stop after 12 hours or at midnight, is marked <strong>needs a check</strong>
+                stop after 12 hours, is marked <strong>needs a look</strong>
                 until you approve it.
               </p>
             </div>
@@ -332,19 +338,19 @@
                 see it happened.
               </p>
               <p>
-                Raw events are kept in a log for troubleshooting and corrections, and only for a
-                short time.
+                Raw events are kept in a log for troubleshooting and corrections. The nightly
+                clean-up that removes old ones is still to come.
               </p>
             </div>
             <div class="row-art reveal">
               <div
                 class="mock"
                 role="img"
-                aria-label="Concept illustration of a zone called Office, linked to the project Office. It starts tracking after 3 minutes inside and stops after 10 minutes outside. The last events were: entered at 08:01, which started an entry at 08:04, and left at 15:36, which ended the entry at 15:36 after the 10 minute wait. The data is made up."
+                aria-label="Illustration of a zone called Office, linked to the project Office. It starts tracking after 3 minutes inside and stops after 10 minutes outside. The last events were: entered at 08:01, which started an entry at 08:04, and left at 15:36, which ended the entry at 15:36 after the 10 minute wait. The data is made up."
               >
                 <div class="mock-bar">
                   <span class="mock-title">Zone · Office</span>
-                  <span class="pill status-accent"><span class="dot"></span>Concept</span>
+                  <span class="pill status-accent"><span class="dot"></span>Example</span>
                 </div>
                 <ul class="list">
                   <li>
@@ -396,20 +402,20 @@
               <p class="eyebrow">Timesheets</p>
               <h2 class="headline" id="timesheets-title">A draft you look over and hand in yourself.</h2>
               <p class="sub">
-                When a timesheet is needed, Punctual Puffin builds it from your entries. It never
+                When a timesheet is needed, Punctual Puffin builds it from your entries, as a page in the app and as a Word file. It never
                 sends anything to anyone: you read it, correct it and deliver it.
               </p>
               <ul class="ticks">
-                <li>One <strong>Word document</strong> per person and period, a week, a month or any dates you pick. The same data can be exported as PDF and CSV.</li>
-                <li>A table with <strong>date, project, from, to, break, hours and a note</strong>, then absence with hours and a note.</li>
-                <li><strong>Sums per day and per week</strong>, the weekly target and the deviation from it, and a total for the period split into work, holiday and sickness.</li>
+                <li>One <strong>Word document</strong> per person and period, a week, a month or any dates you pick. PDF and CSV export are coming.</li>
+                <li>A table per week with <strong>date, project, from, to, break, hours and a note</strong>, then absence with hours and a note.</li>
+                <li><strong>Sums per day and per week</strong>, the weekly target and the deviation from it, and a total for the period split into work, holiday and sickness, with the vacation balance.</li>
                 <li><strong>Hours per activity</strong> as well as the grand total.</li>
-                <li>A <strong>clear warning before export</strong> if any entry still needs a check.</li>
+                <li>A <strong>clear warning before export</strong> if any entry still needs a look.</li>
                 <li>A signature line is available, <strong>off by default</strong>.</li>
               </ul>
               <p class="split-note">
-                The Word timesheet is in Norwegian to begin with. The app itself will come in
-                English and Norwegian (Bokmål).
+                The Word timesheet is in Norwegian for now. The app itself comes in English and
+                Norwegian (Bokmål).
               </p>
             </header>
 
@@ -417,11 +423,11 @@
               <div
                 class="mock"
                 role="img"
-                aria-label="Concept illustration of a timesheet for an example week. Hours per activity: Office 14 hours 2 minutes, Course 12 hours, Home working 5 hours 30 minutes, Training 1 hour 50 minutes. Vacation: 8 hours. Total 41 hours 22 minutes against a target of 40 hours, 1 hour 22 minutes over. A warning says one entry still needs a check before the timesheet is exported. The data is made up."
+                aria-label="Illustration of a timesheet for an example week. Hours per activity: Office 14 hours 2 minutes, Course 12 hours, Home working 5 hours 30 minutes, Training 1 hour 50 minutes. Vacation: 8 hours. Total 41 hours 22 minutes against a target of 40 hours, 1 hour 22 minutes over. A warning says one entry still needs a look before the timesheet is exported. The data is made up."
               >
                 <div class="mock-bar">
                   <span class="mock-title">Timesheet · week 12</span>
-                  <span class="pill status-accent"><span class="dot"></span>Concept</span>
+                  <span class="pill status-accent"><span class="dot"></span>Example</span>
                 </div>
                 <ul class="list">
                   <li>
@@ -467,7 +473,7 @@
                 <div class="callout status-warning">
                   <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#alert"></use></svg>
                   <p>
-                    <span class="callout-title">1 entry needs a check</span>
+                    <span class="callout-title">1 entry needs a look</span>
                     Look it over before you export.
                   </p>
                 </div>
@@ -503,7 +509,7 @@
             <li class="card feature problem reveal d2">
               <span class="list-icon status-accent"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#pulse"></use></svg></span>
               <h3>Workouts without health data</h3>
-              <p>For a workout, only its id, name, type, start and length are sent. No map, no GPS track, no heart rate and no other health data.</p>
+              <p>For a workout, only its id, start, length, type and an optional name are stored. No map, no GPS track, no heart rate and no other health data.</p>
             </li>
           </ul>
 
@@ -511,7 +517,7 @@
             <li><strong>Self-hosted.</strong> Your hours live on your server, in a SQLite database you control. The server is open source under the GNU AGPL-3.0.</li>
             <li><strong>Passkeys</strong> for signing in, CSRF protection, rate limits on sign-in and the webhook, and webhook keys that are stored hashed.</li>
             <li><strong>Everyone sees their own hours.</strong> The person who runs the organisation can see everyone’s, which is a setting. A change made by someone else is shown clearly and has to be approved by the person it concerns.</li>
-            <li><strong>Deleting a person’s data</strong> is designed to be possible.</li>
+            <li><strong>Deleting a person’s data</strong> and the nightly clean-up of old raw events are coming with the privacy page. They are not in the app yet.</li>
           </ul>
         </div>
       </section>
@@ -522,9 +528,10 @@
           <header class="section-head reveal">
             <h2 class="headline" id="status-title">Where it stands.</h2>
             <p class="sub">
-              Punctual Puffin is in development and has not been released. There is nothing to
-              download or install yet, and no dates: each step is done when it works. The best way
-              to hear about progress is to follow the
+              Punctual Puffin is pre-release and has not been published. There is nothing to
+              download yet, and no dates: each step is done when it works. If you are curious you can
+              build it from the source, as the README describes. The best way to hear about progress
+              is to follow the
               <a href="https://github.com/Ferdinand99/Punctual-Puffin">repository on GitHub</a>.
             </p>
           </header>
@@ -538,12 +545,20 @@
                 <p>What the first version does, what it must never do, and how location events turn into time entries.</p>
               </div>
             </li>
+            <li class="milestone is-done reveal">
+              <span class="ms-marker" aria-hidden="true"><svg class="icon"><use href="assets/icons.svg#check"></use></svg></span>
+              <div class="ms-body">
+                <p class="ms-status"><span class="pill status-up"><span class="dot"></span>Done</span></p>
+                <h3>The core</h3>
+                <p>Timer, entries and breaks, projects, absence and the vacation balance, weekly targets, zones fed by Home Assistant, workouts from Garmin, the “needs a look” list with approval of changes by others, and the Word timesheet.</p>
+              </div>
+            </li>
             <li class="milestone is-now reveal">
               <span class="ms-marker" aria-hidden="true"><span class="dot is-live"></span></span>
               <div class="ms-body">
                 <p class="ms-status"><span class="pill status-accent"><span class="dot"></span>In development</span></p>
-                <h3>The first version</h3>
-                <p>Built in slices, starting with zones, Home Assistant events, entries with breaks, absence, the weekly target and the Word timesheet. After that come the calendar, reports, PDF, tags and the solidtime import.</p>
+                <h3>Finishing the first version</h3>
+                <p>Clients and tags, a calendar, reports with PDF and CSV, the solidtime import, a privacy page with deletion of a person’s data, and then the first release with a published Docker image.</p>
               </div>
             </li>
             <li class="milestone reveal">
@@ -557,8 +572,8 @@
           </ol>
 
           <p class="later reveal">
-            <strong>Not yet:</strong> no release, no Docker image, no demo. This page will say so
-            when that changes.
+            <strong>Not yet:</strong> no release, no published Docker image, no demo. This page will
+            say so when that changes.
           </p>
         </div>
       </section>
@@ -575,8 +590,8 @@
                 <summary>When can I use it?<svg class="icon" aria-hidden="true"><use href="assets/icons.svg#chevron-down"></use></svg></summary>
                 <div class="faq-body">
                   <p>
-                    Not yet. Punctual Puffin is in development and there is no release, no install
-                    and no date. Watch or star the
+                    Not as a finished product. The core works on the main branch and you can build it from
+                    source, but there is no release, no published image and no date. Watch or star the
                     <a href="https://github.com/Ferdinand99/Punctual-Puffin">repository</a> to hear
                     about it when there is.
                   </p>
@@ -624,7 +639,7 @@
                 <div class="faq-body">
                   <p>
                     Never automatically. It produces a document for you to look over, correct and
-                    deliver yourself. If an entry still needs a check, you get a clear warning
+                    deliver yourself. If an entry still needs a look, you get a clear warning
                     before you export.
                   </p>
                 </div>
@@ -637,7 +652,7 @@
                   <p>
                     You can edit or delete any entry. The waiting times before tracking starts and
                     stops are there to absorb a jumpy GPS, and anything the app had to fix by itself,
-                    like a forgotten stop, is marked as needing a check until you approve it.
+                    like a forgotten stop, is marked as needing a look until you approve it.
                   </p>
                 </div>
               </details>
@@ -647,7 +662,7 @@
                 <summary>Can I move over from solidtime?<svg class="icon" aria-hidden="true"><use href="assets/icons.svg#chevron-down"></use></svg></summary>
                 <div class="faq-body">
                   <p>
-                    That is planned for the first version. The import brings across what solidtime
+                    That is planned for the first version and is not built yet. The import is meant to bring across what solidtime
                     has, and it can be run again without creating duplicates, so you can keep using
                     solidtime next to Punctual Puffin for a while.
                   </p>
@@ -711,8 +726,8 @@
           a password manager.
         </p>
         <p>
-          Punctual Puffin is open source under the GNU AGPL-3.0 and is in development: not
-          released yet, and not affiliated with solidtime, Home Assistant or Garmin. This site
+          Punctual Puffin is open source under the GNU AGPL-3.0 and is pre-release: not
+          published yet, and not affiliated with solidtime, Home Assistant or Garmin. This site
           uses no cookies and no analytics.
         </p>
         <p class="sibling">

@@ -16,8 +16,14 @@
 //! approve it, or revert it ([`revert`]): back to that `before`, or deleted
 //! when the other person made it. Later changes by others while it is still
 //! marked keep that first `before`, so a revert undoes all of them. A revert
-//! never undoes the person's own edits: once the person has changed the
-//! item after the mark, it is refused ([`ReviewError::EditedSince`]).
+//! never undoes later changes: once the person has changed the item after
+//! the mark, it is refused ([`ReviewError::EditedSince`]), and so it is once
+//! the app has (closed it at its deadline, say: [`ReviewError::ChangedSince`]).
+//!
+//! The marking is done by the model (`entries`, `entries::breaks`,
+//! `absences`), so every path that changes a person's time marks it. A stay
+//! a zone made no entry of (other entries covered it, `zone_refusals`) is
+//! listed too, until the person has seen it.
 //! An earlier reason the app gave (say `auto_closed`) is kept in the flag
 //! and shown next to the change ([`ReviewItem::first_reason`]).
 //!
@@ -100,6 +106,9 @@ pub enum ReviewError {
     /// The person has changed it since the other person did: undoing would
     /// undo the person's own edits.
     EditedSince,
+    /// The app has changed it since the other person did (closed it at its
+    /// deadline, say): undoing would undo that too.
+    ChangedSince,
     Db(rusqlite::Error),
 }
 
@@ -123,6 +132,7 @@ impl std::fmt::Display for ReviewError {
             ReviewError::Conflict => f.write_str("the earlier state no longer fits"),
             ReviewError::NeedsTarget => f.write_str("a full day needs a weekly target"),
             ReviewError::EditedSince => f.write_str("the person has changed it since"),
+            ReviewError::ChangedSince => f.write_str("the app has changed it since"),
             ReviewError::Db(e) => write!(f, "database error: {e}"),
         }
     }
@@ -145,6 +155,27 @@ fn head(
     org_id: i64,
     subject: Subject,
 ) -> rusqlite::Result<Option<(i64, Status, Option<ReviewReason>)>> {
+    if let Subject::ZoneRefusal(id) = subject {
+        return conn
+            .query_row(
+                "SELECT r.user_id, r.seen_at IS NULL
+                   FROM zone_refusals r JOIN zones z ON z.id = r.zone_id
+                  WHERE r.id = ?1 AND z.org_id = ?2",
+                params![id, org_id],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?)),
+            )
+            .optional()
+            .map(|row| {
+                row.map(|(user, unseen)| {
+                    let status = if unseen {
+                        Status::NeedsReview
+                    } else {
+                        Status::Ok
+                    };
+                    (user, status, Some(ReviewReason::PossibleDuplicate))
+                })
+            });
+    }
     let Some(table) = table(subject) else {
         return Ok(None);
     };
@@ -181,8 +212,53 @@ pub fn state(conn: &Connection, org_id: i64, subject: Subject) -> rusqlite::Resu
         Subject::Absence(id) => {
             Ok(absences::get(conn, org_id, id)?.map(|a| absences::snapshot(&a)))
         }
+        Subject::ZoneRefusal(id) => Ok(refusal(conn, org_id, id)?.map(|r| {
+            serde_json::json!({
+                "zone_id": r.zone_id,
+                "zone_start": ts(r.start),
+                "seen_at": r.seen_at.map(ts),
+            })
+        })),
         _ => Ok(None),
     }
+}
+
+/// A stay a zone made no entry of: the person's other entries covered it.
+#[derive(Debug, Clone)]
+pub struct Refusal {
+    pub id: i64,
+    pub zone_id: i64,
+    pub zone_name: String,
+    /// The zone's project (its colour on the page).
+    pub project_id: Option<i64>,
+    /// When the stay began.
+    pub start: Timestamp,
+    /// When the person saw it on the review page (`None`: it needs a look).
+    pub seen_at: Option<Timestamp>,
+}
+
+/// Refusal `id`, if its zone is in `org_id`.
+pub fn refusal(conn: &Connection, org_id: i64, id: i64) -> rusqlite::Result<Option<Refusal>> {
+    conn.query_row(
+        "SELECT r.id, r.zone_id, z.name, z.project_id, r.zone_start_at, r.seen_at
+           FROM zone_refusals r JOIN zones z ON z.id = r.zone_id
+          WHERE r.id = ?1 AND z.org_id = ?2",
+        params![id, org_id],
+        |r| {
+            Ok(Refusal {
+                id: r.get(0)?,
+                zone_id: r.get(1)?,
+                zone_name: r.get(2)?,
+                project_id: r.get(3)?,
+                start: crate::db::parse_ts_at(&r.get::<_, String>(4)?, 4)?,
+                seen_at: r
+                    .get::<_, Option<String>>(5)?
+                    .map(|s| crate::db::parse_ts_at(&s, 5))
+                    .transpose()?,
+            })
+        },
+    )
+    .optional()
 }
 
 /// Whether `actor` is a person other than `person`.
@@ -297,25 +373,40 @@ fn last_flag(
         .find(|r| r.action == FLAG))
 }
 
-/// Whether `person` has changed `subject` after the audit row `since` (a
-/// `flag`): a change of the subject itself (an approval aside), or for an
-/// entry, of one of its breaks.
-fn edited_since(
+/// Why `subject` can no longer be undone to the audit row `since` (a
+/// `flag`): `person` has changed it after that row ([`ReviewError::EditedSince`]),
+/// or the app has ([`ReviewError::ChangedSince`]: closed it at its deadline,
+/// or a zone moved its end). A change of the subject itself counts (an
+/// approval aside), or for an entry, of one of its breaks. `None`: it can be
+/// undone.
+fn changed_since(
     conn: &Connection,
     subject: Subject,
     person: i64,
     since: i64,
-) -> rusqlite::Result<bool> {
-    conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM audit_log
-                         WHERE id > ?1 AND actor_user_id = ?2
-                           AND ((subject_kind = ?3 AND subject_id = ?4 AND action != 'approve')
-                             OR (?3 = 'entry' AND subject_kind = 'break'
-                                 AND (json_extract(before_json, '$.entry_id') = ?4
-                                   OR json_extract(after_json, '$.entry_id') = ?4))))",
-        params![since, person, subject.kind(), subject.id()],
-        |r| r.get(0),
-    )
+) -> rusqlite::Result<Option<ReviewError>> {
+    let by = |who: &str| -> rusqlite::Result<bool> {
+        conn.query_row(
+            &format!(
+                "SELECT EXISTS (SELECT 1 FROM audit_log
+                                 WHERE id > ?1 AND {who}
+                                   AND ((subject_kind = ?3 AND subject_id = ?4
+                                         AND action != 'approve')
+                                     OR (?3 = 'entry' AND subject_kind = 'break'
+                                         AND (json_extract(before_json, '$.entry_id') = ?4
+                                           OR json_extract(after_json, '$.entry_id') = ?4))))"
+            ),
+            params![since, person, subject.kind(), subject.id()],
+            |r| r.get(0),
+        )
+    };
+    if by("actor_user_id = ?2")? {
+        return Ok(Some(ReviewError::EditedSince));
+    }
+    if by("actor_user_id IS NULL AND ?2 IS NOT NULL")? {
+        return Ok(Some(ReviewError::ChangedSince));
+    }
+    Ok(None)
 }
 
 /// What needs a look in `user_id`'s time: entries by start, then absences by
@@ -346,6 +437,22 @@ pub fn pending(conn: &Connection, org_id: i64, user_id: i64) -> rusqlite::Result
             found.push((subject, reason.unwrap_or_default(), by));
         }
     }
+    // Stays a zone made no entry of, by when they began.
+    let mut stmt = conn.prepare(
+        "SELECT r.id FROM zone_refusals r JOIN zones z ON z.id = r.zone_id
+          WHERE z.org_id = ?1 AND r.user_id = ?2 AND r.seen_at IS NULL
+          ORDER BY r.zone_start_at, r.id",
+    )?;
+    let refused = stmt
+        .query_map(params![org_id, user_id], |r| r.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for id in refused {
+        found.push((
+            Subject::ZoneRefusal(id),
+            ReviewReason::PossibleDuplicate.as_str().to_string(),
+            None,
+        ));
+    }
     let mut items = Vec::with_capacity(found.len());
     for (subject, reason, updated_by) in found {
         let Some(reason) = ReviewReason::parse(&reason) else {
@@ -357,7 +464,7 @@ pub fn pending(conn: &Connection, org_id: i64, user_id: i64) -> rusqlite::Result
         };
         let (by, before, after, added_by_other, revertible) = match flag {
             Some(flag) => {
-                let revertible = !edited_since(conn, subject, user_id, flag.id)?;
+                let revertible = changed_since(conn, subject, user_id, flag.id)?.is_none();
                 (
                     flag.actor_user_id,
                     flag.before.clone(),
@@ -401,18 +508,26 @@ fn set_ok(
     org_id: i64,
     subject: Subject,
 ) -> rusqlite::Result<()> {
-    let Some(table) = table(subject) else {
-        return Ok(());
-    };
     let before = state(conn, org_id, subject)?;
-    conn.execute(
-        &format!(
-            "UPDATE {table} SET status = 'ok', review_reason = NULL, updated_by = ?3,
-                    updated_at = ?4
-              WHERE id = ?1 AND org_id = ?2"
-        ),
-        params![subject.id(), org_id, person, ts(now)],
-    )?;
+    match (subject, table(subject)) {
+        (Subject::ZoneRefusal(id), _) => {
+            conn.execute(
+                "UPDATE zone_refusals SET seen_at = ?2 WHERE id = ?1",
+                params![id, ts(now)],
+            )?;
+        }
+        (_, Some(table)) => {
+            conn.execute(
+                &format!(
+                    "UPDATE {table} SET status = 'ok', review_reason = NULL, updated_by = ?3,
+                            updated_at = ?4
+                      WHERE id = ?1 AND org_id = ?2"
+                ),
+                params![subject.id(), org_id, person, ts(now)],
+            )?;
+        }
+        _ => return Ok(()),
+    }
     let after = state(conn, org_id, subject)?;
     record_at(
         conn,
@@ -490,6 +605,15 @@ pub fn approve_week(
         )? {
             subjects.push(Subject::Absence(id?));
         }
+        let mut stmt = conn.prepare(
+            "SELECT r.id FROM zone_refusals r JOIN zones z ON z.id = r.zone_id
+              WHERE z.org_id = ?1 AND r.user_id = ?2 AND r.seen_at IS NULL
+                AND r.zone_start_at >= ?3 AND r.zone_start_at < ?4
+              ORDER BY r.zone_start_at, r.id",
+        )?;
+        for id in stmt.query_map(params![org.id, user_id, ts(from), ts(to)], |r| r.get(0))? {
+            subjects.push(Subject::ZoneRefusal(id?));
+        }
         for subject in &subjects {
             set_ok(conn, now, user_id, org.id, *subject)?;
         }
@@ -518,8 +642,8 @@ pub fn revert(
             return Err(ReviewError::NotRevertible);
         }
         let flag = last_flag(conn, subject)?.ok_or(ReviewError::NotRevertible)?;
-        if edited_since(conn, subject, person, flag.id)? {
-            return Err(ReviewError::EditedSince);
+        if let Some(why) = changed_since(conn, subject, person, flag.id)? {
+            return Err(why);
         }
         let current = state(conn, org.id, subject)?;
         match (&flag.before, subject) {
@@ -696,15 +820,21 @@ async fn count(State(core): State<Core>, user: CurrentUser) -> ApiResult<Respons
 
 /// One item on the page.
 pub struct ReviewRow {
-    /// `entry` or `absence` (the form's `kind`).
+    /// `entry`, `absence` or `refusal` (the form's `kind`).
     pub kind: &'static str,
     pub id: i64,
     pub href: String,
     pub title: String,
     pub color: String,
+    /// The tile's icon: `clock` (entry), `sun` (holiday), `heart` (sickness)
+    /// or `signal` (a refused zone stay).
+    pub icon: &'static str,
+    /// A line that explains the item; empty for most.
+    pub note: String,
     /// The day and times, or the day of an absence.
     pub when: String,
-    /// Net hours of an entry, the length of an absence.
+    /// Net hours of an entry, the length of an absence; empty for a refused
+    /// zone stay.
     pub hours: String,
     pub reason: String,
     /// The reason it needed a look for before another person's change;
@@ -739,6 +869,8 @@ struct ReviewPage {
     /// The person themself, who may approve (a viewer too: it is their
     /// decision about their own time).
     can_act: bool,
+    /// The user may change time (not a viewer): the "Fix" link.
+    can_edit: bool,
     count: usize,
 }
 
@@ -828,6 +960,7 @@ struct Loaded {
     entries: HashMap<i64, entries::Entry>,
     nets: HashMap<i64, i64>,
     absences: HashMap<i64, absences::Absence>,
+    refusals: HashMap<i64, Refusal>,
     names: HashMap<i64, String>,
     colors: HashMap<i64, String>,
 }
@@ -853,6 +986,7 @@ async fn page(
             let mut entries = HashMap::new();
             let mut nets = HashMap::new();
             let mut absences_by_id = HashMap::new();
+            let mut refusals = HashMap::new();
             for item in &items {
                 match item.subject {
                     Subject::Entry(id) => {
@@ -867,6 +1001,11 @@ async fn page(
                             absences_by_id.insert(id, a);
                         }
                     }
+                    Subject::ZoneRefusal(id) => {
+                        if let Some(r) = refusal(c, org2.id, id)? {
+                            refusals.insert(id, r);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -879,6 +1018,7 @@ async fn page(
                 entries,
                 nets,
                 absences: absences_by_id,
+                refusals,
                 names,
                 colors,
             }))
@@ -886,6 +1026,11 @@ async fn page(
         .await?
         .ok_or(ApiError::NotFound)?;
     let can_act = !loaded.shown.is_other();
+    let user_q = if loaded.shown.is_other() {
+        format!("&user={}", loaded.shown.user_id)
+    } else {
+        String::new()
+    };
     let mut by_week: Vec<(IsoWeek, civil::Date, ReviewRow)> = Vec::new();
     for item in &loaded.items {
         let changed_by = item.changed_by.clone().unwrap_or_default();
@@ -917,6 +1062,8 @@ async fn page(
                             .project_id
                             .and_then(|p| loaded.colors.get(&p).cloned())
                             .unwrap_or_default(),
+                        icon: "clock",
+                        note: String::new(),
                         when: format!(
                             "{} {}\u{2013}{end}",
                             i18n::fmt_weekday_day_month_in(i18n::current(), day),
@@ -948,6 +1095,8 @@ async fn page(
                         href: row.href,
                         title: row.kind,
                         color: if row.holiday { "teal" } else { "violet" }.to_string(),
+                        icon: if row.holiday { "sun" } else { "heart" },
+                        note: String::new(),
                         when: row.day,
                         hours: row.length,
                         reason: reason_label(item.reason).to_string(),
@@ -956,6 +1105,42 @@ async fn page(
                         before: before.map(describe_absence).unwrap_or_default(),
                         added_by_other,
                         can_revert: item.revertible,
+                        label: String::new(),
+                    },
+                )
+            }
+            Subject::ZoneRefusal(id) => {
+                let Some(r) = loaded.refusals.get(&id) else {
+                    continue;
+                };
+                let day = period::local_date(r.start, &tz);
+                (
+                    day,
+                    ReviewRow {
+                        kind: "refusal",
+                        id,
+                        href: format!("/entries?week={}{user_q}", period::iso_week(day)),
+                        title: r.zone_name.clone(),
+                        color: r
+                            .project_id
+                            .and_then(|p| loaded.colors.get(&p).cloned())
+                            .unwrap_or_default(),
+                        icon: "signal",
+                        note: i18n::t("review.refused_note").to_string(),
+                        when: i18n::tf(
+                            "review.refused_when",
+                            &[
+                                ("day", &i18n::fmt_weekday_day_month_in(i18n::current(), day)),
+                                ("time", &period::fmt_hm(r.start, &tz)),
+                            ],
+                        ),
+                        hours: String::new(),
+                        reason: i18n::t("review.reason_zone_refused").to_string(),
+                        first_reason: String::new(),
+                        changed_by,
+                        before: String::new(),
+                        added_by_other,
+                        can_revert: false,
                         label: String::new(),
                     },
                 )
@@ -1003,6 +1188,7 @@ async fn page(
             other_name: loaded.shown.other_name.clone(),
             picker: loaded.shown.picker,
             can_act,
+            can_edit: user.can_edit(),
             count,
         }),
     ))
@@ -1014,6 +1200,7 @@ fn subject_of(body: &[u8]) -> Option<Subject> {
     match form_value(body, "kind")?.trim() {
         "entry" => Some(Subject::Entry(id)),
         "absence" => Some(Subject::Absence(id)),
+        "refusal" => Some(Subject::ZoneRefusal(id)),
         _ => None,
     }
 }
@@ -1043,7 +1230,7 @@ async fn checked_subject(
 
 /// The page error of a refusal; `Ok` with a message key for what the person
 /// can read on the page.
-fn refusal(e: ReviewError) -> Result<&'static str, ApiError> {
+fn refused(e: ReviewError) -> Result<&'static str, ApiError> {
     match e {
         ReviewError::NotFound => Err(ApiError::NotFound),
         ReviewError::Forbidden => Err(ApiError::Forbidden),
@@ -1051,6 +1238,7 @@ fn refusal(e: ReviewError) -> Result<&'static str, ApiError> {
         ReviewError::Conflict => Ok("review.err_conflict"),
         ReviewError::NeedsTarget => Ok("review.err_needs_target"),
         ReviewError::EditedSince => Ok("review.err_edited_since"),
+        ReviewError::ChangedSince => Ok("review.err_changed_since"),
         ReviewError::Db(e) => Err(ApiError::internal(e)),
     }
 }
@@ -1075,7 +1263,7 @@ async fn approve_one(
         .await?;
     match done {
         Ok(()) => Ok(back(jar, "success", i18n::t("review.approved").to_string())),
-        Err(e) => Ok(back(jar, "error", i18n::t(refusal(e)?).to_string())),
+        Err(e) => Ok(back(jar, "error", i18n::t(refused(e)?).to_string())),
     }
 }
 
@@ -1095,7 +1283,7 @@ async fn revert_one(
         .await?;
     match done {
         Ok(()) => Ok(back(jar, "success", i18n::t("review.reverted").to_string())),
-        Err(e) => Ok(back(jar, "error", i18n::t(refusal(e)?).to_string())),
+        Err(e) => Ok(back(jar, "error", i18n::t(refused(e)?).to_string())),
     }
 }
 
@@ -1121,6 +1309,6 @@ async fn approve_whole_week(
             "success",
             i18n::tf("review.approved_week", &[("count", &n.to_string())]),
         )),
-        Err(e) => Ok(back(jar, "error", i18n::t(refusal(e)?).to_string())),
+        Err(e) => Ok(back(jar, "error", i18n::t(refused(e)?).to_string())),
     }
 }

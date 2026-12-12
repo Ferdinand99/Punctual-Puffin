@@ -45,6 +45,7 @@ use crate::org::{self, ORG_ID, Org};
 use crate::period::{self, HolidayCalendar, IsoWeek, TargetPlan};
 use crate::review;
 use crate::summary::{self, AbsenceKind, AbsenceLine, Totals};
+use crate::tags;
 
 /// Slots in a day: 15 minutes each, counted from local midnight.
 pub const DAY_SLOTS: u16 = 96;
@@ -618,6 +619,11 @@ impl View<'_> {
         let days = week.days();
         let (monday, sunday) = (days[0], days[6]);
         let (views, absent, target) = self.load(monday, sunday).await?;
+        let ids: Vec<i64> = views.iter().map(|v| v.entry.id).collect();
+        let tag_map = self
+            .core
+            .with_conn(move |c| tags::for_entries(c, ids))
+            .await?;
         let cal = self.org.holiday_calendar;
         let can_edit = self.user.can_edit();
         let blocks = week_blocks(&views, week, &self.tz, self.now);
@@ -635,7 +641,7 @@ impl View<'_> {
         for v in &views {
             rows.entry(period::local_date(v.entry.start, &self.tz))
                 .or_default()
-                .push(row_of(v, &self.tz));
+                .push(row_of(v, &self.tz, &tag_map));
         }
         let mut columns = Vec::new();
         let mut list = Vec::new();
