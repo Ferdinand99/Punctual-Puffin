@@ -9,11 +9,15 @@
 
 <div class="pf-bar">
   <nav class="pf-pills" aria-label="{{ tr("entries.week_nav") }}">
+    {%- if !prev_href.is_empty() %}
     <a class="btn btn-secondary btn-sm" href="{{ prev_href }}">{{ m::icon("chevron-left") }}<span>{{ tr("calendar.prev") }}</span></a>
+    {%- endif %}
     {%- if !is_current %}
     <a class="btn btn-secondary btn-sm" href="{{ today_href }}"><span>{{ tr("calendar.this_week") }}</span></a>
     {%- endif %}
+    {%- if !next_href.is_empty() %}
     <a class="btn btn-secondary btn-sm" href="{{ next_href }}"><span>{{ tr("calendar.next") }}</span>{{ m::icon("chevron-right") }}</a>
+    {%- endif %}
   </nav>
   <nav class="pf-pills" aria-label="{{ tr("calendar.view") }}">
     <a class="chip pf-chip-on" href="{{ week_href }}" aria-current="page">{{ tr("calendar.view_week") }}</a>
@@ -34,6 +38,7 @@
   <div class="pf-listcard-head pf-strip">
     <span class="pf-strip-title">{{ tr("entries.week_total") }}</span>
     {% include "partials/week_strip.html" %}
+    {%- if !running.is_empty() %}<span class="num cal-running">{{ running }}</span>{% endif %}
   </div>
 
   {#- The grid (desktop and tablet). Blocks are placed by custom properties in
@@ -45,7 +50,7 @@
       {%- for col in columns %}
       <div class="cal-dayhead{% if col.today %} is-today{% endif %}{% if col.holiday %} is-holiday{% endif %}">
         <div class="cal-daytitle">
-          <time datetime="{{ col.date }}"><span class="cal-weekday">{{ col.weekday }}</span> <span class="cal-daynum">{{ col.day_number }}</span></time>
+          <time id="cal-h-{{ col.date }}" datetime="{{ col.date }}"><span class="cal-weekday">{{ col.weekday }}</span> <span class="cal-daynum">{{ col.day_number }}</span></time>
           {%- if col.holiday %}<span class="badge">{{ tr("entries.holiday") }}</span>{% endif %}
           {%- if !col.add_href.is_empty() %}
           <a class="btn btn-plain btn-sm btn-icon cal-add" href="{{ col.add_href }}" aria-label="{{ col.add_label }}">{{ m::icon("plus") }}</a>
@@ -67,7 +72,7 @@
         {%- endfor %}
       </div>
       {%- for col in columns %}
-      <div class="cal-col{% if col.today %} is-today{% endif %}{% if col.holiday %} is-holiday{% endif %}" data-day="{{ col.date }}">
+      <div class="cal-col{% if col.today %} is-today{% endif %}{% if col.holiday %} is-holiday{% endif %}" data-day="{{ col.date }}" role="group" aria-labelledby="cal-h-{{ col.date }}">
         {%- if !col.slots.is_empty() %}
         <div class="cal-slots" aria-hidden="true">
           {%- for href in col.slots %}
@@ -76,7 +81,7 @@
         </div>
         {%- endif %}
         {%- for b in col.blocks %}
-        <a class="cal-block{% if b.color.is_empty() %} cal-block-none{% else %} pf-dot-{{ b.color }}{% endif %}{% if b.review %} is-review{% endif %}{% if b.running %} is-running{% endif %}{% if b.clipped %} is-clipped{% endif %}" href="{{ b.href }}" data-entry="{{ b.id }}"{% if b.review %} data-review data-reason="{{ b.reason_key }}"{% endif %} style="--start: {{ b.start }}; --end: {{ b.end }}; --lane: {{ b.lane }}; --lanes: {{ b.lanes }}">
+        <a class="cal-block{% if b.color.is_empty() %} cal-block-none{% else %} pf-dot-{{ b.color }}{% endif %}{% if b.review %} is-review{% endif %}{% if b.running %} is-running{% endif %}{% if b.clipped %} is-clipped{% endif %}" href="{{ b.href }}" aria-label="{{ b.title }}" title="{{ b.title }}" data-entry="{{ b.id }}"{% if b.review %} data-review data-reason="{{ b.reason_key }}"{% endif %} style="--start: {{ b.start }}; --end: {{ b.end }}; --lane: {{ b.lane }}; --lanes: {{ b.lanes }}">
           <span class="cal-block-title">
             {%- if b.label.is_empty() %}{{ tr("entries.no_project") }}{% else %}{{ b.label }}{% endif %}
             {%- if b.review %}<span class="cal-flag" title="{{ b.marker }}"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#alert-circle"></use></svg><span class="vh">{{ b.marker }}</span></span>{% endif %}

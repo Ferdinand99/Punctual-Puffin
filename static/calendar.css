@@ -165,6 +165,9 @@
   line-height: 1.25;
   text-decoration: none;
 }
+.cal-block-none {
+  --pf-dot: var(--pal-gray);
+}
 .cal-block:focus-visible {
   outline: 2px solid var(--brand);
   outline-offset: 1px;
@@ -184,8 +187,11 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+/* The times: the text colour at 78 %, not --muted. --muted fails 4.5:1 on the
+   darker project tints; this stays above it on every palette tint in both
+   schemes (tests/calendar.rs checks the tokens). */
 .cal-block-times {
-  color: var(--muted);
+  color: color-mix(in srgb, var(--text) 78%, transparent);
   font-size: 0.6875rem;
   white-space: nowrap;
 }
@@ -305,6 +311,14 @@
 }
 .cal-cell.is-holiday .cal-cell-num {
   color: var(--accent-text);
+}
+.cal-running {
+  color: var(--muted);
+  font-weight: 500;
+}
+.cal-cell-running {
+  color: var(--muted);
+  font-size: 0.6875rem;
 }
 .cal-cell-hours {
   font-size: 0.9375rem;

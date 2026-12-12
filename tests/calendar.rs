@@ -142,7 +142,7 @@ fn block_on_the_autumn_dst_day_uses_local_slots() {
     // The very late hours of a 25-hour day: 23:00 to midnight is 92..96.
     let late = view(3, ("2026-10-25", "23:00"), Some(("2026-10-26", "00:00")));
     let b = one(blocks(&[late], week_of(date(2026, 10, 25))));
-    assert_eq!((b.start_slot, b.end_slot, b.clipped), (92, 96, false));
+    assert_eq!((b.start_slot, b.end_slot, b.clipped), (92, 96, true));
 }
 
 #[test]
@@ -152,10 +152,12 @@ fn overnight_entry_clipped() {
     let b = one(blocks(&[v], week_of(date(2026, 12, 8))));
     assert_eq!((b.day, b.start_slot, b.end_slot), (1, 88, 96));
     assert!(b.clipped);
-    // Ending exactly at midnight is not "over" midnight.
+    // Ending exactly at midnight is on the next day too: the same arrow as
+    // the "(+1)" in its times.
     let v = view(2, ("2026-12-08", "22:00"), Some(("2026-12-09", "00:00")));
     let b = one(blocks(&[v], week_of(date(2026, 12, 8))));
-    assert_eq!((b.end_slot, b.clipped), (96, false));
+    assert_eq!((b.end_slot, b.clipped), (96, true));
+    assert!(b.times.ends_with("(+1)"), "{}", b.times);
 }
 
 #[test]
@@ -530,13 +532,20 @@ async fn needs_review_and_edited_by_other_show_a_marker() {
     ))
     .await;
     let page = web.get("/calendar?week=2026-W50").await;
+    for (id, reason) in [(auto, "auto_closed"), (edited, "edited_by_other")] {
+        assert!(
+            page.body.contains(&format!(
+                "data-entry=\"{id}\" data-review data-reason=\"{reason}\""
+            )),
+            "{id} {reason}: {}",
+            page.body
+        );
+    }
     assert!(
-        page.body.matches("data-review").count() >= 2,
+        page.body.contains("Changed by someone else"),
         "{}",
         page.body
     );
-    assert!(page.body.contains("data-reason=\"edited_by_other\""));
-    assert!(page.body.contains("data-reason=\"auto_closed\""));
 }
 
 #[tokio::test]
@@ -680,4 +689,441 @@ async fn dst_week_pages_render() {
         "{}",
         page.body
     );
+}
+
+// ---------------------------------------------------------------------------
+// Fix round 1: lanes on exact seconds, labels, contrast, running entries,
+// navigation limits and the gaps of the first round
+// ---------------------------------------------------------------------------
+
+#[test]
+fn back_to_back_entries_that_are_not_on_the_quarter_hour_share_a_lane() {
+    // A timer stopped and the next one started: 08:10-08:40, 08:40-09:10 and
+    // 09:10-10:00 never overlap in time, though their slots touch.
+    let a = view(1, ("2026-12-07", "08:10"), Some(("2026-12-07", "08:40")));
+    let b = view(2, ("2026-12-07", "08:40"), Some(("2026-12-07", "09:10")));
+    let c = view(3, ("2026-12-07", "09:10"), Some(("2026-12-07", "10:00")));
+    let out = blocks(&[a, b, c], week_of(date(2026, 12, 7)));
+    assert_eq!(out.len(), 3);
+    for block in &out {
+        assert_eq!((block.lane, block.lanes), (0, 1), "{block:?}");
+    }
+    // A real overlap of one minute still puts them side by side.
+    let a = view(1, ("2026-12-07", "08:00"), Some(("2026-12-07", "09:00")));
+    let b = view(2, ("2026-12-07", "08:59"), Some(("2026-12-07", "10:00")));
+    let out = blocks(&[a, b], week_of(date(2026, 12, 7)));
+    assert_eq!((out[0].lane, out[0].lanes), (0, 2));
+    assert_eq!((out[1].lane, out[1].lanes), (1, 2));
+}
+
+/// A page's blocks, columns and the day headers they point at.
+#[tokio::test]
+async fn each_day_column_is_a_labelled_group_and_each_block_has_a_name() {
+    let app = app().await;
+    let mut web = Web::new(&app, "alice", "editor").await;
+    let alice = uid(&app, "alice").await;
+    let praksis = project(&app, "Praksis").await;
+    let id = work(&app, alice, Some(praksis), "2026-12-09", "08:00", "09:30").await;
+    let page = web.get("/calendar?week=2026-W50").await;
+    let body = &page.body;
+    assert_eq!(body.matches("class=\"cal-col").count(), 7);
+    for d in 7..=13 {
+        let day = format!("2026-12-{d:02}");
+        assert!(
+            body.contains(&format!(
+                "data-day=\"{day}\" role=\"group\" aria-labelledby=\"cal-h-{day}\""
+            )),
+            "{day}: {body}"
+        );
+        assert!(body.contains(&format!("id=\"cal-h-{day}\"")), "{day}");
+    }
+    // The block's name has the project, the times and the description; the
+    // tooltip says the same.
+    let at = body.find(&format!("data-entry=\"{id}\"")).unwrap();
+    let tag = &body[body[..at].rfind("<a ").unwrap()..at];
+    assert!(
+        tag.contains("aria-label=\"Praksis, 08:00\u{2013}09:30, Skrivebordet\""),
+        "{tag}"
+    );
+    assert!(
+        tag.contains("title=\"Praksis, 08:00\u{2013}09:30, Skrivebordet\""),
+        "{tag}"
+    );
+}
+
+// -- Contrast ---------------------------------------------------------------
+
+fn hex(s: &str) -> [f64; 3] {
+    let s = s.trim().trim_start_matches('#');
+    let n = |i: usize| f64::from(u8::from_str_radix(&s[i..i + 2], 16).unwrap());
+    [n(0), n(2), n(4)]
+}
+
+fn luminance(c: [f64; 3]) -> f64 {
+    let lin = |v: f64| {
+        let v = v / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2])
+}
+
+fn contrast(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let (la, lb) = (luminance(a), luminance(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+/// `color-mix(in srgb, top share%, bottom)`.
+fn mix(top: [f64; 3], share: f64, bottom: [f64; 3]) -> [f64; 3] {
+    [0, 1, 2].map(|i| top[i] * share + bottom[i] * (1.0 - share))
+}
+
+/// The two values of `--name: light-dark(#a, #b);` in the stylesheet.
+fn token(css: &str, name: &str) -> ([f64; 3], [f64; 3]) {
+    let key = format!("{name}: light-dark(");
+    let at = css.find(&key).unwrap_or_else(|| panic!("no {name}")) + key.len();
+    let end = css[at..].find(')').unwrap() + at;
+    let (light, dark) = css[at..end].split_once(',').unwrap();
+    (hex(light), hex(dark))
+}
+
+#[tokio::test]
+async fn block_times_have_4_5_to_1_contrast_on_every_project_tint() {
+    // The times line is the text colour at 78 % over the block's tint (22 % of
+    // the project colour over the card; 32 % under the pointer). Computed from
+    // the design system's own tokens, in both schemes.
+    let app = app().await;
+    let css = app
+        .send(
+            axum::http::Request::get("/static/style.css")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .body;
+    let (text_l, text_d) = token(&css, "--text");
+    let (card_l, card_d) = token(&css, "--card");
+    let palette = [
+        "gray", "red", "orange", "yellow", "green", "teal", "blue", "indigo", "pink",
+    ];
+    let mut worst = f64::MAX;
+    for name in palette {
+        let (pal_l, pal_d) = token(&css, &format!("--pal-{name}"));
+        for (text, card, pal, scheme) in [
+            (text_l, card_l, pal_l, "light"),
+            (text_d, card_d, pal_d, "dark"),
+        ] {
+            for share in [0.22, 0.32] {
+                let tint = mix(pal, share, card);
+                let times = mix(text, 0.78, tint);
+                let ratio = contrast(times, tint);
+                worst = worst.min(ratio);
+                assert!(ratio >= 4.5, "{name} {scheme} at {share}: {ratio:.2}");
+                // The title is the full text colour.
+                assert!(contrast(text, tint) >= 4.5, "{name} {scheme} title");
+            }
+        }
+    }
+    assert!(worst >= 4.5);
+    // And the stylesheet really uses that rule for the times.
+    let own = app
+        .send(
+            axum::http::Request::get("/static/calendar.css")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .body;
+    let rule = own.split(".cal-block-times {").nth(1).unwrap();
+    assert!(
+        rule.contains("color: color-mix(in srgb, var(--text) 78%, transparent)"),
+        "{rule}"
+    );
+}
+
+// -- Running entries ---------------------------------------------------------
+
+async fn running(app: &App, user: i64, day: &str, from: &str) -> i64 {
+    let tz = oslo();
+    let input = EntryInput {
+        project_id: None,
+        description: String::new(),
+        start: period::parse_local(day, from, &tz).unwrap(),
+        end: None,
+        tag_ids: Vec::new(),
+    };
+    db(app, move |c| {
+        Ok(entries::insert(c, t0(), Actor::System, ORG_ID, user, &input, Source::Timer).unwrap())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn running_entry_is_shown_apart_and_not_in_the_sums() {
+    // Now is Friday 10:00; the timer started 08:00, so it has 2 h so far.
+    let app = app().await;
+    let mut web = Web::new(&app, "alice", "editor").await;
+    let alice = uid(&app, "alice").await;
+    work(&app, alice, None, "2026-12-10", "08:00", "12:00").await;
+    let id = running(&app, alice, "2026-12-11", "08:00").await;
+
+    let week = web.get("/calendar?week=2026-W50").await;
+    assert!(week.body.contains(&format!("data-entry=\"{id}\"")));
+    assert!(week.body.contains("is-running"), "{}", week.body);
+    // The sums are the finished 4 h; the running 2 h come next to them.
+    assert!(week.body.contains("4,00 h logged"), "{}", week.body);
+    assert!(week.body.contains("+ 2,00 h running"), "{}", week.body);
+    let month = web.get("/calendar?month=2026-12").await;
+    assert!(month.body.contains("4,00 h logged"), "{}", month.body);
+    assert!(month.body.contains("+ 2,00 h running"));
+    assert!(month.body.contains("cal-cell-running"));
+    // The month's day cell shows 4,00 for Thursday and "+2,00" for Friday.
+    assert!(month.body.contains(">+2,00<"), "{}", month.body);
+
+    // Model: the day has no work yet, and the running time apart.
+    let (views, _) = loaded(&app, alice, date(2026, 12, 11), date(2026, 12, 11)).await;
+    let days = calendar::month_days(
+        &views,
+        &[],
+        date(2026, 12, 11),
+        date(2026, 12, 11),
+        &oslo(),
+        HolidayCalendar::Norway,
+    );
+    assert_eq!((days[0].work_s, days[0].running_s), (0, 2 * 3600));
+    // Without a running entry there is no such line.
+    app.exec("DELETE FROM time_entries WHERE end_at IS NULL".into())
+        .await;
+    let week = web.get("/calendar?week=2026-W50").await;
+    assert!(!week.body.contains("running</span>"), "{}", week.body);
+    assert!(!week.body.contains("cal-running"));
+}
+
+async fn loaded(app: &App, user: i64, from: Date, to: Date) -> (Vec<EntryView>, Vec<Absence>) {
+    db(app, move |c| {
+        let tz = oslo();
+        let (start, _) = period::day_bounds(from, &tz);
+        let (_, end) = period::day_bounds(to, &tz);
+        let views = entries::list_range(c, ORG_ID, user, start, end, t0())?;
+        let absent = absences::list_range(c, ORG_ID, user, from, to)?;
+        Ok((views, absent))
+    })
+    .await
+}
+
+#[tokio::test]
+async fn month_strip_equals_summary_load_range() {
+    let app = app().await;
+    let mut web = Web::new(&app, "alice", "editor").await;
+    let alice = uid(&app, "alice").await;
+    let praksis = project(&app, "Praksis").await;
+    // Across both ends of the month, and a running entry (not counted).
+    work(&app, alice, Some(praksis), "2026-11-30", "22:00", "02:00").await;
+    work(&app, alice, Some(praksis), "2026-12-01", "08:00", "11:30").await;
+    work(&app, alice, None, "2026-12-08", "09:00", "17:45").await;
+    work(&app, alice, Some(praksis), "2026-12-31", "22:00", "03:00").await;
+    work(&app, alice, Some(praksis), "2027-01-01", "08:00", "10:00").await;
+    full_day(&app, alice, date(2026, 12, 9), AbsenceKind::Sickness).await;
+    running(&app, alice, "2026-12-11", "08:00").await;
+
+    for (month, from, to) in [
+        ("2026-12", date(2026, 12, 1), date(2026, 12, 31)),
+        ("2026-11", date(2026, 11, 1), date(2026, 11, 30)),
+        ("2027-01", date(2027, 1, 1), date(2027, 1, 31)),
+    ] {
+        let t = db(&app, move |c| {
+            let o = org::org(c)?;
+            punctual_puffin::summary::load_range(c, &o, alice, from, to)
+        })
+        .await;
+        let logged = period::fmt_hours(t.counted_s + t.other_s + t.holiday_s + t.sickness_s);
+        let page = web.get(&format!("/calendar?month={month}")).await;
+        assert!(
+            page.body.contains(&format!("{logged} h logged")),
+            "{month}: want {logged} in {}",
+            page.body
+        );
+    }
+}
+
+// -- Navigation --------------------------------------------------------------
+
+fn nav_links(body: &str) -> Vec<String> {
+    body.split("href=\"/calendar?")
+        .skip(1)
+        .map(|rest| rest.split('"').next().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn week_navigation_follows_the_iso_year() {
+    let app = app().await;
+    let mut web = Web::new(&app, "alice", "editor").await;
+    for (week, prev, next) in [
+        ("2026-W53", "week=2026-W52", "week=2027-W01"),
+        ("2027-W01", "week=2026-W53", "week=2027-W02"),
+        ("2025-W01", "week=2024-W52", "week=2025-W02"),
+    ] {
+        let page = web.get(&format!("/calendar?week={week}")).await;
+        assert_eq!(page.status, StatusCode::OK, "{week}");
+        let links = nav_links(&page.body);
+        assert!(
+            links.iter().any(|l| l == prev),
+            "{week} prev {prev} in {links:?}"
+        );
+        assert!(
+            links.iter().any(|l| l == next),
+            "{week} next {next} in {links:?}"
+        );
+    }
+    // A week that does not exist (2025 has 52) shows this week.
+    let page = web.get("/calendar?week=2025-W53").await;
+    assert!(page.body.contains("Week 50, 2026"));
+    // Week 1 of 2027 starts on Monday 4 January; the month toggle goes to
+    // January, and a December month row for week 53 links to 2026-W53.
+    let jan = web.get("/calendar?month=2027-01").await;
+    let links = nav_links(&jan.body);
+    assert!(links.iter().any(|l| l == "week=2026-W53"), "{links:?}");
+    assert!(links.iter().any(|l| l == "week=2027-W01"), "{links:?}");
+    assert!(links.iter().any(|l| l == "month=2026-12"), "{links:?}");
+}
+
+#[tokio::test]
+async fn links_past_the_years_the_page_can_read_are_left_out() {
+    let app = app().await;
+    let mut web = Web::new(&app, "alice", "editor").await;
+    for path in [
+        "/calendar?week=0000-W01",
+        "/calendar?month=0000-01",
+        "/calendar?week=9999-W52",
+        "/calendar?month=9999-12",
+    ] {
+        let page = web.get(path).await;
+        assert_eq!(page.status, StatusCode::OK, "{path}");
+        for link in nav_links(&page.body) {
+            assert!(
+                !link.contains("=-") && !link.contains("10000"),
+                "{path}: broken link {link}"
+            );
+        }
+    }
+    let first = web.get("/calendar?month=0000-01").await;
+    assert!(!first.body.contains("Previous"), "{}", first.body);
+    assert!(
+        !nav_links(&first.body)
+            .iter()
+            .any(|l| l.starts_with("month=-"))
+    );
+    // A normal month has both links.
+    let page = web.get("/calendar?month=2026-12").await;
+    let links = nav_links(&page.body);
+    assert!(links.iter().any(|l| l == "month=2026-11"));
+    assert!(links.iter().any(|l| l == "month=2027-01"));
+}
+
+// -- Escaping, phone list and holidays ----------------------------------------
+
+#[tokio::test]
+async fn names_and_descriptions_are_escaped() {
+    let app = app().await;
+    let mut web = Web::new(&app, "alice", "editor").await;
+    let alice = uid(&app, "alice").await;
+    let evil = db(&app, |c| {
+        Ok(projects::insert(
+            c,
+            t0(),
+            Actor::System,
+            ORG_ID,
+            &ProjectInput {
+                name: "<img src=x onerror=alert(1)>".into(),
+                color: "teal".into(),
+                client_id: None,
+                counts_toward_target: true,
+            },
+        )
+        .unwrap())
+    })
+    .await;
+    let tz = oslo();
+    let input = EntryInput {
+        project_id: Some(evil),
+        description: "\"><script>alert(2)</script>{{7*7}}".into(),
+        start: period::parse_local("2026-12-09", "08:00", &tz).unwrap(),
+        end: Some(period::parse_local("2026-12-09", "09:00", &tz).unwrap()),
+        tag_ids: Vec::new(),
+    };
+    db(&app, move |c| {
+        Ok(entries::insert(
+            c,
+            t0(),
+            Actor::System,
+            ORG_ID,
+            alice,
+            &input,
+            Source::Manual,
+        )
+        .unwrap())
+    })
+    .await;
+    for path in ["/calendar?week=2026-W50", "/calendar?month=2026-12"] {
+        let page = web.get(path).await;
+        assert_eq!(page.status, StatusCode::OK);
+        assert!(!page.body.contains("<img src=x"), "{path}");
+        assert!(!page.body.contains("<script>alert"), "{path}");
+        assert!(!page.body.contains("\"><script"), "{path}");
+    }
+    let week = web.get("/calendar?week=2026-W50").await;
+    assert!(
+        week.body.contains("&#60;img src=x onerror=alert(1)&#62;"),
+        "{}",
+        week.body
+    );
+}
+
+#[tokio::test]
+async fn phone_list_has_the_days_entries_and_absence() {
+    let app = app().await;
+    let mut web = Web::new(&app, "alice", "editor").await;
+    let alice = uid(&app, "alice").await;
+    let praksis = project(&app, "Praksis").await;
+    let id = work(&app, alice, Some(praksis), "2026-12-09", "08:00", "09:30").await;
+    full_day(&app, alice, date(2026, 12, 10), AbsenceKind::Holiday).await;
+    let page = web.get("/calendar?week=2026-W50").await;
+    let list = &page.body[page.body.find("class=\"cal-list\"").unwrap()..];
+    assert_eq!(list.matches("class=\"pf-day\"").count(), 7, "{list}");
+    assert!(list.contains(&format!("href=\"/entries/{id}\"")), "{list}");
+    assert!(list.contains("08:00\u{2013}09:30"));
+    assert!(list.contains("Skrivebordet"));
+    assert!(list.contains("/absences/"), "{list}");
+    assert!(list.contains("/entries/new?start=2026-12-09"));
+}
+
+#[tokio::test]
+async fn a_public_holiday_is_marked_in_the_week_and_the_month() {
+    let app = app().await;
+    let mut web = Web::new(&app, "alice", "editor").await;
+    // Friday 25 December 2026: Christmas Day.
+    let week = web.get("/calendar?week=2026-W52").await;
+    assert!(week.body.contains("is-holiday"), "{}", week.body);
+    assert!(week.body.contains("Public holiday"));
+    let month = web.get("/calendar?month=2026-12").await;
+    assert!(
+        month.body.contains("data-day=\"2026-12-25\" data-holiday")
+            || month
+                .body
+                .contains("is-holiday\" data-day=\"2026-12-25\" data-holiday"),
+        "{}",
+        month.body
+    );
+    // An ordinary day is not marked.
+    assert!(!month.body.contains("data-day=\"2026-12-24\" data-holiday"));
+    assert!(!month.body.contains("is-holiday\" data-day=\"2026-12-24\""));
+    // With no holiday calendar, nothing is marked.
+    app.exec("UPDATE organisations SET holiday_calendar = 'none'".into())
+        .await;
+    let week = web.get("/calendar?week=2026-W52").await;
+    assert!(!week.body.contains("Public holiday"));
 }

@@ -14,6 +14,14 @@
 //! everywhere else, an entry belongs to the day it starts on. The numbers come
 //! from [`summary::totals`].
 //!
+//! The grid is the wall clock: on the day the clocks change, a block is as
+//! long as the clock says (an entry from 01:30 to 03:30 across the missing
+//! hour is drawn two hours long, though it is one hour of work), and the day
+//! still has 96 slots. Overlap (blocks side by side) is decided on exact
+//! seconds, not on slots: entries that follow each other do not share a lane.
+//! Sums count finished entries only, as `summary::load_range` does; a running
+//! entry's time so far is shown next to them.
+//!
 //! A person sees their own calendar; an administrator who may see everyone's
 //! time picks the person with `?user=<id>` (`crate::access`). Anyone else's
 //! calendar is "not found". A viewer reads: no link to a new entry.
@@ -39,12 +47,12 @@ use crate::Puffin;
 use crate::absences::{self, Absence, AbsenceRow};
 use crate::access::{self, Picker, Shown};
 use crate::db::{ReviewReason, Status};
-use crate::entries::pages::{EntryRow, WeekStrip, row_of, work_lines};
+use crate::entries::pages::{EntryRow, WeekStrip, row_of};
 use crate::entries::{EntryView, list_range};
 use crate::org::{self, ORG_ID, Org};
 use crate::period::{self, HolidayCalendar, IsoWeek, TargetPlan};
 use crate::review;
-use crate::summary::{self, AbsenceKind, AbsenceLine, Totals};
+use crate::summary::{self, AbsenceKind, AbsenceLine, Totals, WorkLine};
 use crate::tags;
 
 /// Slots in a day: 15 minutes each, counted from local midnight.
@@ -55,6 +63,7 @@ pub const FIRST_HOUR: u16 = 6;
 pub const LAST_HOUR: u16 = 22;
 
 const SLOT_SECONDS: i64 = 15 * 60;
+const DAY_SECONDS: i64 = 24 * 3600;
 
 /// The routes of the calendar.
 pub fn router() -> Router<Core> {
@@ -75,13 +84,18 @@ pub struct Block {
     /// day that has 23 or 25 hours still has 96 slots).
     pub start_slot: u16,
     pub end_slot: u16,
+    /// The same on the wall clock in seconds from local midnight (what
+    /// overlap is decided on); the end is at most 86400.
+    pub start_s: i64,
+    pub end_s: i64,
     /// The project's name; empty without a project.
     pub label: String,
     /// The project's colour name; empty without a project.
     pub color: String,
     /// The entry needs a look.
     pub review: bool,
-    /// The entry goes on after midnight; the block stops at 96.
+    /// The entry ends on a later day (at midnight or after it); the block
+    /// stops at 96 and is drawn with an arrow.
     pub clipped: bool,
     pub description: String,
     /// The entry has no end yet: the block runs up to now.
@@ -109,7 +123,7 @@ pub fn week_blocks(
         .iter()
         .filter_map(|v| block_of(v, monday, tz, now))
         .collect();
-    blocks.sort_by_key(|b| (b.day, b.start_slot, b.end_slot, b.entry_id));
+    blocks.sort_by_key(|b| (b.day, b.start_s, b.end_s, b.entry_id));
     assign_lanes(&mut blocks);
     blocks
 }
@@ -119,19 +133,20 @@ fn block_of(v: &EntryView, monday: civil::Date, tz: &TimeZone, now: Timestamp) -
     let start = e.start.to_zoned(tz.clone());
     let day = i64::from((start.date() - monday).get_days());
     let day = u8::try_from(day).ok().filter(|d| *d < 7)?;
-    let start_slot = (wall_seconds(start.time()) / SLOT_SECONDS) as u16;
+    let start_s = wall_seconds(start.time());
+    let start_slot = (start_s / SLOT_SECONDS) as u16;
     let end = e.end.unwrap_or(now).max(e.start);
     let end = end.to_zoned(tz.clone());
-    let (mut end_slot, clipped) = if end.date() == start.date() {
-        (ceil_slot(wall_seconds(end.time())), false)
-    } else if end.date() == start.date().tomorrow().ok()? && end.time() == civil::Time::midnight() {
-        (DAY_SLOTS, false)
-    } else {
-        (DAY_SLOTS, true)
-    };
+    let clipped = end.date() != start.date();
     // The wall clock can run backwards (the repeated hour of autumn) and a
     // very short entry fills no slot: every block gets at least one.
-    end_slot = end_slot.max(start_slot + 1).min(DAY_SLOTS);
+    let end_s = if clipped {
+        DAY_SECONDS
+    } else {
+        wall_seconds(end.time())
+    }
+    .max(start_s + 1);
+    let end_slot = ceil_slot(end_s).max(start_slot + 1).min(DAY_SLOTS);
     let (label, color) = match &v.project {
         Some(p) => (p.name.clone(), p.color.clone()),
         None => (String::new(), String::new()),
@@ -151,6 +166,8 @@ fn block_of(v: &EntryView, monday: civil::Date, tz: &TimeZone, now: Timestamp) -
         day,
         start_slot,
         end_slot,
+        start_s,
+        end_s,
         label,
         color,
         review: e.status == Status::NeedsReview,
@@ -182,25 +199,25 @@ fn assign_lanes(blocks: &mut [Block]) {
     while i < blocks.len() {
         let day = blocks[i].day;
         // One group: blocks of the day that chain by overlapping.
-        let mut lane_ends: Vec<u16> = Vec::new();
+        let mut lane_ends: Vec<i64> = Vec::new();
         let mut group_end = 0;
         let first = i;
         while i < blocks.len()
             && blocks[i].day == day
-            && (i == first || blocks[i].start_slot < group_end)
+            && (i == first || blocks[i].start_s < group_end)
         {
             let b = &mut blocks[i];
             let lane = lane_ends
                 .iter()
-                .position(|end| *end <= b.start_slot)
+                .position(|end| *end <= b.start_s)
                 .unwrap_or(lane_ends.len());
             if lane == lane_ends.len() {
-                lane_ends.push(b.end_slot);
+                lane_ends.push(b.end_s);
             } else {
-                lane_ends[lane] = b.end_slot;
+                lane_ends[lane] = b.end_s;
             }
             b.lane = u8::try_from(lane).unwrap_or(u8::MAX);
-            group_end = group_end.max(b.end_slot);
+            group_end = group_end.max(b.end_s);
             i += 1;
         }
         let lanes = u8::try_from(lane_ends.len()).unwrap_or(u8::MAX);
@@ -230,8 +247,11 @@ pub fn visible_hours(blocks: &[Block]) -> (u16, u16) {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MonthDay {
     pub date: civil::Date,
-    /// All work the day's entries add up to, counted or not.
+    /// All work the day's finished entries add up to, counted or not.
     pub work_s: i64,
+    /// What an entry that runs and started on the day has so far (not in
+    /// `work_s`: a running entry has no time yet, as in `load_range`).
+    pub running_s: i64,
     /// The kind of absence on the day (sickness when there is both).
     pub absence: Option<AbsenceKind>,
     /// An entry or an absence on the day needs a look.
@@ -251,7 +271,7 @@ pub fn month_days(
     tz: &TimeZone,
     cal: HolidayCalendar,
 ) -> Vec<MonthDay> {
-    let lines = work_lines(entries, tz);
+    let lines = finished_lines(entries, tz);
     let absence_lines: Vec<AbsenceLine> = absences.iter().map(Absence::line).collect();
     let mut review: HashMap<civil::Date, bool> = HashMap::new();
     for v in entries
@@ -276,6 +296,7 @@ pub fn month_days(
         days.push(MonthDay {
             date: d,
             work_s: t.counted_s + t.other_s,
+            running_s: running_on(entries, d, tz),
             absence,
             review: review.contains_key(&d),
             holiday: period::is_holiday(cal, d),
@@ -285,6 +306,30 @@ pub fn month_days(
         d = next;
     }
     days
+}
+
+/// The entries as work lines for `summary::totals`: the finished ones, each
+/// on the day it starts on, as `summary::load_range` has them.
+fn finished_lines(views: &[EntryView], tz: &TimeZone) -> Vec<WorkLine> {
+    views
+        .iter()
+        .filter(|v| v.entry.end.is_some())
+        .map(|v| WorkLine {
+            date: period::local_date(v.entry.start, tz),
+            project_id: v.entry.project_id,
+            counts: v.project.as_ref().is_some_and(|p| p.counts_toward_target),
+            seconds: v.net_s,
+        })
+        .collect()
+}
+
+/// What running entries that started on `d` have so far.
+fn running_on(views: &[EntryView], d: civil::Date, tz: &TimeZone) -> i64 {
+    views
+        .iter()
+        .filter(|v| v.entry.end.is_none() && period::local_date(v.entry.start, tz) == d)
+        .map(|v| v.net_s)
+        .sum()
 }
 
 // ---------------------------------------------------------------------------
@@ -311,6 +356,10 @@ pub struct BlockView {
     pub edited_by_other: bool,
     pub clipped: bool,
     pub running: bool,
+    /// What the block says in words: project, times, description, marker. It
+    /// is the block's accessible name and its tooltip (a narrow lane shows
+    /// little text).
+    pub title: String,
 }
 
 /// One column of the week grid.
@@ -350,6 +399,10 @@ pub struct MonthCell {
     pub href: String,
     /// `7,50`, empty for no work.
     pub hours: String,
+    /// `+1,50` for a running entry that started on the day, else empty.
+    pub running: String,
+    /// What `running` says in words.
+    pub running_title: String,
     /// What the day's absence is called, empty for none.
     pub absence: String,
     pub sickness: bool,
@@ -384,6 +437,8 @@ struct WeekPage {
     hours: Vec<String>,
     list: Vec<ListDay>,
     strip: WeekStrip,
+    /// What running entries have so far (`+ 1,50 h running`); empty for none.
+    running: String,
     can_edit: bool,
     add_href: String,
     other_name: String,
@@ -406,6 +461,8 @@ struct MonthPage {
     weekdays: Vec<String>,
     weeks: Vec<MonthWeek>,
     strip: WeekStrip,
+    /// What running entries have so far (`+ 1,50 h running`); empty for none.
+    running: String,
     can_edit: bool,
     add_href: String,
     other_name: String,
@@ -436,6 +493,53 @@ fn parse_month(s: &str) -> Option<civil::Date> {
 
 fn month_key(d: civil::Date) -> String {
     format!("{:04}-{:02}", d.year(), d.month())
+}
+
+/// The link to a neighbouring week; empty when the week is out of the years
+/// the page can read (so the link is left out, not broken).
+fn week_nav(week: IsoWeek, in_range: bool, user_q: &str) -> String {
+    if in_range {
+        week_href(week, user_q)
+    } else {
+        String::new()
+    }
+}
+
+/// The link to `week`, or none when the week is outside the years 0 to 9999
+/// (a month at the very end of the range has days in such weeks).
+fn readable_week_href(week: IsoWeek, user_q: &str) -> String {
+    week_nav(week, (0..=9999).contains(&week.year()), user_q)
+}
+
+/// `+ 1,50 h running` for the running entries of `views`; empty for none.
+fn running_text(views: &[EntryView]) -> String {
+    let mut running = views.iter().filter(|v| v.entry.end.is_none()).peekable();
+    if running.peek().is_none() {
+        return String::new();
+    }
+    let seconds: i64 = running.map(|v| v.net_s).sum();
+    i18n::tf(
+        "calendar.running_extra",
+        &[("hours", &period::fmt_hours(seconds))],
+    )
+}
+
+/// The entries that start on the days `from` to `to` (the grid has weeks
+/// around the month; the month's sums are for the month alone).
+fn views_in(
+    views: &[EntryView],
+    from: civil::Date,
+    to: civil::Date,
+    tz: &TimeZone,
+) -> Vec<EntryView> {
+    views
+        .iter()
+        .filter(|v| {
+            let d = period::local_date(v.entry.start, tz);
+            d >= from && d <= to
+        })
+        .cloned()
+        .collect()
 }
 
 fn week_href(week: IsoWeek, user_q: &str) -> String {
@@ -629,9 +733,10 @@ impl View<'_> {
         let blocks = week_blocks(&views, week, &self.tz, self.now);
         let (first_hour, last_hour) = visible_hours(&blocks);
         let (base, end) = (first_hour * 4, last_hour * 4);
-        let lines = work_lines(&views, &self.tz);
+        let lines = finished_lines(&views, &self.tz);
         let absence_lines: Vec<AbsenceLine> = absent.iter().map(Absence::line).collect();
         let totals = summary::totals(&lines, &absence_lines, &target, monday, sunday, cal);
+        let running = running_text(&views);
 
         let mut by_day: HashMap<u8, Vec<BlockView>> = HashMap::new();
         for b in &blocks {
@@ -711,8 +816,8 @@ impl View<'_> {
                 "calendar.sub_week_read"
             })
             .to_string(),
-            prev_href: week_href(week.prev(), &user_q),
-            next_href: week_href(week.next(), &user_q),
+            prev_href: week_nav(week.prev(), week.prev().year() >= 0, &user_q),
+            next_href: week_nav(week.next(), week.next().year() <= 9999, &user_q),
             today_href: week_href(this_week, &user_q),
             is_current: week == this_week,
             month_href: month_href(month_for_toggle, &user_q),
@@ -723,6 +828,7 @@ impl View<'_> {
             hours,
             list,
             strip: strip_of(title.clone(), week_href(week, &user_q), &totals),
+            running,
             can_edit,
             add_href: self.add_href(),
             other_name: self.shown.other_name.clone(),
@@ -743,9 +849,10 @@ impl View<'_> {
         let (views, absent, target) = self.load(grid_from, grid_to).await?;
         let cal = self.org.holiday_calendar;
         let days = month_days(&views, &absent, grid_from, grid_to, &self.tz, cal);
-        let lines = work_lines(&views, &self.tz);
+        let lines = finished_lines(&views, &self.tz);
         let absence_lines: Vec<AbsenceLine> = absent.iter().map(Absence::line).collect();
         let totals = summary::totals(&lines, &absence_lines, &target, first, last, cal);
+        let running = running_text(&views_in(&views, first, last, &self.tz));
 
         let cells: Vec<MonthCell> = days
             .iter()
@@ -763,6 +870,18 @@ impl View<'_> {
                 if !hours.is_empty() {
                     said.push(i18n::tf("entries.logged", &[("hours", &hours)]));
                 }
+                let (running, running_title) = if m.running_s > 0 {
+                    let h = period::fmt_hours(m.running_s);
+                    (
+                        format!("+{h}"),
+                        i18n::tf("calendar.running_extra", &[("hours", &h)]),
+                    )
+                } else {
+                    (String::new(), String::new())
+                };
+                if !running_title.is_empty() {
+                    said.push(running_title.clone());
+                }
                 if !absence.is_empty() {
                     said.push(absence.clone());
                 }
@@ -775,8 +894,10 @@ impl View<'_> {
                     in_month: m.date >= first && m.date <= last,
                     today: m.date == self.today,
                     holiday: m.holiday,
-                    href: week_href(period::iso_week(m.date), &user_q),
+                    href: readable_week_href(period::iso_week(m.date), &user_q),
                     hours,
+                    running,
+                    running_title,
                     sickness: m.absence == Some(AbsenceKind::Sickness),
                     absence,
                     review: m.review,
@@ -791,18 +912,22 @@ impl View<'_> {
             let week = period::iso_week(rest[0].date.parse::<civil::Date>().unwrap_or(first));
             weeks.push(MonthWeek {
                 number: week.week(),
-                href: week_href(week, &user_q),
+                href: readable_week_href(week, &user_q),
                 cells: rest,
             });
             rest = tail;
         }
         let this_month = self.today.first_of_month();
-        let prev = first.checked_sub(1.month()).unwrap_or(first);
-        let next = first.checked_add(1.month()).unwrap_or(first);
+        let prev = first.checked_sub(1.month()).ok().filter(|d| d.year() >= 0);
+        let next = first
+            .checked_add(1.month())
+            .ok()
+            .filter(|d| d.year() <= 9999);
         let week_for_toggle = if first == this_month {
             period::iso_week(self.today)
         } else {
-            period::iso_week(first)
+            // The week of the 4th: the first week that is mostly in the month.
+            period::iso_week(first.checked_add(3.days()).unwrap_or(first))
         };
         let title = month_title(first);
         let (ctx, jar) = PageCtx::build(
@@ -817,12 +942,12 @@ impl View<'_> {
         let page = MonthPage {
             ctx,
             subtitle: i18n::t("calendar.sub_month").to_string(),
-            prev_href: month_href(prev, &user_q),
-            next_href: month_href(next, &user_q),
+            prev_href: prev.map(|d| month_href(d, &user_q)).unwrap_or_default(),
+            next_href: next.map(|d| month_href(d, &user_q)).unwrap_or_default(),
             today_href: month_href(this_month, &user_q),
             is_current: first == this_month,
             month_href: month_href(first, &user_q),
-            week_href: week_href(week_for_toggle, &user_q),
+            week_href: readable_week_href(week_for_toggle, &user_q),
             weekdays: weeks
                 .first()
                 .map(|w| {
@@ -835,6 +960,7 @@ impl View<'_> {
                 .unwrap_or_default(),
             weeks,
             strip: strip_of(title.clone(), month_href(first, &user_q), &totals),
+            running,
             can_edit: self.user.can_edit(),
             add_href: self.add_href(),
             other_name: self.shown.other_name.clone(),
@@ -854,7 +980,29 @@ fn absences_of(all: &[Absence], d: civil::Date) -> Vec<AbsenceRow> {
 }
 
 fn block_view(b: &Block) -> BlockView {
+    let marker = match (b.review, b.reason) {
+        (true, Some(r)) => review::reason_label(r).to_string(),
+        (true, None) => i18n::t("entries.needs_review").to_string(),
+        _ => String::new(),
+    };
+    let name = if b.label.is_empty() {
+        i18n::t("entries.no_project")
+    } else {
+        &b.label
+    };
+    let mut title = format!("{name}, {}", b.times);
+    for part in [&b.description, &marker] {
+        if !part.is_empty() {
+            title.push_str(", ");
+            title.push_str(part);
+        }
+    }
+    if b.clipped {
+        title.push_str(", ");
+        title.push_str(i18n::t("calendar.continues"));
+    }
     BlockView {
+        title,
         id: b.entry_id,
         href: format!("/entries/{}", b.entry_id),
         label: b.label.clone(),
@@ -867,11 +1015,7 @@ fn block_view(b: &Block) -> BlockView {
         lanes: b.lanes,
         review: b.review,
         reason_key: b.reason.map(|r| r.as_str().to_string()).unwrap_or_default(),
-        marker: match (b.review, b.reason) {
-            (true, Some(r)) => review::reason_label(r).to_string(),
-            (true, None) => i18n::t("entries.needs_review").to_string(),
-            _ => String::new(),
-        },
+        marker,
         edited_by_other: b.reason == Some(ReviewReason::EditedByOther),
         clipped: b.clipped,
         running: b.running,

@@ -9,11 +9,15 @@
 
 <div class="pf-bar">
   <nav class="pf-pills" aria-label="{{ tr("calendar.month_nav") }}">
+    {%- if !prev_href.is_empty() %}
     <a class="btn btn-secondary btn-sm" href="{{ prev_href }}">{{ m::icon("chevron-left") }}<span>{{ tr("calendar.prev") }}</span></a>
+    {%- endif %}
     {%- if !is_current %}
     <a class="btn btn-secondary btn-sm" href="{{ today_href }}"><span>{{ tr("calendar.this_month") }}</span></a>
     {%- endif %}
+    {%- if !next_href.is_empty() %}
     <a class="btn btn-secondary btn-sm" href="{{ next_href }}"><span>{{ tr("calendar.next") }}</span>{{ m::icon("chevron-right") }}</a>
+    {%- endif %}
   </nav>
   <nav class="pf-pills" aria-label="{{ tr("calendar.view") }}">
     <a class="chip" href="{{ week_href }}">{{ tr("calendar.view_week") }}</a>
@@ -34,6 +38,7 @@
   <div class="pf-listcard-head pf-strip">
     <span class="pf-strip-title">{{ title }}</span>
     {% include "partials/week_strip.html" %}
+    {%- if !running.is_empty() %}<span class="num cal-running">{{ running }}</span>{% endif %}
   </div>
   <table class="cal-month" aria-label="{{ tr("calendar.month_grid") }}">
     <thead>
@@ -53,6 +58,7 @@
           <a class="cal-cell-link" href="{{ c.href }}" aria-label="{{ c.summary }}">
             <span class="cal-cell-num num">{{ c.number }}</span>
             {%- if !c.hours.is_empty() %}<span class="cal-cell-hours num">{{ c.hours }}</span>{% endif %}
+            {%- if !c.running.is_empty() %}<span class="cal-cell-running num" title="{{ c.running_title }}">{{ c.running }}</span>{% endif %}
             {%- if !c.absence.is_empty() %}<span class="cal-cell-absence {% if c.sickness %}is-sickness{% else %}is-holiday{% endif %}"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#{% if c.sickness %}heart{% else %}sun{% endif %}"></use></svg><span class="cal-cell-absence-text">{{ c.absence }}</span></span>{% endif %}
             {%- if c.review %}<span class="cal-flag" title="{{ tr("calendar.needs_look") }}"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#alert-circle"></use></svg></span>{% endif %}
           </a>

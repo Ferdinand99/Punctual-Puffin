@@ -359,7 +359,7 @@ pub(crate) fn row_of(v: &EntryView, tz: &TimeZone, tags: &HashMap<i64, Vec<Tag>>
 
 /// The entries as work lines for `summary::totals` (the day an entry starts
 /// on is the day it belongs to).
-pub(crate) fn work_lines(views: &[EntryView], tz: &TimeZone) -> Vec<WorkLine> {
+fn work_lines(views: &[EntryView], tz: &TimeZone) -> Vec<WorkLine> {
     views
         .iter()
         .map(|v| WorkLine {
