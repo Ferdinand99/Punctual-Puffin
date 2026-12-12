@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.2](https://github.com/Ferdinand99/Punctual-Puffin/compare/v0.1.1...v0.1.2) (2026-12-12)
+
+
+### Bug Fixes
+
+* **deps:** move to vole-kit 0.11 and jiff 1 ([#30](https://github.com/Ferdinand99/Punctual-Puffin/issues/30)) ([be65614](https://github.com/Ferdinand99/Punctual-Puffin/commit/be65614c59ee474c1808c5a7bd598e4f9c808895))
+
 ## [0.1.1](https://github.com/Ferdinand99/Punctual-Puffin/compare/v0.1.0...v0.1.1) (2026-12-12)
 
 
