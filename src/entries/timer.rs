@@ -5,8 +5,9 @@
 //! it is dropped (deleted, with a `discard` row in the audit log) instead of
 //! being saved with an end equal to its start. That covers a double tap on
 //! Start and Stop, and starting a second timer within the same second. An
-//! automatic entry (zone, workout, import) is never dropped that way: it
-//! keeps running and the stop is refused with [`EntryError::JustStarted`].
+//! automatic entry (zone, workout, import), and any entry stopped by another
+//! (an administrator, a zone), is never dropped that way: it keeps running
+//! and the stop is refused with [`EntryError::JustStarted`].
 //!
 //! An entry that already needs a look keeps its first reason when it is
 //! closed again for another one; the audit log has the rest.
@@ -69,7 +70,10 @@ fn close_running(
     let tags = tag_ids(conn, e.id)?;
     let before = snapshot(e, &tags);
     if at <= e.start {
-        if e.source != Source::Timer {
+        // Only the person's own timer is dropped. A stop by another (an
+        // administrator, a zone) never deletes the person's entry: it is
+        // left running and the stop is refused.
+        if e.source != Source::Timer || why == StopReason::Other {
             return Err(EntryError::JustStarted);
         }
         conn.execute("DELETE FROM time_entries WHERE id = ?1", [e.id])?;

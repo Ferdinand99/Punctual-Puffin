@@ -167,13 +167,17 @@
   flex-wrap: wrap;
   gap: var(--sp-3);
 }
+/* A viewer's settings: a disabled fieldset around the form, with no frame. */
+.pf-readonly {
+  border: 0;
+  margin: 0;
+  min-width: 0;
+  padding: 0;
+}
 /* Needs a look. */
 .pf-review {
   align-items: flex-start;
   gap: var(--sp-3);
-}
-.pf-review .pf-dot {
-  margin-top: 0.4rem;
 }
 .pf-review-before {
   margin-top: var(--sp-1);
@@ -459,5 +463,51 @@
   }
   .pf-bar-end .btn {
     flex: 1 1 auto;
+  }
+}
+
+/* Tags: the picker in the entry and zone forms, the tag on a list row, and
+   the filter bar of the week list. */
+.pf-tagpick {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-1) var(--sp-4);
+}
+.pf-tagpick-item {
+  min-width: 0;
+}
+.pf-badge-tag {
+  background: var(--brand-fill);
+  color: var(--brand-text);
+}
+.pf-filter select {
+  width: auto;
+  min-width: 9rem;
+  max-width: 100%;
+}
+.pf-add,
+.pf-rename {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2);
+  margin: 0;
+}
+.pf-add input,
+.pf-rename input {
+  width: auto;
+  min-width: 12rem;
+  flex: 1 1 12rem;
+}
+.pf-bar:has(> .pf-add) {
+  justify-content: flex-start;
+}
+@media (max-width: 640px) {
+  .pf-filter select {
+    flex: 1 1 100%;
+  }
+  .pf-add,
+  .pf-rename {
+    flex: 1 1 100%;
   }
 }
