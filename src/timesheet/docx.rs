@@ -4,6 +4,9 @@
 //! the hours per project, the vacation balance, an optional signature line
 //! and "Side X av Y" at the foot of each page.
 //!
+//! [`report`] writes a report the same way, in the language of the person
+//! who asked for it: its head lines and one table.
+//!
 //! The package is written by hand: a handful of small XML parts in a ZIP
 //! container (deflate from `flate2`, checksums from `crc32fast`, both already
 //! in the dependency tree). It sticks to the plain WordprocessingML that Word,
@@ -11,34 +14,47 @@
 
 use std::io::Write as _;
 
-use jiff::civil;
+use jiff::{Zoned, civil};
 use vole_kit::i18n::{self, Lang};
 
 use super::{
-    DayBlock, Mark, Row, Timesheet, WeekBlock, kind_text, note_text, project_text, sum_lines,
+    DayBlock, Timesheet, WeekBlock, day_lines, draft_lines, head_lines, project_lines, sum_lines,
     target_days, vacation_line, week_title,
 };
 use crate::period;
+use crate::reports::{self, Report};
 use crate::summary::Totals;
 
 /// The Word file of `ts`.
 pub fn render(ts: &Timesheet) -> Vec<u8> {
-    let dt = ts.generated_at.datetime();
-    let created = ts
-        .generated_at
-        .timestamp()
-        .strftime("%Y-%m-%dT%H:%M:%SZ")
-        .to_string();
+    package(
+        &ts.generated_at,
+        t("sheet.title"),
+        Lang::NB,
+        document_xml(ts),
+    )
+}
+
+/// A report as a Word file, in the report's language: the title, what it
+/// covers, the draft warnings, one table with its sum, and the notes.
+pub fn report(r: &Report) -> Vec<u8> {
+    package(&r.generated_at, &r.title, r.lang, report_xml(r))
+}
+
+/// The package around a document.
+fn package(made: &Zoned, title: &str, lang: Lang, document: String) -> Vec<u8> {
+    let dt = made.datetime();
+    let created = made.timestamp().strftime("%Y-%m-%dT%H:%M:%SZ").to_string();
     let parts: [(&str, String); 9] = [
         ("[Content_Types].xml", CONTENT_TYPES.to_string()),
         ("_rels/.rels", ROOT_RELS.to_string()),
-        ("docProps/core.xml", core_xml(&created)),
+        ("docProps/core.xml", core_xml(&created, title, lang)),
         ("docProps/app.xml", APP_XML.to_string()),
         ("word/_rels/document.xml.rels", DOCUMENT_RELS.to_string()),
-        ("word/document.xml", document_xml(ts)),
+        ("word/document.xml", document),
         ("word/styles.xml", STYLES.to_string()),
         ("word/settings.xml", SETTINGS.to_string()),
-        ("word/footer1.xml", footer_xml()),
+        ("word/footer1.xml", footer_xml(lang)),
     ];
     let mut zip = ZipWriter::new(dos_time(dt));
     for (name, xml) in &parts {
@@ -53,14 +69,6 @@ pub fn render(ts: &Timesheet) -> Vec<u8> {
 
 fn t(key: &'static str) -> &'static str {
     i18n::t_in(Lang::NB, key)
-}
-
-fn tf(key: &'static str, args: &[(&str, &str)]) -> String {
-    i18n::interpolate(t(key), args)
-}
-
-fn tn(key: &'static str, n: usize) -> String {
-    i18n::tn_in(Lang::NB, key, i64::try_from(n).unwrap_or(i64::MAX))
 }
 
 // ---------------------------------------------------------------------------
@@ -273,6 +281,8 @@ const WEEK_COLS: [u32; 7] = [1157, 2120, 771, 964, 771, 771, 3084];
 const SUM_COLS: [u32; 2] = [3855, 1542];
 /// Prosjekt | Timer | Teller mot ukemålet.
 const PROJECT_COLS: [u32; 3] = [4819, 1542, 3277];
+/// A report: label | hours | counted hours.
+const REPORT_COLS: [u32; 3] = [5782, 1928, 1928];
 
 const fn width(cols: &[u32]) -> u32 {
     let (mut sum, mut i) = (0, 0);
@@ -284,7 +294,9 @@ const fn width(cols: &[u32]) -> u32 {
 }
 
 // The wide tables fill the text width exactly.
-const _: () = assert!(width(&WEEK_COLS) == TEXT_W && width(&PROJECT_COLS) == TEXT_W);
+const _: () = assert!(
+    width(&WEEK_COLS) == TEXT_W && width(&PROJECT_COLS) == TEXT_W && width(&REPORT_COLS) == TEXT_W
+);
 
 const RED: &str = "C00000";
 
@@ -341,30 +353,9 @@ fn document_xml(ts: &Timesheet) -> String {
             ..Place::default()
         },
     ));
-    body.push_str(&plain(&tf("sheet.name", &[("name", &ts.person)])));
-    body.push_str(&plain(&tf(
-        "sheet.period",
-        &[
-            ("from", &period::fmt_date_nb(ts.from)),
-            ("to", &period::fmt_date_nb(ts.to)),
-        ],
-    )));
-    if let Some(min) = ts.weekly_target_min {
-        body.push_str(&plain(&tf(
-            "sheet.target",
-            &[("hours", &period::fmt_hours(min * 60))],
-        )));
-    } else if ts.target_varies {
-        body.push_str(&plain(t("sheet.target_varies")));
+    for line in head_lines(ts) {
+        body.push_str(&plain(&line));
     }
-    let made = ts.generated_at.datetime();
-    body.push_str(&plain(&tf(
-        "sheet.made",
-        &[
-            ("date", &period::fmt_date_nb(made.date())),
-            ("time", &format!("{:02}:{:02}", made.hour(), made.minute())),
-        ],
-    )));
     let draft = Look {
         bold: true,
         size: None,
@@ -375,19 +366,8 @@ fn document_xml(ts: &Timesheet) -> String {
         after: 40,
         ..Place::default()
     };
-    if ts.needs_review > 0 {
-        body.push_str(&text_para(
-            &tn("sheet.draft_unchecked", ts.needs_review),
-            draft,
-            draft_place,
-        ));
-    }
-    if ts.running > 0 {
-        body.push_str(&text_para(
-            &tn("sheet.draft_running", ts.running),
-            draft,
-            draft_place,
-        ));
+    for line in draft_lines(ts) {
+        body.push_str(&text_para(&line, draft, draft_place));
     }
 
     for w in &ts.weeks {
@@ -444,6 +424,76 @@ fn document_xml(ts: &Timesheet) -> String {
     )
 }
 
+fn report_xml(r: &Report) -> String {
+    let mut body = String::new();
+    body.push_str(&text_para(
+        &r.title,
+        Look {
+            bold: true,
+            size: Some(32),
+            color: None,
+        },
+        Place {
+            after: 120,
+            ..Place::default()
+        },
+    ));
+    for line in reports::head_lines(r) {
+        body.push_str(&plain(&line));
+    }
+    for line in reports::draft_lines(r) {
+        body.push_str(&text_para(
+            &line,
+            Look {
+                bold: true,
+                size: None,
+                color: Some(RED),
+            },
+            Place {
+                before: 80,
+                after: 40,
+                ..Place::default()
+            },
+        ));
+    }
+    body.push_str(&gap());
+    let rows: Vec<(Kind, Vec<Cell>)> = reports::table_lines(r)
+        .into_iter()
+        .map(|([label, hours, counted], line)| {
+            let kind = match line {
+                reports::TableLine::Head => Kind::Head,
+                reports::TableLine::Row => Kind::Plain,
+                reports::TableLine::Sum => Kind::Sum,
+            };
+            (kind, vec![cell(label), num(hours), num(counted)])
+        })
+        .collect();
+    body.push_str(&table(&REPORT_COLS, &rows, Keep::Days));
+    for note in reports::notes(r) {
+        body.push_str(&text_para(
+            &note,
+            Look {
+                size: Some(16),
+                ..Look::default()
+            },
+            Place {
+                before: 120,
+                ..Place::default()
+            },
+        ));
+    }
+    body.push_str(&format!(
+        "<w:sectPr><w:footerReference w:type=\"default\" r:id=\"rIdFooter\"/>\
+         <w:pgSz w:w=\"{PAGE_W}\" w:h=\"{PAGE_H}\"/>\
+         <w:pgMar w:top=\"{MARGIN}\" w:right=\"{MARGIN}\" w:bottom=\"{MARGIN}\" w:left=\"{MARGIN}\" \
+         w:header=\"567\" w:footer=\"567\" w:gutter=\"0\"/></w:sectPr>"
+    ));
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+         <w:document xmlns:w=\"{W}\" xmlns:r=\"{R}\"><w:body>{body}</w:body></w:document>"
+    )
+}
+
 fn week_xml(w: &WeekBlock) -> String {
     let mut out = heading(&week_title(Lang::NB, w));
     let mut rows: Vec<(Kind, Vec<Cell>)> = vec![(
@@ -477,111 +527,17 @@ fn week_xml(w: &WeekBlock) -> String {
     out
 }
 
-fn day_label(d: civil::Date) -> String {
-    format!(
-        "{} {:02}.{:02}",
-        period::weekday_short_nb(d),
-        d.day(),
-        d.month()
-    )
-}
-
 fn day_rows(d: &DayBlock, rows: &mut Vec<(Kind, Vec<Cell>)>) {
-    let label = day_label(d.date);
-    if d.rows.is_empty() {
-        let note = if d.holiday {
-            t("sheet.public_holiday")
-        } else {
-            ""
-        };
-        rows.push((
-            Kind::Plain,
-            vec![
-                cell(label),
-                cell("\u{2013}"),
-                cell(""),
-                cell(""),
-                cell(""),
-                num(period::fmt_hours(0)),
-                cell(note),
-            ],
-        ));
-        return;
+    for line in day_lines(d) {
+        let kind = if line.sum { Kind::Sum } else { Kind::Plain };
+        let cells = line
+            .cells
+            .into_iter()
+            .enumerate()
+            .map(|(i, text)| if i == 5 { num(text) } else { cell(text) })
+            .collect();
+        rows.push((kind, cells));
     }
-    for (i, r) in d.rows.iter().enumerate() {
-        let date = if i == 0 { label.clone() } else { String::new() };
-        let cells = match r {
-            Row::Work {
-                project,
-                from,
-                to,
-                break_min,
-                seconds,
-                description,
-                marks,
-                ..
-            } => {
-                let running = marks.contains(&Mark::Running);
-                vec![
-                    cell(date),
-                    cell(project_text(Lang::NB, project.as_deref())),
-                    cell(from.clone()),
-                    cell(to.clone()),
-                    cell(if *break_min > 0 {
-                        tf("sheet.break_min", &[("n", &break_min.to_string())])
-                    } else {
-                        String::new()
-                    }),
-                    num(if running {
-                        "\u{2013}".to_string()
-                    } else {
-                        period::fmt_hours(*seconds)
-                    }),
-                    cell(note_text(Lang::NB, description, marks)),
-                ]
-            }
-            Row::Absence {
-                kind,
-                full_day,
-                seconds,
-                note,
-                marks,
-            } => vec![
-                cell(date),
-                cell(kind_text(Lang::NB, *kind, *full_day)),
-                cell(""),
-                cell(""),
-                cell(""),
-                num(period::fmt_hours(*seconds)),
-                cell(note_text(Lang::NB, note, marks)),
-            ],
-        };
-        rows.push((Kind::Plain, cells));
-    }
-    let mut notes = Vec::new();
-    if d.holiday_absence {
-        notes.push(t("sheet.holiday_absence"));
-    } else if d.holiday {
-        notes.push(t("sheet.public_holiday"));
-    }
-    if d.conflict {
-        notes.push(t("sheet.conflict"));
-    }
-    if d.only_uncounted() {
-        notes.push(t("sheet.not_counted_day"));
-    }
-    rows.push((
-        Kind::Sum,
-        vec![
-            cell(""),
-            cell(t("sheet.day_sum")),
-            cell(""),
-            cell(""),
-            cell(""),
-            num(period::fmt_hours(d.sum_s())),
-            cell(notes.join(". ")),
-        ],
-    ));
 }
 
 /// The sums under a week (with its target days) or for the whole period
@@ -608,30 +564,12 @@ fn projects_table(ts: &Timesheet) -> String {
             cell(t("sheet.col_counts")),
         ],
     )];
-    let mut sum = 0;
-    for p in &ts.projects {
-        sum += p.seconds;
+    for ([name, hours, counts], sum) in project_lines(ts) {
         rows.push((
-            Kind::Plain,
-            vec![
-                cell(project_text(Lang::NB, p.name.as_deref())),
-                num(period::fmt_hours(p.seconds)),
-                cell(if p.counts {
-                    t("sheet.yes")
-                } else {
-                    t("sheet.no")
-                }),
-            ],
+            if sum { Kind::Sum } else { Kind::Plain },
+            vec![cell(name), num(hours), cell(counts)],
         ));
     }
-    rows.push((
-        Kind::Sum,
-        vec![
-            cell(t("sheet.total")),
-            num(period::fmt_hours(sum)),
-            cell(""),
-        ],
-    ));
     table(&PROJECT_COLS, &rows, Keep::Days)
 }
 
@@ -649,8 +587,8 @@ fn field(instr: &str, size: u32) -> String {
 }
 
 /// "Side X av Y" in the middle of the foot of each page.
-fn footer_xml() -> String {
-    let text = t("sheet.page_of");
+fn footer_xml(lang: Lang) -> String {
+    let text = i18n::t_in(lang, "sheet.page_of");
     let mut runs = String::new();
     // The text around {page} and {pages}, in the catalog's order.
     let (before, rest) = text.split_once("{page}").unwrap_or((text, ""));
@@ -671,17 +609,18 @@ fn footer_xml() -> String {
     )
 }
 
-fn core_xml(created: &str) -> String {
+fn core_xml(created: &str, title: &str, lang: Lang) -> String {
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
          <cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" \
          xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:dcterms=\"http://purl.org/dc/terms/\" \
          xmlns:dcmitype=\"http://purl.org/dc/dcmitype/\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\
-         <dc:title>{}</dc:title><dc:language>nb-NO</dc:language>\
+         <dc:title>{}</dc:title><dc:language>{}</dc:language>\
          <dcterms:created xsi:type=\"dcterms:W3CDTF\">{created}</dcterms:created>\
          <dcterms:modified xsi:type=\"dcterms:W3CDTF\">{created}</dcterms:modified>\
          </cp:coreProperties>",
-        esc(t("sheet.title"))
+        esc(title),
+        if lang == Lang::NB { "nb-NO" } else { "en" }
     )
 }
 

@@ -5,8 +5,9 @@
 #   THIRD-PARTY-NOTICES   the server image  (/usr/share/doc/punctual-puffin/THIRD-PARTY-NOTICES)
 #
 # The file has the licence texts of the Rust crates that are linked into the binary (cargo-about,
-# configured in about.toml), and the texts of the Rust standard library and musl libc, which every
-# static musl binary contains (legal/). It fails when a crate has a licence that is not on the
+# configured in about.toml), the texts of the Rust standard library and musl libc, which every
+# static musl binary contains (legal/), and the licence of the Noto Sans fonts that the PDF files
+# embed (legal/NotoSans-OFL.txt). It fails when a crate has a licence that is not on the
 # allowlist in about.toml, when cargo-about can not read a licence, and when a licence text is only
 # an empty template without a copyright notice.
 #
@@ -93,6 +94,20 @@ TOOL
     tr -d '\r' < legal/rust-LICENSE-MIT.txt
     printf '\n\n--- musl libc (MIT, and the other notices of its authors) ---\n\n'
     tr -d '\r' < legal/musl-COPYRIGHT.txt
+    cat <<FONTS
+
+
+==============================================================================
+Fonts
+==============================================================================
+
+The PDF timesheets and reports embed the Noto Sans fonts (Regular and Bold, assets/fonts/),
+cut down to the characters each file uses. They are under the SIL Open Font License 1.1:
+
+--- Noto Sans (OFL-1.1) ---
+
+FONTS
+    tr -d '\r' < legal/NotoSans-OFL.txt
   } > "$file.raw"
   # One newline at the end of the file.
   printf '%s\n' "$(cat "$file.raw")" > "$file"
