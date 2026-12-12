@@ -50,6 +50,9 @@ pub const MAX_ROWS: usize = 100_000;
 /// The most columns a row may have (solidtime's widest file has 18).
 pub const MAX_COLUMNS: usize = 64;
 
+/// The most tags one time entry may have.
+pub const MAX_TAGS: usize = 64;
+
 /// The export format version this reader was written for (`meta.json`).
 pub const KNOWN_VERSION: &str = "1.0";
 
@@ -692,11 +695,24 @@ impl Cols {
         }
     }
 
-    /// A JSON list of tag ids; empty or `null` is no tags.
+    /// A JSON list of tag ids; empty or `null` is no tags. At most
+    /// [`MAX_TAGS`]: a longer list is refused before it is read (a tag id is
+    /// a UUID, so the list's length in bytes bounds it).
     fn tag_ids(&self, r: &Record, name: &str) -> Result<Vec<String>, ImportError> {
+        let too_many = || ImportError::TooManyTags {
+            file: self.file,
+            line: r.line,
+        };
         match self.opt(r, name).as_deref() {
             None | Some("null") => Ok(Vec::new()),
-            Some(v) => serde_json::from_str::<Vec<String>>(v).map_err(|_| self.bad(r, name)),
+            Some(v) if v.len() > MAX_TAGS * 64 => Err(too_many()),
+            Some(v) => {
+                let tags = serde_json::from_str::<Vec<String>>(v).map_err(|_| self.bad(r, name))?;
+                if tags.len() > MAX_TAGS {
+                    return Err(too_many());
+                }
+                Ok(tags)
+            }
         }
     }
 }

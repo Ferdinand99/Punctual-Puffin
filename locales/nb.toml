@@ -827,6 +827,8 @@ changed = "Personene ble endret etter at sammendraget under ble laget, så ingen
 apply_help = "Importen bruker personene som er valgt over. Endrer du én, lages sammendraget på nytt først."
 err_busy = "En annen opplasting leses nå, eller for mange venter. Prøv igjen om et minutt."
 r_skipped_deleted_items = "Kunder, prosjekter, oppgaver eller stikkord som ble importert før og slettet her siden (ikke lagt til igjen)"
+err_too_many_tags = "{file}, linje {line}: oppføringen har mer enn {max} stikkord."
+how_failed = "Mislykkes en import, last opp den samme fila igjen: den nye importen fullfører den uten å lage noe to ganger."
 
 [reports]
 file_err_date = "Velg begge datoene i perioden (ÅÅÅÅ-MM-DD)."

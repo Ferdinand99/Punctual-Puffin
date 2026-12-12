@@ -827,6 +827,8 @@ changed = "The people were changed after the summary below was made, so nothing 
 apply_help = "The import uses the people chosen above. Change one, and the summary is made again first."
 err_busy = "Another upload is being read, or too many are waiting. Try again in a minute."
 r_skipped_deleted_items = "Clients, projects, tasks or tags imported earlier and deleted here since (not added again)"
+err_too_many_tags = "{file}, line {line}: the entry has more than {max} tags."
+how_failed = "If an import fails, upload the same file again: the new import completes it without making anything twice."
 
 [reports]
 file_err_date = "Choose both dates of the period (YYYY-MM-DD)."

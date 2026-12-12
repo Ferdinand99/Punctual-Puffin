@@ -725,6 +725,48 @@ fn files_of_millions_of_tiny_rows_or_very_wide_rows_are_refused_early() {
     assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
 }
 
+#[test]
+fn an_entry_with_too_many_tags_is_refused() {
+    let mut export = Export::standard();
+    let many: Vec<String> = (0..=solidtime::MAX_TAGS as u32)
+        .map(|i| format!("\"{}\"", tag(i)))
+        .collect();
+    export
+        .entries()
+        .set(2, "tags", &format!("[{}]", many.join(",")));
+    assert!(matches!(
+        solidtime::parse(&export.zip()),
+        Err(ImportError::TooManyTags {
+            file: "time_entries.csv",
+            line: 5
+        })
+    ));
+    // A huge list is refused before it is read.
+    let mut export = Export::standard();
+    let huge = format!("[{}]", vec!["\"\""; 1_000_000].join(","));
+    export.entries().set(0, "tags", &huge);
+    let t = std::time::Instant::now();
+    assert!(matches!(
+        solidtime::parse(&export.zip()),
+        Err(ImportError::TooManyTags { line: 2, .. })
+    ));
+    assert!(t.elapsed() < std::time::Duration::from_secs(5));
+    // 64 tags are fine.
+    let mut export = Export::standard();
+    let ok: Vec<String> = (0..solidtime::MAX_TAGS as u32)
+        .map(|i| format!("\"{}\"", tag(i)))
+        .collect();
+    export
+        .entries()
+        .set(2, "tags", &format!("[{}]", ok.join(",")));
+    assert_eq!(
+        solidtime::parse(&export.zip()).unwrap().entries[2]
+            .tags
+            .len(),
+        64
+    );
+}
+
 // ---------------------------------------------------------------------------
 // The import
 // ---------------------------------------------------------------------------
@@ -1416,6 +1458,67 @@ async fn a_large_import_lets_other_writes_through() {
         app.count("SELECT COUNT(*) FROM time_entries WHERE source = 'import'")
             .await,
         i64::from(n)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deleting_a_persons_data_during_an_import_keeps_their_time_out() {
+    use std::time::Duration;
+    let app = app().await;
+    let (admin, alice) = people(&app).await;
+    // More than one chunk.
+    let n = (import::CHUNK as u32) * 2 + 1_000;
+    let bundle = Arc::new(solidtime::parse(&big_export(n).zip()).unwrap());
+    let m = Arc::new(mapping(&app, &bundle).await);
+    let core = app.puffin.core.clone();
+    let (b, mm) = (bundle.clone(), m.clone());
+    let import = tokio::spawn(async move {
+        core.with_conn(move |c| {
+            Ok(import::apply(c, now(), Actor::User(admin), ORG_ID, &b, &mm)
+                .map(|(_, r)| r)
+                .map_err(|e| e.to_string()))
+        })
+        .await
+        .unwrap()
+    });
+    // After the first chunk, alice's data is deleted.
+    while app
+        .count("SELECT COUNT(*) FROM time_entries WHERE source = 'import'")
+        .await
+        == 0
+    {
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    let deleted = db(&app, move |c| {
+        Ok(
+            punctual_puffin::privacy::delete_person_data(c, now(), Actor::User(admin), alice)?
+                .entries,
+        )
+    })
+    .await;
+    app.puffin.imports.forget_user(alice);
+    let report = import.await.unwrap().unwrap();
+    println!(
+        "deleted {deleted} mid-import; created {}, skipped as unlinked {}",
+        report.created.entries, report.skipped_unmapped
+    );
+    assert!(deleted > 0);
+    // None of her time came back, and her member link stays gone.
+    assert_eq!(
+        count(
+            &app,
+            format!("SELECT COUNT(*) FROM time_entries WHERE user_id = {alice}")
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        count(
+            &app,
+            format!("SELECT COUNT(*) FROM import_map WHERE kind = 'member' AND local_id = {alice}")
+        )
+        .await,
+        0
     );
 }
 

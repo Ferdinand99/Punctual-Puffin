@@ -89,6 +89,14 @@ fn error_text(e: &ImportError) -> String {
                 ("column", column),
             ],
         ),
+        ImportError::TooManyTags { file, line } => i18n::tf(
+            "import.err_too_many_tags",
+            &[
+                ("file", file),
+                ("line", &line.to_string()),
+                ("max", &solidtime::MAX_TAGS.to_string()),
+            ],
+        ),
         ImportError::UnknownPerson(_) => i18n::t("import.err_unknown_person").to_string(),
         ImportError::Db(_) => i18n::t("import.err_db").to_string(),
     }

@@ -20,6 +20,7 @@
 </div>
 {%- else %}
 {{ m::callout("danger", tr("import.run_failed_text")) }}
+<p class="help">{{ tr("import.how_failed") }}</p>
 {%- endif %}
 
 <div class="form-actions">

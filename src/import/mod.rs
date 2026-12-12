@@ -98,6 +98,11 @@ pub enum ImportError {
         line: usize,
         column: String,
     },
+    /// A time entry with more tags than [`solidtime::MAX_TAGS`].
+    TooManyTags {
+        file: &'static str,
+        line: usize,
+    },
     /// A member linked to someone who is not an active person here.
     UnknownPerson(i64),
     Db(rusqlite::Error),
@@ -139,6 +144,11 @@ impl std::fmt::Display for ImportError {
                     "{file}, line {line}: {column} has a value that is not allowed"
                 )
             }
+            ImportError::TooManyTags { file, line } => write!(
+                f,
+                "{file}, line {line}: more than {} tags",
+                solidtime::MAX_TAGS
+            ),
             ImportError::UnknownPerson(id) => write!(f, "person {id} is not here"),
             ImportError::Db(e) => write!(f, "database error: {e}"),
         }
@@ -384,12 +394,15 @@ pub fn apply(
     while !rest.is_empty() {
         let done = write(conn, || -> Result<usize, ImportError> {
             let started = Instant::now();
+            // A person whose data was deleted since the last chunk lost
+            // their member link: their entries are not imported.
+            let mapping = live_links(conn, org_id, mapping)?;
             let mut n = 0;
             for e in rest {
                 if n == CHUNK || (n > 0 && started.elapsed() >= CHUNK_TIME) {
                     break;
                 }
-                let step = decide(conn, org_id, e, mapping, &ids, end_of_today)?;
+                let step = decide(conn, org_id, e, &mapping, &ids, end_of_today)?;
                 step.tally(&mut report);
                 w.store(&e.id, step)?;
                 n += 1;
@@ -580,6 +593,21 @@ fn members(
         }
     }
     Ok(())
+}
+
+/// `mapping` with only the member links that are still stored: deleting a
+/// person's data removes their links (`privacy::delete_person_data`), so an
+/// import that is running then skips the rest of their entries.
+fn live_links(conn: &Connection, org_id: i64, mapping: &Mapping) -> rusqlite::Result<Mapping> {
+    let mut live = mapping.clone();
+    for (member, person) in live.members.iter_mut() {
+        if let Some(user) = *person
+            && mapped(conn, org_id, "member", member)? != Some(user)
+        {
+            *person = None;
+        }
+    }
+    Ok(live)
 }
 
 /// The Puffin id an earlier import gave the solidtime `kind` `id`.
