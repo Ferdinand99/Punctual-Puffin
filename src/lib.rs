@@ -11,12 +11,14 @@ pub mod absences;
 pub mod access;
 pub mod admin;
 pub mod audit;
+pub mod clients;
 pub mod clock;
 pub mod config;
 pub mod db;
 pub mod entries;
 pub mod hooks;
 pub mod me;
+pub mod names;
 pub mod org;
 pub mod period;
 pub mod privacy;
@@ -26,6 +28,7 @@ pub mod review;
 pub mod server;
 pub mod shell;
 pub mod summary;
+pub mod tags;
 pub mod timesheet;
 pub mod workouts;
 pub mod zones;
@@ -131,6 +134,8 @@ pub fn router(puffin: Puffin) -> Router {
         .merge(absences::router())
         .merge(me::router())
         .merge(projects::router())
+        .merge(clients::router())
+        .merge(tags::router())
         .merge(review::router())
         .merge(timesheet::pages::router())
         .merge(admin::router())

@@ -121,6 +121,8 @@ pub static KIT: KitConfig = KitConfig {
             crate::admin::TAB,
             crate::me::TAB,
             crate::projects::TAB,
+            crate::clients::TAB,
+            crate::tags::TAB,
             crate::hooks::TAB,
             SettingsTab::USERS,
             SettingsTab::SECURITY,
@@ -233,6 +235,8 @@ pub static SIDEBAR: Sidebar = Sidebar {
                 SidebarItem::Nav(&TIMESHEET),
                 SidebarItem::Nav(&REVIEW),
                 SidebarItem::Tab(&crate::projects::TAB),
+                SidebarItem::Tab(&crate::clients::TAB),
+                SidebarItem::Tab(&crate::tags::TAB),
             ],
         },
         SidebarSection {

@@ -40,6 +40,21 @@
       </select>
       <p class="help" id="f-project_id-help">{{ tr("zones.project_help") }}</p>
     </div>
+    {%- if !tags.is_empty() %}
+    <fieldset class="field">
+      <legend class="label">{{ tr("zones.tags") }}</legend>
+      <input type="hidden" name="tags" value="1">
+      <div class="pf-tagpick">
+        {%- for t in tags %}
+        <label class="check pf-tagpick-item">
+          <input type="checkbox" name="tag_id" value="{{ t.id }}"{% if t.checked %} checked{% endif %}>
+          <span class="check-text"><span class="check-label">{{ t.name }}</span></span>
+        </label>
+        {%- endfor %}
+      </div>
+      <p class="help">{{ tr("zones.tags_help") }}</p>
+    </fieldset>
+    {%- endif %}
     {{ m::field_number("enter_delay_min", tr("zones.enter_delay"), form.enter_delay_min, tr("common.min"), "0", "60", "1", tr("zones.enter_delay_help")) }}
     {{ m::field_number("leave_grace_min", tr("zones.leave_grace"), form.leave_grace_min, tr("common.min"), "0", "120", "1", tr("zones.leave_grace_help")) }}
     {{ m::field_number("max_open_h", tr("zones.max_open"), form.max_open_h, tr("common.hours"), "1", "24", "1", tr("zones.max_open_help")) }}
