@@ -72,7 +72,7 @@ fn parse_day(s: &str) -> Option<civil::Date> {
     // The same strict form the other forms use (`YYYY-MM-DD`).
     period::parse_local(s.trim(), "00:00", &jiff::tz::TimeZone::UTC)
         .ok()
-        .map(|t| t.to_zoned(jiff::tz::TimeZone::UTC).date())
+        .map(|t| t.to_zoned_datetime(jiff::tz::TimeZone::UTC).date())
 }
 
 /// The ISO week of `today`, Monday to Sunday.

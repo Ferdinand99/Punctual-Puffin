@@ -325,7 +325,7 @@ fn local(t: Timestamp, tz: &TimeZone) -> String {
     format!(
         "{} {}",
         period::fmt_date_nb(period::local_date(t, tz)),
-        t.to_zoned(tz.clone()).strftime("%H:%M:%S")
+        t.to_zoned_datetime(tz.clone()).strftime("%H:%M:%S")
     )
 }
 

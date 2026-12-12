@@ -234,7 +234,7 @@ fn due_zones(conn: &Connection, now: Timestamp, after: Option<i64>) -> rusqlite:
 /// not due: it runs once a local day, from [`PRUNE_HOUR`] on. `last` is the
 /// day it last ran.
 pub fn prune_due(last: Option<Date>, now: Timestamp, tz: &TimeZone) -> Option<Date> {
-    let local = now.to_zoned(tz.clone());
+    let local = now.to_zoned_datetime(tz.clone());
     let today = local.date();
     (local.hour() >= PRUNE_HOUR && last != Some(today)).then_some(today)
 }

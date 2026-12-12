@@ -2,7 +2,7 @@
 
 Punctual Puffin is one Rust crate, `punctual-puffin` (library `punctual_puffin`, binary `punctual-puffin`), built on
 [vole-kit](https://github.com/Ferdinand99/Vigilant-Vole/blob/main/docs/vole-kit.md), the shared Hedgerow kit in the
-Vigilant Vole repository (git tag `vole-kit-v0.10.0`). The kit brings sign-in with passkeys and passwords, setup,
+Vigilant Vole repository (git tag `vole-kit-v0.11.0`). The kit brings sign-in with passkeys and passwords, setup,
 users and roles, General settings, sessions and the same-origin checks, request budgets, the database plumbing and
 migrations, i18n, and the design system with its page layouts. Puffin adds the time model, zones, workouts, the
 timesheet and reports.

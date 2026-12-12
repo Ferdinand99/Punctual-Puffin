@@ -104,7 +104,7 @@ fn error_text(e: &ImportError) -> String {
 
 /// `t` in the organisation's zone as `YYYY-MM-DD HH:MM`.
 fn local_time(t: Timestamp, tz: &TimeZone) -> String {
-    t.to_zoned(tz.clone())
+    t.to_zoned_datetime(tz.clone())
         .strftime("%Y-%m-%d %H:%M")
         .to_string()
 }

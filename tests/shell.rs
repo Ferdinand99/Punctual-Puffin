@@ -124,7 +124,7 @@ async fn the_frame_has_landmarks_and_a_fold_button() {
     assert!(body.contains(r#"<script src="/static/shell.js"></script>"#));
     // The page's title has the picture of its entry.
     assert!(
-        body.contains(r#"<h1 class="page-title pf-title">"#),
+        body.contains(r#"<h1 class="page-title page-title-icon">"#),
         "{body}"
     );
 }

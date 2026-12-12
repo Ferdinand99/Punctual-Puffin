@@ -19,7 +19,7 @@ pub mod pdf;
 use std::collections::{BTreeMap, HashMap};
 
 use jiff::civil::{self, Weekday};
-use jiff::{Timestamp, Zoned};
+use jiff::{Timestamp, ZonedDateTime};
 use rusqlite::{Connection, OptionalExtension, params};
 use vole_kit::i18n::{self, Lang};
 
@@ -74,7 +74,7 @@ pub struct Timesheet {
     pub vacation: Vec<VacationYear>,
     pub signature: bool,
     /// When the sheet was made, in the organisation's time zone.
-    pub generated_at: Zoned,
+    pub generated_at: ZonedDateTime,
 }
 
 impl Timesheet {
@@ -581,7 +581,7 @@ pub fn build(
         holiday_absence_days,
         vacation,
         signature: opts.signature,
-        generated_at: now.to_zoned(tz),
+        generated_at: now.to_zoned_datetime(tz),
     })
 }
 

@@ -223,7 +223,7 @@ pub fn parse_ts_at(s: &str, col: usize) -> rusqlite::Result<Timestamp> {
     let bad = |why: String| rusqlite::Error::FromSqlConversionFailure(col, Type::Text, why.into());
     let parsed = jiff::fmt::strtime::parse(TS_FORMAT, s)
         .and_then(|t| t.to_datetime())
-        .and_then(|dt| dt.to_zoned(TimeZone::UTC))
+        .and_then(|dt| dt.to_zoned_datetime(TimeZone::UTC))
         .map_err(|e| bad(format!("not a stored time ({s:?}): {e}")))?
         .timestamp();
     if ts(parsed) != s {

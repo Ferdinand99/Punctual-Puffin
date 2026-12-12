@@ -6,7 +6,7 @@
 <link rel="stylesheet" href="/static/puffin.css">
 {{ pf::head("queue", title.as_str(), tr("entries.week_sub")) }}
 
-<div class="pf-bar">
+<div class="bar-card pf-bar">
   <nav class="pf-pills" aria-label="{{ tr("entries.week_nav") }}">
     <a class="btn btn-secondary btn-sm" href="{{ prev_href }}">{{ m::icon("chevron-left") }}<span>{{ tr("entries.prev_week") }}</span></a>
     {%- if !is_this_week %}
@@ -26,7 +26,7 @@
 {%- endif %}
 
 {%- if filters.any() %}
-<form class="pf-bar pf-filter" method="get" action="/entries" aria-label="{{ tr("entries.filter") }}">
+<form class="bar-card pf-bar pf-filter" method="get" action="/entries" aria-label="{{ tr("entries.filter") }}">
   <input type="hidden" name="week" value="{{ week_field }}">
   {%- if !user_field.is_empty() %}
   <input type="hidden" name="user" value="{{ user_field }}">

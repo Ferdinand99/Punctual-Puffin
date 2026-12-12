@@ -11,7 +11,7 @@
 {{ pf::head("download", tr("timesheet.title"), tr1("timesheet.sub_other", "name", other_name)) }}
 {%- endif %}
 
-<div class="pf-bar">
+<div class="bar-card pf-bar">
   <nav class="pf-pills" aria-label="{{ tr("timesheet.period_nav") }}">
     <a class="btn btn-secondary btn-sm btn-icon" href="{{ prev_href }}" aria-label="{{ tr("timesheet.prev") }}" data-tip="{{ tr("timesheet.prev") }}">{{ m::icon("chevron-left") }}</a>
     <span class="pf-pill-current num" aria-current="page">{{ period_label }}</span>

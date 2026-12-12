@@ -7,7 +7,7 @@
 {{ pf::head("tag", tr("tags.title"), tr("tags.sub")) }}
 
 {%- if can_edit %}
-<div class="pf-bar">
+<div class="bar-card pf-bar">
   <form class="pf-add" method="post" action="/settings/tags">
     <label class="vh" for="f-name-new">{{ tr("tags.name") }}</label>
     <input id="f-name-new" name="name" type="text" value="{{ add_value }}" placeholder="{{ tr("tags.name") }}" autocomplete="off" required{% if !error.is_empty() && edit_id == 0 %} aria-invalid="true" aria-describedby="list-error"{% endif %}>

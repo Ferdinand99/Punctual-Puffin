@@ -24,7 +24,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get as on_get;
 use axum::{Extension, Router};
 use axum_extra::extract::cookie::SignedCookieJar;
-use jiff::{Timestamp, Zoned, civil};
+use jiff::{Timestamp, ZonedDateTime, civil};
 use rusqlite::{Connection, OptionalExtension as _, params};
 use serde_json::json;
 use vole_kit::auth::CurrentUser;
@@ -153,7 +153,7 @@ pub struct Report {
     /// (not in the sums).
     pub needs_review: usize,
     pub running: usize,
-    pub generated_at: Zoned,
+    pub generated_at: ZonedDateTime,
     /// The language of the words in the report and its files.
     pub lang: Lang,
 }
@@ -295,7 +295,7 @@ fn day_text(lang: Lang, d: civil::Date) -> String {
 }
 
 /// When a report was made: `11.12.2026 kl. 10:00` / `2026-12-11 10:00`.
-fn made_text(lang: Lang, z: &Zoned) -> String {
+fn made_text(lang: Lang, z: &ZonedDateTime) -> String {
     let dt = z.datetime();
     let time = format!("{:02}:{:02}", dt.hour(), dt.minute());
     if lang == Lang::NB {
@@ -485,7 +485,7 @@ pub fn build(
         filters,
         needs_review,
         running,
-        generated_at: now.to_zoned(tz),
+        generated_at: now.to_zoned_datetime(tz),
         lang,
     })
 }
@@ -796,7 +796,7 @@ struct Asked {
 fn parse_day(s: &str) -> Option<civil::Date> {
     period::parse_local(s.trim(), "00:00", &jiff::tz::TimeZone::UTC)
         .ok()
-        .map(|t| t.to_zoned(jiff::tz::TimeZone::UTC).date())
+        .map(|t| t.to_zoned_datetime(jiff::tz::TimeZone::UTC).date())
 }
 
 fn this_week(today: civil::Date) -> (civil::Date, civil::Date) {

@@ -7,7 +7,7 @@
 {{ pf::head("clock", tr("today.title"), date_label.as_str()) }}
 
 {%- if picker.is_some() || can_edit %}
-<div class="pf-bar">
+<div class="bar-card pf-bar">
   {%- if let Some(p) = picker %}
   {{ pf::picker(p, "/") }}
   {%- endif %}
