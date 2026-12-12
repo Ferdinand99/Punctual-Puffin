@@ -148,11 +148,16 @@ pub async fn tick(p: &Puffin) -> Result<TickReport, ApiError> {
     let now = whole_seconds(p.clock.now());
     let ids = p.core.with_conn(move |c| due_zones(c, now, None)).await?;
     let mut report = reconcile_each(p, now, ids).await;
+    // Every organisation closes its own forgotten timers, each after its
+    // own limit.
     report.timers_closed = p
         .core
         .with_conn(move |c| {
-            let org = org::org(c, org::ORG_ID)?;
-            Ok(close_stale(c, now, org.id, org.max_timer_hours)?.len())
+            let mut closed = 0;
+            for o in org::all(c)? {
+                closed += close_stale(c, now, o.id, o.max_timer_hours)?.len();
+            }
+            Ok(closed)
         })
         .await?;
     Ok(report)
@@ -189,13 +194,13 @@ async fn reconcile_each(p: &Puffin, now: Timestamp, ids: Vec<i64>) -> TickReport
     report
 }
 
-/// Reconciles zone `zone_id` at `now` with the organisation's time zone.
+/// Reconciles zone `zone_id` at `now` with the instance's time zone.
 pub fn reconcile_zone(conn: &Connection, zone_id: i64, now: Timestamp) -> rusqlite::Result<Report> {
-    let org = org::org(conn, org::ORG_ID)?;
+    let timezone = org::timezone(conn)?;
     let Some(zone) = super::get(conn, zone_id)? else {
         return Ok(Report::default());
     };
-    let rules = super::rules(&zone, period::tz_from_name(&org.timezone));
+    let rules = super::rules(&zone, period::tz_from_name(&timezone));
     reconcile::reconcile(conn, &zone, &rules, now)
 }
 
@@ -209,24 +214,23 @@ fn newest_event(conn: &Connection, after: i64) -> rusqlite::Result<i64> {
 }
 
 /// The active zones with a project that have recorded events in the act
-/// window or an open entry; with `after`, only those of people with an
-/// event row after it.
+/// window or an open entry, in every organisation; with `after`, only those
+/// of people with an event row after it.
 fn due_zones(conn: &Connection, now: Timestamp, after: Option<i64>) -> rusqlite::Result<Vec<i64>> {
-    let org = org::org(conn, org::ORG_ID)?;
     let act_from = now.checked_sub(ACT_WINDOW).unwrap_or(Timestamp::MIN);
     let mut stmt = conn.prepare(
         "SELECT z.id FROM zones z
-          WHERE z.org_id = ?1 AND z.active = 1 AND z.project_id IS NOT NULL
-            AND (?3 IS NULL
-                 OR z.user_id IN (SELECT user_id FROM zone_events WHERE id > ?3))
+          WHERE z.active = 1 AND z.project_id IS NOT NULL
+            AND (?2 IS NULL
+                 OR z.user_id IN (SELECT user_id FROM zone_events WHERE id > ?2))
             AND (EXISTS (SELECT 1 FROM zone_events e
                           WHERE e.zone_id = z.id AND e.outcome = 'recorded'
-                            AND e.occurred_at >= ?2)
+                            AND e.occurred_at >= ?1)
                  OR EXISTS (SELECT 1 FROM time_entries t
                              WHERE t.zone_id = z.id AND t.end_at IS NULL))
           ORDER BY z.id",
     )?;
-    stmt.query_map(params![org.id, ts(act_from), after], |r| r.get(0))?
+    stmt.query_map(params![ts(act_from), after], |r| r.get(0))?
         .collect()
 }
 
@@ -241,10 +245,7 @@ pub fn prune_due(last: Option<Date>, now: Timestamp, tz: &TimeZone) -> Option<Da
 
 async fn prune_if_due(p: &Puffin, last: Option<Date>) -> Result<Option<Date>, ApiError> {
     let now = p.clock.now();
-    let zone = p
-        .core
-        .with_conn(|c| Ok(org::org(c, org::ORG_ID)?.timezone))
-        .await?;
+    let zone = p.core.with_conn(|c| org::timezone(c)).await?;
     let Some(day) = prune_due(last, now, &period::tz_from_name(&zone)) else {
         return Ok(last);
     };

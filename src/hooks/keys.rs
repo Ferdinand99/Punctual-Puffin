@@ -15,6 +15,7 @@ use vole_kit::auth::tokens;
 
 use crate::audit::{self, Actor, Subject};
 use crate::db::{parse_ts_at, ts};
+use crate::org;
 use crate::product::{HOOK_KEY_PREFIX, TOKEN_PREFIX};
 
 /// The longest label, in characters.
@@ -135,6 +136,7 @@ pub fn create(
         let id = conn.last_insert_rowid();
         audit::record_at(
             conn,
+            org::member_org(conn, user_id)?,
             at,
             actor,
             Some(user_id),
@@ -174,6 +176,7 @@ pub fn revoke(
         )?;
         audit::record_at(
             conn,
+            org::member_org(conn, user_id)?,
             at,
             actor,
             Some(user_id),

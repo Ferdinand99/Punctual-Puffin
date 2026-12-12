@@ -734,6 +734,7 @@ pub fn log_export(
         }
         record_at(
             conn,
+            org_id,
             now,
             Actor::User(viewer),
             person,

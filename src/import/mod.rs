@@ -331,6 +331,11 @@ pub fn default_mapping(
             Some(id) => Some(id),
             None => by_email()?,
         };
+        // Only a person of this organisation can be linked here.
+        let person = match person {
+            Some(id) if !org::is_member_of(conn, id, org_id)? => None,
+            other => other,
+        };
         members.insert(m.id.clone(), person);
     }
     Ok(Mapping {
@@ -555,7 +560,8 @@ pub fn imported_before(
     at.map(|s| parse_ts_at(&s, 0)).transpose()
 }
 
-/// Checks that every member is linked to an active person here; with
+/// Checks that every member is linked to an active person of the
+/// organisation; with
 /// `keep`, also remembers the links for the next import (and forgets the
 /// link of a member who is skipped now).
 fn members(
@@ -574,7 +580,8 @@ fn members(
                     params![user],
                     |r| r.get(0),
                 )?;
-                if !active {
+                // A person of another organisation is not linkable here.
+                if !active || !org::is_member_of(conn, *user, org_id)? {
                     return Err(ImportError::UnknownPerson(*user));
                 }
                 if keep {
@@ -1124,6 +1131,7 @@ impl Writer<'_> {
         let id = self.conn.last_insert_rowid();
         record_at(
             self.conn,
+            self.org_id,
             self.now,
             self.actor,
             None,

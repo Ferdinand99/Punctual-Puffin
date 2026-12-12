@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
-use common::{App, HOST, Web, add_user};
+use common::{App, HOST, Web, add_org, add_user, put_in_org};
 use jiff::{Timestamp, civil};
 use punctual_puffin::audit::Actor;
 use punctual_puffin::clock::ManualClock;
@@ -1769,4 +1769,68 @@ fn a_database_from_before_the_import_upgrades_to_the_fresh_one() {
         .collect::<rusqlite::Result<_>>()
         .unwrap();
     assert_eq!(ids, vec!["e-1".to_string()]);
+}
+
+#[tokio::test]
+async fn an_import_cannot_link_a_person_of_another_org() {
+    let app = app().await;
+    let (admin, alice) = people(&app).await;
+    let bob = add_user(&app, "bob-there", "editor").await;
+    let second = add_org(&app, "Andre").await;
+    put_in_org(&app, bob, second, false).await;
+    let bundle = solidtime::parse(&Export::standard().zip()).unwrap();
+    // The suggestion leaves out a person of another organisation, even one
+    // an earlier import had linked.
+    let mut m = mapping(&app, &bundle).await;
+    assert_eq!(m.members.get(&member(1)), Some(&Some(alice)));
+    m.members.insert(member(2), Some(bob));
+    let (b, w) = (bundle.clone(), m.clone());
+    let result = db(&app, move |c| {
+        Ok(import::apply(c, now(), Actor::User(admin), ORG_ID, &b, &w).map(|_| ()))
+    })
+    .await;
+    assert!(
+        matches!(result, Err(ImportError::UnknownPerson(id)) if id == bob),
+        "{result:?}"
+    );
+    let (b, w) = (bundle.clone(), m.clone());
+    let preview = db(&app, move |c| {
+        Ok(import::preview(c, now(), ORG_ID, &b, &w).map(|_| ()))
+    })
+    .await;
+    assert!(matches!(preview, Err(ImportError::UnknownPerson(id)) if id == bob));
+    // Nothing was stored, in either organisation.
+    assert_eq!(app.count("SELECT COUNT(*) FROM time_entries").await, 0);
+    // In bob's own organisation he is the one that can be linked ...
+    let (b, w) = (bundle.clone(), m.clone());
+    let own = db(&app, move |c| {
+        Ok(import::preview(c, now(), second, &b, &w).map(|_| ()))
+    })
+    .await;
+    assert!(
+        !matches!(own, Err(ImportError::UnknownPerson(id)) if id == bob),
+        "{own:?}"
+    );
+    // ... and alice (of the first organisation) is not.
+    let mut other = m;
+    other.members.insert(member(2), None);
+    other.members.insert(member(1), Some(alice));
+    let preview = db(&app, move |c| {
+        Ok(import::preview(c, now(), second, &bundle, &other).map(|_| ()))
+    })
+    .await;
+    assert!(matches!(preview, Err(ImportError::UnknownPerson(id)) if id == alice));
+}
+
+#[tokio::test]
+async fn the_suggested_links_only_name_people_of_the_org() {
+    let app = app().await;
+    let (_, alice) = people(&app).await;
+    let second = add_org(&app, "Andre").await;
+    put_in_org(&app, alice, second, false).await;
+    let bundle = solidtime::parse(&Export::standard().zip()).unwrap();
+    // alice's user name is her email, but she is not in the first
+    // organisation any more.
+    let m = mapping(&app, &bundle).await;
+    assert_eq!(m.members.get(&member(1)), Some(&None));
 }

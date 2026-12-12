@@ -120,6 +120,7 @@ pub fn insert(
         let created = get(conn, org_id, id)?.ok_or(NameError::NotFound)?;
         record_at(
             conn,
+            org_id,
             now,
             actor,
             None,
@@ -161,6 +162,7 @@ pub fn rename(
         };
         record_at(
             conn,
+            org_id,
             now,
             actor,
             None,
@@ -198,6 +200,7 @@ pub fn set_archived(
         };
         record_at(
             conn,
+            org_id,
             now,
             actor,
             None,

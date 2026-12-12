@@ -139,6 +139,7 @@ pub fn insert(
         let created = get(conn, org_id, id)?.ok_or(NameError::NotFound)?;
         record_at(
             conn,
+            org_id,
             now,
             actor,
             None,
@@ -180,6 +181,7 @@ pub fn rename(
         };
         record_at(
             conn,
+            org_id,
             now,
             actor,
             None,
@@ -224,6 +226,7 @@ pub fn delete(
         was["zones"] = json!(zones);
         record_at(
             conn,
+            org_id,
             now,
             actor,
             None,

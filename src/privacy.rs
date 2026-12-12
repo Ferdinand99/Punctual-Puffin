@@ -455,6 +455,9 @@ pub fn delete_person_data(
     user_id: i64,
 ) -> rusqlite::Result<DeleteReport> {
     write(conn, || {
+        // The person's own organisation, read before anything goes: the
+        // membership stays, so the row says where the data was.
+        let org_id = org::member_org(conn, user_id)?;
         let report = count_person_data(conn, user_id)?;
         // The audit rows first: they are found through the rows they are about.
         conn.execute(&format!("DELETE {AUDIT_ABOUT}"), params![user_id])?;
@@ -490,6 +493,7 @@ pub fn delete_person_data(
         });
         record_at(
             conn,
+            org_id,
             now,
             actor,
             Some(user_id),

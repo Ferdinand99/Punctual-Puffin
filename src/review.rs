@@ -340,6 +340,7 @@ fn mark(
     let after = state(conn, org_id, subject)?;
     record_at(
         conn,
+        org_id,
         now,
         actor,
         Some(person),
@@ -531,6 +532,7 @@ fn set_ok(
     let after = state(conn, org_id, subject)?;
     record_at(
         conn,
+        org_id,
         now,
         Actor::User(person),
         Some(person),
@@ -675,6 +677,7 @@ pub fn revert(
         let after = state(conn, org.id, subject)?;
         record_at(
             conn,
+            org.id,
             now,
             actor,
             Some(person),
@@ -807,8 +810,10 @@ async fn count(State(core): State<Core>, user: CurrentUser) -> ApiResult<Respons
     let uid = user.id;
     let n = core
         .with_conn(move |c| {
-            let org = org::org(c, org::ORG_ID)?;
-            Ok(pending(c, org.id, uid)?.len())
+            // The person's own organisation, not the one an administrator
+            // may have chosen: the number is about their own time.
+            let org_id = org::member_org(c, uid)?;
+            Ok(pending(c, org_id, uid)?.len())
         })
         .await?;
     Ok((

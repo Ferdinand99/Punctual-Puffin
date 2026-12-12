@@ -185,6 +185,21 @@ pub fn ensure_member(conn: &Connection, user_id: i64) -> rusqlite::Result<Member
     )
 }
 
+/// The organisation `user_id` belongs to. The member row is made at the
+/// first call, as [`ensure_member`] does. Fails when the user does not exist.
+pub fn member_org(conn: &Connection, user_id: i64) -> rusqlite::Result<i64> {
+    Ok(ensure_member(conn, user_id)?.org_id)
+}
+
+/// Whether `user_id` is a member of organisation `org_id`. A person with no
+/// member row yet counts as a member of [`DEFAULT_ORG_ID`] only.
+pub fn is_member_of(conn: &Connection, user_id: i64, org_id: i64) -> rusqlite::Result<bool> {
+    Ok(match member(conn, user_id)? {
+        Some(m) => m.org_id == org_id,
+        None => org_id == DEFAULT_ORG_ID,
+    })
+}
+
 /// Makes the person an administrator of their organisation, or takes it
 /// away. This is not the instance's administrator role. Fails when the user
 /// does not exist.

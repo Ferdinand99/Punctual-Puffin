@@ -346,6 +346,7 @@ fn audit(
 ) -> rusqlite::Result<i64> {
     record_at(
         conn,
+        a.org_id,
         now,
         actor,
         Some(a.user_id),
@@ -412,6 +413,9 @@ pub fn insert(
         return Err(AbsenceError::Forbidden);
     }
     write(conn, || {
+        if !org::is_member_of(conn, user_id, org.id)? {
+            return Err(AbsenceError::NotFound);
+        }
         let target = org::target_plan(conn, user_id)?;
         let input = checked(org, input, &target)?;
         let id = add(conn, now, actor, org, user_id, &input)?;
@@ -452,6 +456,9 @@ pub fn insert_range(
         return Err(AbsenceError::NoWorkdays);
     }
     write(conn, || {
+        if !org::is_member_of(conn, user_id, org.id)? {
+            return Err(AbsenceError::NotFound);
+        }
         let target = org::target_plan(conn, user_id)?;
         let mut ids = Vec::with_capacity(days.len());
         for day in &days {

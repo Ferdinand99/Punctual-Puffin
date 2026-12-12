@@ -136,6 +136,39 @@ pub async fn add_user(app: &App, name: &'static str, role: &'static str) -> i64 
         .unwrap()
 }
 
+/// Adds an organisation called `name`, with the standard settings; its id.
+pub async fn add_org(app: &App, name: &'static str) -> i64 {
+    app.puffin
+        .core
+        .with_conn(move |c| {
+            c.execute(
+                "INSERT INTO organisations (name) VALUES (?1)",
+                rusqlite::params![name],
+            )?;
+            Ok(c.last_insert_rowid())
+        })
+        .await
+        .unwrap()
+}
+
+/// Makes `user_id` a member of organisation `org_id` (an administrator of it
+/// when `org_admin`), whatever organisation they were in.
+pub async fn put_in_org(app: &App, user_id: i64, org_id: i64, org_admin: bool) {
+    app.puffin
+        .core
+        .with_conn(move |c| {
+            c.execute(
+                "INSERT INTO members (user_id, org_id, org_admin) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (user_id) DO UPDATE
+                    SET org_id = excluded.org_id, org_admin = excluded.org_admin",
+                rusqlite::params![user_id, org_id, org_admin],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
 /// A browser with its cookies.
 pub struct Web<'a> {
     pub app: &'a App,

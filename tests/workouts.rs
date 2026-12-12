@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
-use common::{App, Res, Web, add_user};
+use common::{App, Res, Web, add_org, add_user, put_in_org};
 use jiff::Timestamp;
 use punctual_puffin::audit::Actor;
 use punctual_puffin::clock::ManualClock;
@@ -1342,4 +1342,54 @@ async fn recipe_page_fills_in_the_sensor() {
     assert!(nb.body.contains("Trening fra Garmin"), "{}", nb.body);
     let quick = alice.get("/workouts/quick").await;
     assert!(quick.body.contains("Løping"), "{}", quick.body);
+}
+
+#[tokio::test]
+async fn a_garmin_workout_lands_in_the_persons_org() {
+    let (app, _) = app().await;
+    // alice and her project are in the first organisation, bob and his
+    // training project in a second.
+    let (alice, _) = person(&app, "alice").await;
+    let bob = add_user(&app, "bob", "editor").await;
+    let second = add_org(&app, "Andre").await;
+    put_in_org(&app, bob, second, false).await;
+    let trening = db(&app, move |c| {
+        c.execute(
+            "INSERT INTO projects (org_id, name) VALUES (?1, 'Trening')",
+            params![second],
+        )?;
+        Ok(c.last_insert_rowid())
+    })
+    .await;
+    set_workout_project(&app, bob, Some(trening)).await;
+    let k = key(&app, bob, HookKind::Workout).await;
+    let res = post(&app, &k, &template_body(&pick(&activities(), &[0]))).await;
+    assert_eq!(statuses(&res), ["created"]);
+    assert_eq!(
+        app.count("SELECT COUNT(*) FROM time_entries WHERE source = 'workout'")
+            .await,
+        1
+    );
+    assert_eq!(
+        app.count("SELECT org_id FROM time_entries WHERE source = 'workout'")
+            .await,
+        second
+    );
+    assert_eq!(
+        app.count("SELECT project_id FROM time_entries WHERE source = 'workout'")
+            .await,
+        trening
+    );
+    assert_eq!(
+        app.count("SELECT org_id FROM audit_log WHERE subject_kind = 'entry'")
+            .await,
+        second
+    );
+    // Nothing went to alice's organisation.
+    assert!(entries_of(&app, alice).await.is_empty());
+    assert_eq!(
+        app.count("SELECT COUNT(*) FROM time_entries WHERE org_id = 1")
+            .await,
+        0
+    );
 }

@@ -124,10 +124,11 @@ pub fn save_org(
         org::update_org(conn, &after)?;
         record_at(
             conn,
+            before.id,
             now,
             actor,
             None,
-            Subject::Org,
+            Subject::Org(before.id),
             "update",
             Some(&org_snapshot(&before)),
             Some(&org_snapshot(&after)),

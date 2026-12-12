@@ -7,7 +7,7 @@ mod common;
 use std::sync::Arc;
 
 use axum::http::StatusCode;
-use common::{App, Web, add_user};
+use common::{App, Web, add_org, add_user, put_in_org};
 use jiff::civil::date;
 use jiff::{SignedDuration, Timestamp};
 use punctual_puffin::absences::{self, AbsenceInput};
@@ -616,7 +616,7 @@ async fn org_timezone_change_validated() {
     })
     .await;
     assert_eq!(kit.as_deref(), Some("Europe/Oslo"));
-    let log = db(&app, |c| for_subject(c, Subject::Org)).await;
+    let log = db(&app, |c| for_subject(c, Subject::Org(1))).await;
     assert_eq!(log.len(), 2);
     assert_eq!(
         log[1].before.as_ref().unwrap()["timezone"],
@@ -2025,4 +2025,24 @@ async fn a_viewer_sees_read_only_settings_and_no_fix() {
     assert!(!me.body.contains("pf-readonly"), "{}", me.body);
     let review = bob.get("/review").await;
     assert!(review.body.contains("<span>Fix</span>"), "{}", review.body);
+}
+
+#[tokio::test]
+async fn the_review_count_is_that_of_the_persons_own_org() {
+    let app = app().await;
+    let alice = add_user(&app, "alice", "admin").await;
+    let mut bob = Web::new(&app, "bob", "editor").await;
+    let b = uid(&app, "bob").await;
+    let second = add_org(&app, "Andre").await;
+    put_in_org(&app, b, second, false).await;
+    for (org, user) in [(1, alice), (second, b)] {
+        app.exec(format!(
+            "INSERT INTO time_entries (org_id, user_id, start_at, end_at, source, status, review_reason)
+             VALUES ({org}, {user}, '2026-12-11T07:00:00Z', '2026-12-11T15:00:00Z', 'manual',
+                     'needs_review', 'edited_by_other')"
+        ))
+        .await;
+    }
+    let count = bob.get("/review/count").await;
+    assert!(count.body.contains(r#""count":1"#), "{}", count.body);
 }
