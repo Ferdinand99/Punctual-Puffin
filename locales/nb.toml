@@ -287,6 +287,10 @@ fix_one = "Rett {item}"
 approve_week_of = "Godkjenn alt i {week}"
 err_needs_target = "Den kan ikke gå tilbake: den var en hel dag, og den dagen har ikke noe ukemål nå. Rett den i stedet."
 err_edited_since = "Du har endret den siden, så å angre ville angret dine egne endringer også. Rett den i stedet, eller godkjenn den."
+err_changed_since = "Appen har endret den siden (avsluttet eller flyttet den), så å angre ville angret det også. Rett den i stedet, eller godkjenn den."
+reason_zone_refused = "Sonetid ikke ført"
+refused_when = "{day} fra {time}"
+refused_note = "Du var i sonen, men de andre oppføringene dine dekker allerede den tiden, så den laget ingen oppføring. Sjekk de oppføringene."
 
 [timesheet]
 title = "Timeliste"
@@ -440,7 +444,6 @@ err_calendar = "Velg en helligdagskalender."
 
 [shell]
 manage = "Administrer"
-people = "Personer"
 
 [zones]
 title = "Soner"

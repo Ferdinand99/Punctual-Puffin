@@ -41,6 +41,9 @@ pub enum Subject {
     Member(i64),
     /// A file handed out (a row in `exports`).
     Export(i64),
+    /// A stay a zone made no entry of, because the person's other entries
+    /// covered it (a row in `zone_refusals`).
+    ZoneRefusal(i64),
     Org,
 }
 
@@ -58,6 +61,7 @@ impl Subject {
             Subject::HookKey(_) => "hook_key",
             Subject::Member(_) => "member",
             Subject::Export(_) => "export",
+            Subject::ZoneRefusal(_) => "zone_refusal",
             Subject::Org => "org",
         }
     }
@@ -74,7 +78,8 @@ impl Subject {
             | Subject::Zone(id)
             | Subject::HookKey(id)
             | Subject::Member(id)
-            | Subject::Export(id) => *id,
+            | Subject::Export(id)
+            | Subject::ZoneRefusal(id) => *id,
             Subject::Org => ORG_ID,
         }
     }

@@ -13,6 +13,14 @@ fn only_the_first() -> Vec<(String, String)> {
         .collect()
 }
 
+/// The first two migrations: the schema with zone reconciliation.
+fn up_to_the_second() -> Vec<(String, String)> {
+    (MIGRATIONS.migrations)()
+        .into_iter()
+        .filter(|(name, _)| name == "0001_puffin.sql" || name == "0002_zone_reconcile.sql")
+        .collect()
+}
+
 fn nothing_after(_: &mut Connection) -> Result<(), MigrationError> {
     Ok(())
 }
@@ -21,6 +29,15 @@ static FIRST: MigrationSet = MigrationSet {
     core: migrate::CORE,
     adopt_core: None,
     migrations: only_the_first,
+    fk_off_marker: "-- pf:foreign_keys=off",
+    baseline: None,
+    after: nothing_after,
+};
+
+static SECOND: MigrationSet = MigrationSet {
+    core: migrate::CORE,
+    adopt_core: None,
+    migrations: up_to_the_second,
     fk_off_marker: "-- pf:foreign_keys=off",
     baseline: None,
     after: nothing_after,
@@ -65,7 +82,13 @@ fn a_database_from_the_first_schema_upgrades_to_the_fresh_one() {
     let before = jiff::Timestamp::now().as_second();
     let applied = apply_migrations_with(&mut old, &MIGRATIONS).unwrap();
     let after = jiff::Timestamp::now().as_second();
-    assert_eq!(applied, vec!["0002_zone_reconcile.sql".to_string()]);
+    assert_eq!(
+        applied,
+        vec![
+            "0002_zone_reconcile.sql".to_string(),
+            "0003_followups.sql".to_string()
+        ]
+    );
 
     let mut fresh = open();
     apply_migrations_with(&mut fresh, &MIGRATIONS).unwrap();
@@ -92,6 +115,94 @@ fn a_database_from_the_first_schema_upgrades_to_the_fresh_one() {
         .collect::<rusqlite::Result<_>>()
         .unwrap();
     assert_eq!(starts, vec![Some("2026-12-02T07:00:00Z".to_string()), None]);
+    // Running it again changes nothing.
+    assert!(
+        apply_migrations_with(&mut old, &MIGRATIONS)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_database_with_zone_reconciliation_upgrades_to_the_fresh_one() {
+    let mut old = open();
+    apply_migrations_with(&mut old, &SECOND).unwrap();
+    // Refused stays and deleted hours from before the upgrade (the second
+    // tombstone is gone again before it).
+    old.execute_batch(
+        "INSERT INTO users (username, password_hash, role) VALUES ('alice', 'x', 'editor');
+         INSERT INTO zones (org_id, user_id, public_id, name, created_at)
+         VALUES (1, 1, 'pz_aaaaaaaaaaaaaaaa', 'Site', '2026-12-01T08:00:00Z');
+         INSERT INTO zone_refusals (zone_id, user_id, zone_start_at, created_at)
+         VALUES (1, 1, '2026-12-02T07:00:00Z', '2026-12-02T08:00:00Z'),
+                (1, 1, '2026-12-01T07:00:00Z', '2026-12-01T08:00:00Z');
+         INSERT INTO zone_tombstones (id, zone_id, user_id, zone_start_at, from_at,
+                                      zone_end_at, created_at)
+         VALUES (1, 1, 1, '2026-12-02T07:00:00Z', '2026-12-02T07:00:00Z',
+                 '2026-12-02T09:00:00Z', '2026-12-02T10:00:00Z'),
+                (2, 1, 1, '2026-12-03T07:00:00Z', '2026-12-03T07:00:00Z',
+                 NULL, '2026-12-03T10:00:00Z');
+         DELETE FROM zone_tombstones WHERE id = 2;",
+    )
+    .unwrap();
+    let applied = apply_migrations_with(&mut old, &MIGRATIONS).unwrap();
+    assert_eq!(applied, vec!["0003_followups.sql".to_string()]);
+
+    let mut fresh = open();
+    apply_migrations_with(&mut fresh, &MIGRATIONS).unwrap();
+    assert_eq!(schema(&old), schema(&fresh));
+
+    // Every refusal is kept, with an id (oldest first) and still to be seen.
+    let refusals: Vec<(i64, String, Option<String>)> = old
+        .prepare("SELECT id, zone_start_at, seen_at FROM zone_refusals ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(
+        refusals,
+        vec![
+            (1, "2026-12-01T07:00:00Z".to_string(), None),
+            (2, "2026-12-02T07:00:00Z".to_string(), None),
+        ]
+    );
+    // A refused stay is still refused once.
+    assert_eq!(
+        old.execute(
+            "INSERT OR IGNORE INTO zone_refusals (zone_id, user_id, zone_start_at, created_at)
+             VALUES (1, 1, '2026-12-02T07:00:00Z', '2026-12-04T08:00:00Z')",
+            [],
+        )
+        .unwrap(),
+        0
+    );
+    // Tombstones keep their ids and rows, and from the upgrade on an id is
+    // never taken twice.
+    let kept: Vec<(i64, Option<String>)> = old
+        .prepare("SELECT id, zone_end_at FROM zone_tombstones ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(kept, vec![(1, Some("2026-12-02T09:00:00Z".to_string()))]);
+    old.execute_batch(
+        "INSERT INTO zone_tombstones (zone_id, user_id, zone_start_at, from_at, created_at)
+         VALUES (1, 1, '2026-12-05T07:00:00Z', '2026-12-05T07:00:00Z', '2026-12-05T10:00:00Z');
+         DELETE FROM zone_tombstones WHERE id = 2;
+         INSERT INTO zone_tombstones (zone_id, user_id, zone_start_at, from_at, created_at)
+         VALUES (1, 1, '2026-12-06T07:00:00Z', '2026-12-06T07:00:00Z', '2026-12-06T10:00:00Z');",
+    )
+    .unwrap();
+    let ids: Vec<i64> = old
+        .prepare("SELECT id FROM zone_tombstones ORDER BY id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(ids, vec![1, 3]);
     // Running it again changes nothing.
     assert!(
         apply_migrations_with(&mut old, &MIGRATIONS)

@@ -1238,10 +1238,7 @@ mod tests {
                 ]),
                 now
             ),
-            vec![
-                (t("08:00:00"), Some(t("12:00:00"))),
-                (t("13:00:00"), None)
-            ]
+            vec![(t("08:00:00"), Some(t("12:00:00"))), (t("13:00:00"), None)]
         );
         // Out and straight back in within one second: one stay goes on.
         assert_eq!(

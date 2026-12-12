@@ -225,6 +225,22 @@ async fn load_org(core: &Core) -> ApiResult<Org> {
     core.with_conn(|c| org::org(c)).await
 }
 
+/// The organisation, for an administrator who is a member of it; anyone
+/// else is refused (a kit administrator whose member row is in another
+/// organisation gets "not found", as on the time pages).
+async fn org_for_admin(core: &Core, user: &CurrentUser) -> ApiResult<Org> {
+    user.require_admin()?;
+    let org = load_org(core).await?;
+    let id = user.id;
+    let member_org = core
+        .with_conn(move |c| Ok(org::ensure_member(c, id)?.org_id))
+        .await?;
+    if member_org != org.id {
+        return Err(ApiError::NotFound);
+    }
+    Ok(org)
+}
+
 fn today_in(org: &Org, now: Timestamp) -> civil::Date {
     period::local_date(now, &period::tz_of(org))
 }
@@ -318,8 +334,7 @@ async fn org_page(
     user: CurrentUser,
     jar: SignedCookieJar,
 ) -> ApiResult<impl IntoResponse> {
-    user.require_admin()?;
-    let org = load_org(&core).await?;
+    let org = org_for_admin(&core, &user).await?;
     let today = today_in(&org, puffin.clock.now());
     render_org(&core, &user, &jar, today, OrgForm::of(&org)).await
 }
@@ -371,9 +386,8 @@ async fn org_submit(
     jar: SignedCookieJar,
     body: Bytes,
 ) -> ApiResult<Response> {
-    user.require_admin()?;
+    let org = org_for_admin(&core, &user).await?;
     let now = puffin.clock.now();
-    let org = load_org(&core).await?;
     let (mut form, input) = read_org_form(&body, &org);
     let Ok(input) = input else {
         // A picker value that is not one.
@@ -501,8 +515,7 @@ async fn person_page(
     jar: SignedCookieJar,
     Path(id): Path<i64>,
 ) -> ApiResult<impl IntoResponse> {
-    user.require_admin()?;
-    let org = load_org(&core).await?;
+    let org = org_for_admin(&core, &user).await?;
     let today = today_in(&org, puffin.clock.now());
     let (name, stored) = load_person(&core, id, today).await?;
     render_person(&core, &user, &jar, id, name, today, person_form(&stored)).await
@@ -519,9 +532,8 @@ async fn person_submit(
     Path(id): Path<i64>,
     body: Bytes,
 ) -> ApiResult<Response> {
-    user.require_admin()?;
+    let org = org_for_admin(&core, &user).await?;
     let now = puffin.clock.now();
-    let org = load_org(&core).await?;
     let today = today_in(&org, now);
     let (name, stored) = load_person(&core, id, today).await?;
     let mut form = person_form(&stored);

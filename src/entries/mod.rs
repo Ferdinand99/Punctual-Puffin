@@ -461,6 +461,8 @@ pub fn insert(
             None,
             Some(&snapshot(&created, &input.tag_ids)),
         )?;
+        // Made by someone else: the person approves it.
+        crate::review::created_by_other(conn, now, actor, org_id, Subject::Entry(id))?;
         Ok(id)
     })
 }
@@ -470,6 +472,8 @@ pub fn insert(
 /// start or end of a closed one, takes it over: it is locked, so automation
 /// never changes its times again. The breaks must still fit.
 /// Saving what is already there changes nothing and writes no audit row.
+/// A change by someone other than the person is marked for them to approve
+/// (`edited_by_other`, see `crate::review`).
 pub fn update(
     conn: &Connection,
     now: Timestamp,
@@ -479,7 +483,7 @@ pub fn update(
     input: &EntryInput,
 ) -> Result<(), EntryError> {
     let now = whole_second(now);
-    write(conn, || {
+    crate::review::by_other(conn, now, actor, org_id, Subject::Entry(id), || {
         let before = get(conn, org_id, id)?.ok_or(EntryError::NotFound)?;
         let tags_before = tag_ids(conn, id)?;
         let input = checked(

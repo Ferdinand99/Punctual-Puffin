@@ -20,7 +20,7 @@ use punctual_puffin::org::{self, ORG_ID};
 use punctual_puffin::period::{HolidayCalendar, IsoWeek};
 use punctual_puffin::review::{self, ReviewError};
 use punctual_puffin::summary::AbsenceKind;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
 fn at(s: &str) -> Timestamp {
     s.parse().unwrap()
@@ -1566,4 +1566,457 @@ async fn the_time_zone_is_the_kits_setting() {
     })
     .await;
     assert_eq!(db(&app, |c| org::org(c)).await.timezone, "Europe/Oslo");
+}
+
+// ---------------------------------------------------------------------------
+// Follow-ups: refused zone stays, marking in the model, later app changes,
+// organisation membership and viewers.
+// ---------------------------------------------------------------------------
+
+/// A zone of `user` named "Office" on a new project, and a refused stay of
+/// it that began at `start` (UTC). Returns the refusal's id.
+async fn refused_stay(app: &App, user: i64, start: &'static str) -> i64 {
+    db(app, move |c| {
+        let zone_id: i64 = match c
+            .query_row("SELECT id FROM zones WHERE user_id = ?1", [user], |r| {
+                r.get(0)
+            })
+            .optional()?
+        {
+            Some(id) => id,
+            None => {
+                c.execute(
+                    "INSERT INTO projects (org_id, name, color) VALUES (1, 'Praksis', 'teal')",
+                    [],
+                )?;
+                let project = c.last_insert_rowid();
+                punctual_puffin::zones::insert(
+                    c,
+                    at("2026-12-01T08:00:00Z"),
+                    Actor::User(user),
+                    user,
+                    &punctual_puffin::zones::ZoneInput {
+                        project_id: Some(project),
+                        ..punctual_puffin::zones::ZoneInput::new("Office")
+                    },
+                )
+                .unwrap()
+            }
+        };
+        c.execute(
+            "INSERT INTO zone_refusals (zone_id, user_id, zone_start_at, created_at)
+             VALUES (?1, ?2, ?3, ?3)",
+            rusqlite::params![zone_id, user, start],
+        )?;
+        Ok(c.last_insert_rowid())
+    })
+    .await
+}
+
+async fn seen_at(app: &App, id: i64) -> Option<String> {
+    db(app, move |c| {
+        c.query_row(
+            "SELECT seen_at FROM zone_refusals WHERE id = ?1",
+            [id],
+            |r| r.get(0),
+        )
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_refused_zone_stay_needs_a_look_until_the_person_has_seen_it() {
+    let app = app().await;
+    let mut admin = Web::new(&app, "root", "admin").await;
+    let mut bob = Web::new(&app, "bob", "editor").await;
+    let b = uid(&app, "bob").await;
+    // Thursday 10 December, 08:00 in Oslo.
+    let id = refused_stay(&app, b, "2026-12-10T07:00:00Z").await;
+    let items = pending(&app, b).await;
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].subject, Subject::ZoneRefusal(id));
+    assert!(!items[0].revertible);
+
+    let page = bob.get("/review").await;
+    assert!(
+        page.body.contains("Zone stay not recorded"),
+        "{}",
+        page.body
+    );
+    assert!(page.body.contains(">Office<"), "{}", page.body);
+    assert!(page.body.contains("from 08:00"), "{}", page.body);
+    assert!(page.body.contains("icons.svg#signal"), "{}", page.body);
+    assert!(
+        page.body.contains(r#"href="/entries?week=2026-W50""#),
+        "{}",
+        page.body
+    );
+    assert!(page.body.contains(r#"name="kind" value="refusal""#));
+    assert!(!page.body.contains("/review/revert"), "{}", page.body);
+    let count = bob.get("/review/count").await;
+    assert!(count.body.contains(r#""count":1"#), "{}", count.body);
+
+    // An administrator sees it on bob's list, but only bob settles it.
+    let other = admin.get(&format!("/review?user={b}")).await;
+    assert!(other.body.contains("Zone stay not recorded"));
+    let id_text = id.to_string();
+    let form = [("kind", "refusal"), ("id", id_text.as_str())];
+    let res = admin.post("/review/approve", &form).await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN, "{}", res.body);
+    assert_eq!(seen_at(&app, id).await, None);
+
+    let res = bob.post("/review/approve", &form).await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    assert_eq!(seen_at(&app, id).await, Some("2026-12-20T12:00:00Z".into()));
+    assert!(pending(&app, b).await.is_empty());
+    let log = db(&app, move |c| for_subject(c, Subject::ZoneRefusal(id))).await;
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0].action, "approve");
+    assert_eq!(log[0].actor_user_id, Some(b));
+
+    // Approving the week covers refused stays of that week only.
+    let in_week = refused_stay(&app, b, "2026-12-13T20:00:00Z").await;
+    let next_week = refused_stay(&app, b, "2026-12-14T07:00:00Z").await;
+    let res = bob
+        .post("/review/approve-week", &[("week", "2026-W50")])
+        .await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    assert!(seen_at(&app, in_week).await.is_some());
+    assert_eq!(seen_at(&app, next_week).await, None);
+    assert_eq!(pending(&app, b).await.len(), 1);
+    // Another person's refusal is not found by bob.
+    let c = add_user(&app, "carol", "editor").await;
+    let carols = refused_stay(&app, c, "2026-12-10T07:00:00Z").await;
+    let carols_text = carols.to_string();
+    let res = bob
+        .post(
+            "/review/approve",
+            &[("kind", "refusal"), ("id", carols_text.as_str())],
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::NOT_FOUND);
+    assert_eq!(seen_at(&app, carols).await, None);
+}
+
+/// Whether entry or absence `subject` is marked as changed by another, with
+/// one `flag` row by the administrator `by`.
+async fn marked(app: &App, subject: Subject, by: i64) -> bool {
+    let log = db(app, move |c| for_subject(c, subject)).await;
+    let flags: Vec<_> = log.iter().filter(|r| r.action == "flag").collect();
+    let table = match subject {
+        Subject::Absence(_) => "absences",
+        _ => "time_entries",
+    };
+    let id = subject.id();
+    let reason: Option<String> = db(app, move |c| {
+        c.query_row(
+            &format!("SELECT review_reason FROM {table} WHERE id = ?1"),
+            [id],
+            |r| r.get(0),
+        )
+    })
+    .await;
+    flags.len() == 1
+        && flags[0].actor_user_id == Some(by)
+        && reason.as_deref() == Some("edited_by_other")
+}
+
+#[tokio::test]
+async fn every_model_path_marks_a_change_by_another() {
+    let app = app().await;
+    let _admin = Web::new(&app, "root", "admin").await;
+    let root = uid(&app, "root").await;
+    let b = add_user(&app, "bob", "editor").await;
+    let admin = Actor::User(root);
+    // An entry the administrator adds for bob.
+    let input = EntryInput {
+        project_id: None,
+        description: String::new(),
+        start: at("2026-12-10T07:00:00Z"),
+        end: Some(at("2026-12-10T15:00:00Z")),
+        tag_ids: Vec::new(),
+    };
+    let added = db(&app, move |c| {
+        Ok(entries::insert(c, now(), admin, ORG_ID, b, &input, Source::Manual).unwrap())
+    })
+    .await;
+    assert!(marked(&app, Subject::Entry(added), root).await);
+    // Bob's own entries, changed by the administrator through the model.
+    let changed = model_entry(&app, b, "2026-12-09T07:00:00Z", "2026-12-09T15:00:00Z").await;
+    db(&app, move |c| {
+        let input = EntryInput {
+            project_id: None,
+            description: "fixed".into(),
+            start: at("2026-12-09T07:00:00Z"),
+            end: Some(at("2026-12-09T15:00:00Z")),
+            tag_ids: Vec::new(),
+        };
+        entries::update(c, now(), admin, ORG_ID, changed, &input).unwrap();
+        Ok(())
+    })
+    .await;
+    assert!(marked(&app, Subject::Entry(changed), root).await);
+    let with_break = model_entry(&app, b, "2026-12-08T07:00:00Z", "2026-12-08T15:00:00Z").await;
+    db(&app, move |c| {
+        entries::breaks::add_break(
+            c,
+            now(),
+            admin,
+            ORG_ID,
+            with_break,
+            punctual_puffin::period::BreakSpan::Minutes(30),
+        )
+        .unwrap();
+        Ok(())
+    })
+    .await;
+    assert!(marked(&app, Subject::Entry(with_break), root).await);
+    // The person's own change, and the app's, mark nothing.
+    let own = model_entry(&app, b, "2026-12-07T07:00:00Z", "2026-12-07T15:00:00Z").await;
+    db(&app, move |c| {
+        entries::breaks::add_break(
+            c,
+            now(),
+            Actor::User(b),
+            ORG_ID,
+            own,
+            punctual_puffin::period::BreakSpan::Minutes(30),
+        )
+        .unwrap();
+        Ok(())
+    })
+    .await;
+    assert_eq!(entry(&app, own).await.unwrap().status, Status::Ok);
+    // An absence the administrator adds.
+    let absence = db(&app, move |c| {
+        let org = org::org(c)?;
+        let member = org::ensure_member(c, b)?;
+        Ok(absences::insert(
+            c,
+            now(),
+            admin,
+            &org,
+            b,
+            &AbsenceInput {
+                day: date(2026, 12, 11),
+                kind: AbsenceKind::Sickness,
+                minutes: Some(60),
+                full_day: false,
+                note: String::new(),
+            },
+            &member,
+        )
+        .unwrap())
+    })
+    .await;
+    assert!(marked(&app, Subject::Absence(absence), root).await);
+}
+
+#[tokio::test]
+async fn the_model_refuses_a_stop_by_another_in_the_same_second() {
+    let app = app().await;
+    let _admin = Web::new(&app, "root", "admin").await;
+    let root = uid(&app, "root").await;
+    let b = add_user(&app, "bob", "editor").await;
+    let started = db(&app, move |c| {
+        Ok(entries::timer::start_timer(c, now(), Actor::User(b), ORG_ID, b, None, "").unwrap())
+    })
+    .await;
+    let stopped = db(&app, move |c| {
+        Ok(entries::timer::stop_timer(
+            c,
+            now(),
+            Actor::User(root),
+            ORG_ID,
+            b,
+            entries::timer::StopReason::Other,
+        ))
+    })
+    .await;
+    assert!(matches!(stopped, Err(entries::EntryError::JustStarted)));
+    let e = entry(&app, started.entry_id).await.expect("kept");
+    assert!(e.end.is_none());
+    assert_eq!(e.status, Status::Ok);
+    // A second later the stop goes through, for review.
+    let later = now() + SignedDuration::from_secs(1);
+    db(&app, move |c| {
+        entries::timer::stop_timer(
+            c,
+            later,
+            Actor::User(root),
+            ORG_ID,
+            b,
+            entries::timer::StopReason::Other,
+        )
+        .unwrap();
+        Ok(())
+    })
+    .await;
+    let e = entry(&app, started.entry_id).await.unwrap();
+    assert_eq!(e.end, Some(later));
+    assert_eq!(e.review_reason, Some(ReviewReason::StoppedByOther));
+    // The person's own double tap still drops the empty timer.
+    let again = db(&app, move |c| {
+        Ok(entries::timer::start_timer(c, later, Actor::User(b), ORG_ID, b, None, "").unwrap())
+    })
+    .await;
+    db(&app, move |c| {
+        entries::timer::stop_timer(
+            c,
+            later,
+            Actor::User(b),
+            ORG_ID,
+            b,
+            entries::timer::StopReason::Person,
+        )
+        .unwrap();
+        Ok(())
+    })
+    .await;
+    assert!(entry(&app, again.entry_id).await.is_none());
+}
+
+#[tokio::test]
+async fn undo_is_refused_after_the_app_changed_it() {
+    // Probe r09: the administrator edits bob's running timer, the app closes
+    // it at the longest timer later; undoing would reopen a timer that has
+    // "run" for half a day.
+    let (clock, app) = clocked().await;
+    let mut admin = Web::new(&app, "root", "admin").await;
+    let mut bob = Web::new(&app, "bob", "editor").await;
+    let b = uid(&app, "bob").await;
+    let start = now() - SignedDuration::from_hours(1);
+    let id = db(&app, move |c| {
+        Ok(
+            entries::timer::start_timer(c, start, Actor::User(b), ORG_ID, b, None, "")
+                .unwrap()
+                .entry_id,
+        )
+    })
+    .await;
+    let res = admin
+        .post(
+            &format!("/entries/{id}"),
+            &[
+                ("date", "2026-12-20"),
+                ("start", "12:00"),
+                ("end", ""),
+                ("description", "by root"),
+            ],
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    assert_eq!(
+        entry(&app, id).await.unwrap().review_reason,
+        Some(ReviewReason::EditedByOther)
+    );
+    assert!(pending(&app, b).await[0].revertible);
+    let later = now() + SignedDuration::from_hours(13);
+    clock.set(later);
+    let closed = db(&app, move |c| {
+        entries::timer::close_stale(c, later, ORG_ID, 12)
+    })
+    .await;
+    assert_eq!(closed, vec![id]);
+    assert!(!pending(&app, b).await[0].revertible);
+    let refused = db(&app, move |c| {
+        let org = org::org(c)?;
+        Ok(review::revert(
+            c,
+            later,
+            Actor::User(b),
+            &org,
+            Subject::Entry(id),
+        ))
+    })
+    .await;
+    assert!(matches!(refused, Err(ReviewError::ChangedSince)));
+    let res = bob
+        .post(
+            "/review/revert",
+            &[("kind", "entry"), ("id", &id.to_string())],
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER);
+    let page = bob.get("/review").await;
+    assert!(
+        page.body.contains("The app has changed it since"),
+        "{}",
+        page.body
+    );
+    assert!(entry(&app, id).await.unwrap().end.is_some());
+}
+
+/// Nit N5: a kit administrator whose member row is in another organisation
+/// does not reach this organisation's settings or people.
+#[tokio::test]
+async fn an_admin_of_another_organisation_does_not_reach_these_settings() {
+    let app = app().await;
+    let _root = Web::new(&app, "root", "admin").await;
+    let b = add_user(&app, "bob", "editor").await;
+    app.exec("INSERT INTO organisations (id, name) VALUES (2, 'Other')".into())
+        .await;
+    let d = add_user(&app, "dave", "admin").await;
+    app.exec(format!(
+        "INSERT OR REPLACE INTO members (user_id, org_id) VALUES ({d}, 2)"
+    ))
+    .await;
+    let mut dave = Web::anonymous(&app);
+    let res = dave
+        .post(
+            "/login",
+            &[("username", "dave"), ("password", common::PASSWORD)],
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER);
+    let before = fingerprint(&app).await;
+    let person = format!("/settings/org/people/{b}");
+    for path in ["/settings/org", person.as_str()] {
+        assert_eq!(dave.get(path).await.status, StatusCode::NOT_FOUND, "{path}");
+    }
+    let res = dave
+        .post(
+            "/settings/org",
+            &[
+                ("name", "Taken"),
+                ("holiday_calendar", "none"),
+                ("admin_sees_all", "true"),
+                ("max_timer_hours", "8"),
+            ],
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::NOT_FOUND);
+    let res = dave.post(&person, &[("target", "10")]).await;
+    assert_eq!(res.status, StatusCode::NOT_FOUND);
+    assert_eq!(before, fingerprint(&app).await);
+}
+
+/// Nit N6: a viewer's settings are shown read-only, and their review list
+/// has no "Fix" (the page it opens is read-only for them).
+#[tokio::test]
+async fn a_viewer_sees_read_only_settings_and_no_fix() {
+    let app = app().await;
+    let mut vera = Web::new(&app, "vera", "viewer").await;
+    let mut bob = Web::new(&app, "bob", "editor").await;
+    let v = uid(&app, "vera").await;
+    let b = uid(&app, "bob").await;
+    for user in [v, b] {
+        let id = model_entry(&app, user, "2026-12-11T07:00:00Z", "2026-12-11T15:00:00Z").await;
+        flag(&app, id, "auto_closed").await;
+    }
+    let me = vera.get("/settings/me").await;
+    assert!(
+        me.body
+            .contains(r#"<fieldset class="pf-readonly" disabled>"#),
+        "{}",
+        me.body
+    );
+    let review = vera.get("/review").await;
+    assert!(review.body.contains("/review/approve"), "{}", review.body);
+    assert!(!review.body.contains("<span>Fix</span>"), "{}", review.body);
+    // An editor keeps both.
+    let me = bob.get("/settings/me").await;
+    assert!(!me.body.contains("pf-readonly"), "{}", me.body);
+    let review = bob.get("/review").await;
+    assert!(review.body.contains("<span>Fix</span>"), "{}", review.body);
 }
