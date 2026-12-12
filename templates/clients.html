@@ -6,7 +6,7 @@
 <link rel="stylesheet" href="/static/puffin.css">
 {{ pf::head("users", tr("clients.title"), tr("clients.sub")) }}
 
-<div class="pf-bar">
+<div class="bar-card pf-bar">
   {%- if show_archived %}
   <a class="chip pf-chip-on" href="/settings/clients">{{ m::icon("x", "icon-sm") }}<span>{{ tr("clients.hide_archived") }}</span></a>
   {%- else if has_archived %}

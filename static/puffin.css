@@ -208,40 +208,14 @@
 /* The layout of the Hedgerow web vault ------------------------------------ */
 
 /* Closer together than the kit's sections: the bar belongs to its list. */
-.main:has(.pf-head),
-.settings-content:has(> .pf-head) {
+.main:has(.page-title-icon),
+.settings-content:has(> .page-head .page-title-icon) {
   gap: var(--sp-5);
-}
-
-/* The title with the picture of its side-menu entry. */
-.pf-title {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-3);
-  font-size: 1.625rem;
-  letter-spacing: -0.02em;
-}
-.pf-title .icon {
-  flex: none;
-  width: 22px;
-  height: 22px;
-  color: var(--brand);
 }
 
 /* The bar above a list: whose time, the period, filters, and "Add" at the
    end. */
-.pf-bar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--sp-2) var(--sp-3);
-  padding: var(--sp-3) var(--sp-4);
-  border: 1px solid var(--line);
-  border-radius: var(--r-lg);
-  background: var(--card);
-  box-shadow: var(--shadow-card);
-}
-.pf-bar:not(:has(*)) {
+.has-side .bar-card.pf-bar:not(:has(*)) {
   display: none;
 }
 .pf-bar-end {
@@ -445,12 +419,6 @@
 
 /* Phones: the bar's parts each take a line, "Add" at full width. */
 @media (max-width: 720px) {
-  .pf-title {
-    font-size: 1.375rem;
-  }
-  .pf-bar {
-    padding: var(--sp-3);
-  }
   .pf-person {
     flex: 1 1 100%;
   }

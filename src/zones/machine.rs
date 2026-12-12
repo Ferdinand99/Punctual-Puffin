@@ -329,7 +329,7 @@ mod tests {
         local
             .parse::<DateTime>()
             .unwrap()
-            .to_zoned(oslo())
+            .to_zoned_datetime(oslo())
             .unwrap()
             .timestamp()
     }

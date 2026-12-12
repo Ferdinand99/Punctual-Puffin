@@ -132,7 +132,7 @@ fn block_on_the_autumn_dst_day_uses_local_slots() {
             .entry
             .end
             .unwrap()
-            .to_zoned(tz)
+            .to_zoned_datetime(tz)
             .strftime("%H:%M")
             .to_string(),
         "02:30"

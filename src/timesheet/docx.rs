@@ -14,7 +14,7 @@
 
 use std::io::Write as _;
 
-use jiff::{Zoned, civil};
+use jiff::{ZonedDateTime, civil};
 use vole_kit::i18n::{self, Lang};
 
 use super::{
@@ -42,7 +42,7 @@ pub fn report(r: &Report) -> Vec<u8> {
 }
 
 /// The package around a document.
-fn package(made: &Zoned, title: &str, lang: Lang, document: String) -> Vec<u8> {
+fn package(made: &ZonedDateTime, title: &str, lang: Lang, document: String) -> Vec<u8> {
     let dt = made.datetime();
     let created = made.timestamp().strftime("%Y-%m-%dT%H:%M:%SZ").to_string();
     let parts: [(&str, String); 9] = [

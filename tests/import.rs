@@ -1354,7 +1354,7 @@ fn big_export(n: u32) -> Export {
         let minute = i64::from(i % 27) * 20;
         let from = day
             .at((minute / 60) as i8, (minute % 60) as i8, 0, 0)
-            .to_zoned(jiff::tz::TimeZone::UTC)
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
             .unwrap()
             .timestamp();
         let to = Timestamp::from_second(from.as_second() + 15 * 60).unwrap();

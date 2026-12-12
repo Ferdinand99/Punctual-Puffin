@@ -3,15 +3,11 @@
       {% import "partials/pf.html" as pf %}
   A title with its picture, and the person picker for administrators.
 -#}
+{% import "kit/macros.html" as m %}
 
-{#- The page's title with the picture of its side-menu entry. -#}
+{#- The page's title with the picture of its side-menu entry (the kit's header). -#}
 {% macro head(icon_name, title, subtitle = "") -%}
-<header class="page-head pf-head">
-  <h1 class="page-title pf-title"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#{{ icon_name }}"></use></svg><span>{{ title }}</span></h1>
-  {%- if !subtitle.is_empty() %}
-  <p class="page-sub">{{ subtitle }}</p>
-  {%- endif %}
-</header>
+{% call m::page_header(title, subtitle, "", "", icon_name) %}{% endcall %}
 {%- endmacro %}
 
 {#- Whose time the page shows (administrators). `keep_name`/`keep_value` is a

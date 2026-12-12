@@ -5802,8 +5802,8 @@ THE SOFTWARE.
 Used by:
   aho-corasick 1.1.5 (https://github.com/BurntSushi/aho-corasick)
   globset 0.4.22 (https://github.com/BurntSushi/ripgrep/tree/master/crates/globset)
-  jiff-core 0.1.8 (https://github.com/BurntSushi/jiff)
-  jiff 0.2.46 (https://github.com/BurntSushi/jiff)
+  jiff-core 1.1.1 (https://github.com/BurntSushi/jiff)
+  jiff 1.1.1 (https://github.com/BurntSushi/jiff)
   memchr 2.8.4 (https://github.com/BurntSushi/memchr)
   walkdir 2.5.1 (https://github.com/BurntSushi/walkdir)
 

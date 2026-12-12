@@ -795,7 +795,7 @@ async fn deleting_the_person_removes_their_zones_and_events() {
 fn local(s: &str) -> Timestamp {
     s.parse::<jiff::civil::DateTime>()
         .unwrap()
-        .to_zoned(oslo())
+        .to_zoned_datetime(oslo())
         .unwrap()
         .timestamp()
 }

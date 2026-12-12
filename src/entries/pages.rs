@@ -972,8 +972,8 @@ async fn week_page(
 // ---------------------------------------------------------------------------
 
 fn form_of(e: &Entry, tz: &TimeZone) -> EntryForm {
-    let start = e.start.to_zoned(tz.clone());
-    let end = e.end.map(|t| t.to_zoned(tz.clone()));
+    let start = e.start.to_zoned_datetime(tz.clone());
+    let end = e.end.map(|t| t.to_zoned_datetime(tz.clone()));
     EntryForm {
         id: e.id,
         date: start.date().to_string(),

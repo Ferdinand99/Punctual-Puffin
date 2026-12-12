@@ -73,13 +73,13 @@ pub fn tz_of(org: &Org) -> TimeZone {
 
 /// The local calendar date of `t` in `tz`.
 pub fn local_date(t: Timestamp, tz: &TimeZone) -> civil::Date {
-    t.to_zoned(tz.clone()).date()
+    t.to_zoned_datetime(tz.clone()).date()
 }
 
 /// The start of local day `d` as a UTC timestamp. Saturates at the ends of
 /// the representable range.
 fn start_of_day(d: civil::Date, tz: &TimeZone) -> Timestamp {
-    d.to_zoned(tz.clone())
+    d.to_zoned_datetime(tz.clone())
         .map_or(Timestamp::MIN, |z| z.timestamp())
 }
 
@@ -514,7 +514,9 @@ pub fn fmt_hours(seconds: i64) -> String {
 
 /// The local clock time, `08:15`.
 pub fn fmt_hm(t: Timestamp, tz: &TimeZone) -> String {
-    t.to_zoned(tz.clone()).strftime("%H:%M").to_string()
+    t.to_zoned_datetime(tz.clone())
+        .strftime("%H:%M")
+        .to_string()
 }
 
 /// The date the Norwegian way, `07.12.2026`.

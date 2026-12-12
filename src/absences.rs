@@ -915,7 +915,7 @@ fn parse_day(s: &str) -> Option<civil::Date> {
     // The same strict form the entry form uses (`YYYY-MM-DD`).
     period::parse_local(s, "00:00", &jiff::tz::TimeZone::UTC)
         .ok()
-        .map(|t| t.to_zoned(jiff::tz::TimeZone::UTC).date())
+        .map(|t| t.to_zoned_datetime(jiff::tz::TimeZone::UTC).date())
 }
 
 /// What the person asked for: one day, or a range of full days.

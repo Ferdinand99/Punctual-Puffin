@@ -7,7 +7,7 @@
 <link rel="stylesheet" href="/static/calendar.css">
 {{ pf::head("calendar", title.as_str(), subtitle.as_str()) }}
 
-<div class="pf-bar">
+<div class="bar-card pf-bar">
   <nav class="pf-pills" aria-label="{{ tr("calendar.month_nav") }}">
     {%- if !prev_href.is_empty() %}
     <a class="btn btn-secondary btn-sm" href="{{ prev_href }}">{{ m::icon("chevron-left") }}<span>{{ tr("calendar.prev") }}</span></a>

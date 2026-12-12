@@ -130,13 +130,13 @@ pub fn week_blocks(
 
 fn block_of(v: &EntryView, monday: civil::Date, tz: &TimeZone, now: Timestamp) -> Option<Block> {
     let e = &v.entry;
-    let start = e.start.to_zoned(tz.clone());
+    let start = e.start.to_zoned_datetime(tz.clone());
     let day = i64::from((start.date() - monday).get_days());
     let day = u8::try_from(day).ok().filter(|d| *d < 7)?;
     let start_s = wall_seconds(start.time());
     let start_slot = (start_s / SLOT_SECONDS) as u16;
     let end = e.end.unwrap_or(now).max(e.start);
-    let end = end.to_zoned(tz.clone());
+    let end = end.to_zoned_datetime(tz.clone());
     let clipped = end.date() != start.date();
     // The wall clock can run backwards (the repeated hour of autumn) and a
     // very short entry fills no slot: every block gets at least one.
