@@ -1117,3 +1117,52 @@ async fn the_side_menu_lists_zones_and_keys() {
     assert!(page.body.contains("href=\"/zones\""), "{}", page.body);
     assert!(page.body.contains("href=\"/settings/keys\""));
 }
+
+#[tokio::test]
+async fn a_viewer_revokes_their_own_key() {
+    // A person made a viewer after making a key: the key still works, and
+    // they can take it away themselves (revoking only removes access).
+    let (app, _) = app().await;
+    let mut viewer = Web::new(&app, "carol", "viewer").await;
+    let carol = user_id(&app, "carol").await;
+    let z = zone(&app, carol, None).await;
+    let k = key(&app, carol, HookKind::Zone).await;
+    let ok = hook(&app, &k, event(&z, "enter", "2026-12-10T06:00:00Z", None)).await;
+    assert_eq!(ok.status, StatusCode::OK, "{}", ok.body);
+    let id: i64 = db(&app, |c| {
+        c.query_row("SELECT id FROM hook_keys", [], |r| r.get(0))
+    })
+    .await;
+    let page = viewer.get("/settings/keys").await;
+    assert!(
+        page.body
+            .contains(&format!(r#"action="/settings/keys/{id}/revoke""#)),
+        "{}",
+        page.body
+    );
+    let res = viewer
+        .post(&format!("/settings/keys/{id}/revoke"), &[])
+        .await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    let res = hook(&app, &k, event(&z, "leave", "2026-12-10T06:00:00Z", None)).await;
+    assert_eq!(res.status, StatusCode::UNAUTHORIZED);
+    // Another person's key is still not theirs to revoke.
+    let alice = add_user(&app, "alice", "editor").await;
+    let other = key(&app, alice, HookKind::Zone).await;
+    let other_id: i64 = db(&app, |c| {
+        c.query_row("SELECT MAX(id) FROM hook_keys", [], |r| r.get(0))
+    })
+    .await;
+    let res = viewer
+        .post(&format!("/settings/keys/{other_id}/revoke"), &[])
+        .await;
+    assert_eq!(res.status, StatusCode::NOT_FOUND);
+    let za = zone(&app, alice, None).await;
+    let res = hook(
+        &app,
+        &other,
+        event(&za, "enter", "2026-12-10T06:00:00Z", None),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+}
