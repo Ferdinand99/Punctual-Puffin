@@ -34,7 +34,7 @@ pub mod workouts;
 pub mod zones;
 
 use std::net::IpAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::middleware::{from_fn, from_fn_with_state, map_response};
@@ -70,6 +70,9 @@ pub struct Puffin {
     /// Webhook keys just made, per person, waiting to be shown once on the
     /// Keys page after the redirect (never in a cookie or the database).
     pub fresh_keys: hooks::FreshKeys,
+    /// The data directory (the database, and the copies taken before an
+    /// upgrade in `backups`).
+    pub data_dir: PathBuf,
 }
 
 /// Installs the configuration, opens and migrates the database in
@@ -119,6 +122,7 @@ pub async fn start_with_clock(
         hook_fail_budgets: Arc::new(TokenBuckets::new()),
         zone_wake: Arc::new(tokio::sync::Notify::new()),
         fresh_keys: hooks::FreshKeys::default(),
+        data_dir: data_dir.to_path_buf(),
     })
 }
 

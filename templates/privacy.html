@@ -44,7 +44,7 @@
   {%- else %}
   <form class="form form-narrow" method="post" action="{{ action }}" id="delete-form">
     <div class="card">
-      {{ m::callout("danger", tr("privacy.irreversible")) }}
+      {{ m::callout("danger", tr2("privacy.irreversible", "n", backup_days, "newest", backups_newest)) }}
       <ul class="list" role="list" id="counts">
         {%- for c in counts %}
         {%- if c.n > 0 %}
@@ -55,7 +55,7 @@
       <p class="help">{{ tr("privacy.kept_account_help") }}</p>
       {{ m::field_text("confirm", tr1("privacy.confirm", "name", username), confirm, "text", username, tr("privacy.confirm_help"), true, "off", confirm_error) }}
       {%- if own %}
-      {{ m::field_text("password", tr("privacy.password"), "", "password", "", "", true, "current-password", password_error) }}
+      {{ m::field_text("password", tr("privacy.password"), "", "password", "", tr("privacy.password_help"), true, "current-password", password_error) }}
       {%- else %}
       {{ m::field_text("password", tr("privacy.password_admin"), "", "password", "", "", true, "current-password", password_error) }}
       {%- endif %}

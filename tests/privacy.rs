@@ -14,7 +14,7 @@ use jiff::{SignedDuration, Timestamp};
 use punctual_puffin::clock::ManualClock;
 use punctual_puffin::db::{MIGRATIONS, ts};
 use punctual_puffin::privacy::{
-    self, DELETE_ACTION, DeleteReport, Handling, PERSON_COLUMNS, PruneReport,
+    self, DELETE_ACTION, DeleteReport, Handling, NOT_A_PERSON, PERSON_COLUMNS, PruneReport,
 };
 use rusqlite::Connection;
 use rusqlite::types::ValueRef;
@@ -363,6 +363,18 @@ async fn the_page_says_what_is_stored_and_what_will_be_deleted() {
     // The keeping times, from the code.
     assert!(res.body.contains("90 days"), "{}", res.body);
     assert!(res.body.contains("730 days"), "{}", res.body);
+    // Copies taken before an upgrade, on the list and on the warning.
+    assert!(
+        res.body.contains("30 days; the 2 newest are always kept"),
+        "{}",
+        res.body
+    );
+    assert!(
+        res.body
+            .contains("after 30 days, apart from the 2 newest, which are always kept"),
+        "{}",
+        res.body
+    );
     assert!(
         res.body.contains("never stores coordinates"),
         "{}",
@@ -558,6 +570,72 @@ async fn a_cross_site_post_deletes_nothing() {
         .body(Body::from(body))
         .unwrap();
     assert_eq!(alice.send(req).await.status, StatusCode::SEE_OTHER);
+}
+
+/// Every file under `dir` whose bytes hold `needle`.
+fn files_holding(dir: &std::path::Path, needle: &[u8]) -> Vec<String> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            found.extend(files_holding(&path, needle));
+        } else if let Ok(bytes) = std::fs::read(&path)
+            && bytes.windows(needle.len()).any(|w| w == needle)
+        {
+            found.push(path.display().to_string());
+        }
+    }
+    found
+}
+
+#[tokio::test]
+async fn deleted_data_leaves_no_copy_in_the_files() {
+    let app = app().await;
+    let mut alice = Web::new(&app, "alice", "editor").await;
+    seed(&app, &[1]).await;
+    // Many rows with the marker, written through to the database file.
+    let mut sql = String::new();
+    for i in 0..40 {
+        sql.push_str(&format!(
+            "INSERT INTO time_entries (org_id, user_id, description, start_at, end_at, source)
+             VALUES (1, 1, 'zq-marker-only-1 {i}', '2026-11-{d:02}T08:00:00Z',
+                     '2026-11-{d:02}T09:00:00Z', 'manual');",
+            d = i % 28 + 1
+        ));
+    }
+    sql.push_str("PRAGMA wal_checkpoint(TRUNCATE);");
+    app.exec(sql).await;
+    let marker = b"zq-marker-only-1";
+    assert!(!files_holding(&app.dir, marker).is_empty());
+
+    let res = alice
+        .post(
+            "/settings/me/delete",
+            &[("confirm", "alice"), ("password", PASSWORD)],
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    // Neither the database file nor its log holds a byte of it.
+    assert_eq!(files_holding(&app.dir, marker), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_key_made_just_before_is_not_shown_after() {
+    let app = app().await;
+    let mut alice = Web::new(&app, "alice", "editor").await;
+    let res = alice.post("/settings/keys", &[("kind", "zone")]).await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    // Deleted before the Keys page showed it.
+    let res = alice
+        .post(
+            "/settings/me/delete",
+            &[("confirm", "alice"), ("password", PASSWORD)],
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    let page = alice.get("/settings/keys").await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(!page.body.contains("pfh_"), "{}", page.body);
 }
 
 // ---------------------------------------------------------------------------
@@ -774,6 +852,7 @@ async fn prune_drops_old_zone_events() {
             zone_refusals: 1,
             zone_tombstones: 2,
             exports: 1,
+            backups: 0,
         }
     );
     assert_eq!(
@@ -802,6 +881,70 @@ fn keeping_times_leave_the_reconciler_its_events() {
     assert!(privacy::ZONE_NOTES_KEPT > LOOKBACK);
     assert_eq!(privacy::zone_event_days(), 90);
     assert_eq!(privacy::export_days(), 730);
+    assert_eq!(privacy::backup_days(), 30);
+}
+
+#[tokio::test]
+async fn nightly_clean_up_drops_old_copies_but_keeps_the_two_newest() {
+    let app = app().await;
+    let dir = app.dir.join("backups");
+    std::fs::create_dir_all(&dir).unwrap();
+    let stamp = |days: i64| (now() - SignedDuration::from_hours(days * 24)).as_second();
+    let names = [
+        // The two newest stay even when old.
+        format!("puffin-before-0009_privacy-{}.db", stamp(40)),
+        format!("puffin-before-0004_clients_tags-{}-2.db", stamp(45)),
+        // Younger than 30 days would stay; these are older and go.
+        format!("puffin-before-0003_followups-{}.db", stamp(50)),
+        format!("puffin-before-kit-0004_sealed_secrets-{}.db", stamp(60)),
+    ];
+    for name in &names {
+        std::fs::write(dir.join(name), b"copy").unwrap();
+    }
+    std::fs::write(dir.join(format!("{}.plaintext-secrets", names[3])), b"note").unwrap();
+    // Not the kit's copies: left alone, whatever their names.
+    let others = [
+        "puffin-before-.db",
+        "puffin-before-0001-abc.db",
+        "manual.sqlite",
+        "other-before-0001_x-1000.db",
+    ];
+    for name in others {
+        std::fs::write(dir.join(name), b"x").unwrap();
+    }
+
+    let data_dir = app.dir.clone();
+    let report = app
+        .puffin
+        .core
+        .with_conn(move |c| privacy::nightly(c, &data_dir, now()))
+        .await
+        .unwrap();
+    assert_eq!(report.backups, 2);
+    let mut left: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().into_string().unwrap())
+        .collect();
+    left.sort();
+    let mut want: Vec<String> = names[..2].to_vec();
+    want.extend(others.iter().map(|s| s.to_string()));
+    want.sort();
+    assert_eq!(left, want);
+
+    // A newer copy: the oldest of the three is no longer among the two
+    // newest, and goes.
+    std::fs::write(
+        dir.join(format!(
+            "puffin-before-0002_zone_reconcile-{}.db",
+            stamp(29)
+        )),
+        b"copy",
+    )
+    .unwrap();
+    assert_eq!(privacy::prune_backups(&dir, "puffin-before-", now()), 1);
+    assert!(!dir.join(&names[1]).exists());
+    assert!(dir.join(&names[0]).exists());
 }
 
 // ---------------------------------------------------------------------------
@@ -859,8 +1002,10 @@ fn schema(c: &Connection) -> Vec<(String, String, Option<String>)> {
     .unwrap()
 }
 
-/// Every column of Puffin's own tables that holds a user id is in
-/// `privacy::PERSON_COLUMNS`, so a new one cannot escape deletion unnoticed.
+/// Every column of Puffin's own tables that holds a user id, or is named
+/// like one, is decided on in `privacy::PERSON_COLUMNS` (or recorded as
+/// something else in `privacy::NOT_A_PERSON`), so a new one cannot escape
+/// deletion unnoticed.
 #[test]
 fn every_column_with_a_person_is_decided() {
     let mut kit = open();
@@ -886,7 +1031,8 @@ fn every_column_with_a_person_is_decided() {
                 found.insert((table.clone(), col));
             }
         }
-        // A user id without a foreign key would be missed above.
+        // A user id without a foreign key would be missed above: every name
+        // that could hold one counts.
         let cols: Vec<String> = db
             .prepare(&format!("PRAGMA table_info(\"{table}\")"))
             .unwrap()
@@ -895,9 +1041,11 @@ fn every_column_with_a_person_is_decided() {
             .collect::<rusqlite::Result<_>>()
             .unwrap();
         for col in cols {
-            let named = col.ends_with("user_id")
-                || ["created_by", "updated_by", "requested_by", "started_by"]
-                    .contains(&col.as_str());
+            let lower = col.to_ascii_lowercase();
+            let named = lower.ends_with("_by")
+                || ["user", "person", "member", "owner"]
+                    .iter()
+                    .any(|w| lower.contains(w));
             if named {
                 found.insert((table.clone(), col));
             }
@@ -906,10 +1054,16 @@ fn every_column_with_a_person_is_decided() {
     let listed: BTreeSet<(String, String)> = PERSON_COLUMNS
         .iter()
         .map(|(t, c, _)| ((*t).to_string(), (*c).to_string()))
+        .chain(
+            NOT_A_PERSON
+                .iter()
+                .map(|(t, c, _)| ((*t).to_string(), (*c).to_string())),
+        )
         .collect();
     assert_eq!(
         found, listed,
-        "add each new column with a user id to privacy::PERSON_COLUMNS"
+        "decide on each new column with a user id in privacy::PERSON_COLUMNS \
+         (or record it in privacy::NOT_A_PERSON)"
     );
 }
 
@@ -942,4 +1096,39 @@ fn upgrading_adds_the_import_link_clean_up() {
     // Alice's member link went with her; bob's, and a project that happens
     // to have her id, stay.
     assert_eq!(left, vec!["m-b".to_string(), "p-1".to_string()]);
+}
+
+/// A later kit migration that rebuilds `users` drops its triggers; every
+/// start puts the import-link trigger back.
+#[test]
+fn a_start_puts_back_a_dropped_import_link_trigger() {
+    let mut db = open();
+    apply_migrations_with(&mut db, &MIGRATIONS).unwrap();
+    db.execute_batch("DROP TRIGGER users_delete_import_links;")
+        .unwrap();
+    assert!(
+        apply_migrations_with(&mut db, &MIGRATIONS)
+            .unwrap()
+            .is_empty()
+    );
+    let triggers: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master
+              WHERE type = 'trigger' AND name = 'users_delete_import_links'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(triggers, 1);
+    db.execute_batch(
+        "INSERT INTO users (username, password_hash, role) VALUES ('alice', 'x', 'editor');
+         INSERT INTO import_map (org_id, source, kind, external_id, local_id)
+         VALUES (1, 'solidtime', 'member', 'm-a', 1);
+         DELETE FROM users WHERE id = 1;",
+    )
+    .unwrap();
+    let links: i64 = db
+        .query_row("SELECT COUNT(*) FROM import_map", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(links, 0);
 }

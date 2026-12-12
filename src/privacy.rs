@@ -19,10 +19,17 @@
 //! deleted, and ask for the person's user name and the current password of
 //! whoever deletes.
 //!
-//! **The clean-up** ([`prune`]) runs once a night from the zone ticker. It
-//! keeps the zone events the reconciler reads ([`machine::LOOKBACK`]) with a
-//! wide margin, see the checks below.
+//! After a deletion the database file is rewritten ([`scrub`]): SQLite
+//! leaves deleted rows readable in free pages and the write-ahead log until
+//! then.
+//!
+//! **The clean-up** ([`nightly`]) runs once a night from the zone ticker:
+//! [`prune`] removes what has passed its keeping time (it keeps the zone
+//! events the reconciler reads, [`machine::LOOKBACK`], with a wide margin,
+//! see the checks below), and [`prune_backups`] removes old copies of the
+//! database that the kit takes before an upgrade.
 
+use std::path::Path as FsPath;
 use std::time::Instant;
 
 use askama::Template;
@@ -61,6 +68,12 @@ pub const ZONE_EVENTS_KEPT: SignedDuration = SignedDuration::from_hours(90 * 24)
 pub const ZONE_NOTES_KEPT: SignedDuration = SignedDuration::from_hours(90 * 24);
 /// How long the export log is kept: two years (730 days).
 pub const EXPORTS_KEPT: SignedDuration = SignedDuration::from_hours(730 * 24);
+/// How long a copy of the database taken before an upgrade is kept: 30 days,
+/// apart from the [`BACKUPS_ALWAYS_KEPT`] newest.
+pub const BACKUPS_KEPT: SignedDuration = SignedDuration::from_hours(30 * 24);
+/// The newest copies taken before an upgrade are kept whatever their age:
+/// the way back from the last two upgrades.
+pub const BACKUPS_ALWAYS_KEPT: usize = 2;
 
 // The reconciler derives stays from the events of the last `LOOKBACK` and
 // reads the notes about those stays: the clean-up must never take either
@@ -79,6 +92,11 @@ pub fn export_days() -> i64 {
     EXPORTS_KEPT.as_secs() / 86_400
 }
 
+/// [`BACKUPS_KEPT`] in whole days (for the privacy page).
+pub fn backup_days() -> i64 {
+    BACKUPS_KEPT.as_secs() / 86_400
+}
+
 /// What [`prune`] removed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PruneReport {
@@ -90,6 +108,16 @@ pub struct PruneReport {
     pub zone_tombstones: usize,
     /// Export log rows past their keeping time.
     pub exports: usize,
+    /// Copies of the database taken before an upgrade, past their keeping
+    /// time ([`nightly`] only).
+    pub backups: usize,
+}
+
+impl PruneReport {
+    /// Whether rows were removed from the database.
+    pub fn removed_rows(&self) -> bool {
+        self.zone_events + self.zone_refusals + self.zone_tombstones + self.exports > 0
+    }
 }
 
 fn cutoff(now: Timestamp, kept: SignedDuration) -> String {
@@ -126,8 +154,97 @@ pub fn prune(conn: &Connection, now: Timestamp) -> rusqlite::Result<PruneReport>
                 params![notes],
             )?,
             exports: conn.execute("DELETE FROM exports WHERE at < ?1", params![exports])?,
+            backups: 0,
         })
     })
+}
+
+/// Rewrites the database file without the free pages and empties the
+/// write-ahead log, so that rows just deleted leave no readable copy on
+/// disk (SQLite keeps their bytes in free pages and the log otherwise).
+/// Runs outside a transaction. A household's database takes milliseconds.
+pub fn scrub(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")
+}
+
+/// The nightly clean-up at `now`: [`prune`], then [`scrub`] when rows were
+/// removed (so that expired rows are gone from the file too), then
+/// [`prune_backups`] in `data_dir/backups`. A failed scrub is logged: the
+/// rows are gone from the tables either way.
+pub fn nightly(
+    conn: &Connection,
+    data_dir: &FsPath,
+    now: Timestamp,
+) -> rusqlite::Result<PruneReport> {
+    let mut report = prune(conn, now)?;
+    if report.removed_rows()
+        && let Err(err) = scrub(conn)
+    {
+        tracing::warn!(%err, "couldn't rewrite the database after the clean-up");
+    }
+    report.backups = prune_backups(
+        &data_dir.join("backups"),
+        crate::product::KIT.backup_prefix,
+        now,
+    );
+    Ok(report)
+}
+
+/// The time in a name the kit gives a copy taken before an upgrade:
+/// `{prefix}{migration}-{unix seconds}.db`, or `…-{seconds}-{n}.db` for a
+/// second copy within one second. `None` for any other name.
+fn backup_stamp(name: &str, prefix: &str) -> Option<i64> {
+    let rest = name.strip_prefix(prefix)?.strip_suffix(".db")?;
+    let parts: Vec<&str> = rest.split('-').collect();
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let stamp = match parts.as_slice() {
+        [label @ .., stamp, n] if !label.is_empty() && digits(stamp) && digits(n) => stamp,
+        [label @ .., stamp] if !label.is_empty() && digits(stamp) => stamp,
+        _ => return None,
+    };
+    stamp.parse().ok()
+}
+
+/// Deletes the copies of the database the kit took before an upgrade (in
+/// `dir`, named with `prefix`) that are older than [`BACKUPS_KEPT`] at
+/// `now`, keeping the [`BACKUPS_ALWAYS_KEPT`] newest whatever their age.
+/// Only regular files with the kit's name pattern are touched (and the
+/// kit's marker file next to a deleted copy). Returns how many copies went.
+pub fn prune_backups(dir: &FsPath, prefix: &str, now: Timestamp) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut copies: Vec<(i64, String)> = entries
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            Some((backup_stamp(&name, prefix)?, name))
+        })
+        .collect();
+    // Newest first.
+    copies.sort_by(|a, b| b.cmp(a));
+    let oldest_kept = now
+        .checked_sub(BACKUPS_KEPT)
+        .unwrap_or(Timestamp::MIN)
+        .as_second();
+    let mut deleted = 0;
+    for (stamp, name) in copies.into_iter().skip(BACKUPS_ALWAYS_KEPT) {
+        if stamp >= oldest_kept {
+            continue;
+        }
+        let path = dir.join(&name);
+        match std::fs::remove_file(&path) {
+            Ok(()) => {
+                deleted += 1;
+                let _ = std::fs::remove_file(dir.join(format!("{name}.plaintext-secrets")));
+            }
+            Err(err) => {
+                tracing::warn!(%err, path = %path.display(), "couldn't delete an old database copy");
+            }
+        }
+    }
+    deleted
 }
 
 // ---------------------------------------------------------------------------
@@ -179,6 +296,16 @@ pub const PERSON_COLUMNS: &[(&str, &str, Handling)] = &[
     ("zone_tombstones", "user_id", Handling::Delete),
     ("zones", "user_id", Handling::Delete),
 ];
+
+/// Columns whose names look like a person's but hold something else, with
+/// what they hold. The schema test asks every column ending in `_by` or
+/// naming a user, person, member or owner to be in [`PERSON_COLUMNS`] or
+/// here.
+pub const NOT_A_PERSON: &[(&str, &str, &str)] = &[(
+    "time_entries",
+    "taken_over_by",
+    "the id of the entry that took over",
+)];
 
 /// The audit action that records a deletion of a person's data.
 pub const DELETE_ACTION: &str = "delete_data";
@@ -398,6 +525,8 @@ struct PrivacyPage {
     back: String,
     back_label: String,
     stored: Vec<StoreRow>,
+    backup_days: i64,
+    backups_newest: usize,
     counts: Vec<CountRow>,
     total: usize,
     confirm: String,
@@ -438,9 +567,24 @@ fn stored_rows() -> Vec<StoreRow> {
         ("privacy.store_settings", until()),
         ("privacy.store_exports", days(export_days())),
         ("privacy.store_audit", until()),
+        ("privacy.store_import", until()),
         (
             "privacy.store_account",
             i18n::t("privacy.kept_account").to_string(),
+        ),
+        (
+            "privacy.store_backups",
+            i18n::tf(
+                "privacy.kept_backups",
+                &[
+                    ("n", &backup_days().to_string()),
+                    ("newest", &BACKUPS_ALWAYS_KEPT.to_string()),
+                ],
+            ),
+        ),
+        (
+            "privacy.store_logs",
+            i18n::t("privacy.kept_logs").to_string(),
         ),
     ]
     .into_iter()
@@ -526,6 +670,8 @@ async fn render(
             back,
             back_label,
             stored: stored_rows(),
+            backup_days: backup_days(),
+            backups_newest: BACKUPS_ALWAYS_KEPT,
             counts: count_rows(&report),
             total: report.total(),
             confirm: typed.confirm,
@@ -605,8 +751,16 @@ async fn submit(
     let now = puffin.clock.now();
     let (actor, id) = (Actor::User(user.id), who.id);
     let report = core
-        .with_conn(move |c| delete_person_data(c, now, actor, id))
+        .with_conn(move |c| {
+            let report = delete_person_data(c, now, actor, id)?;
+            if let Err(err) = scrub(c) {
+                tracing::warn!(%err, "couldn't rewrite the database after a deletion");
+            }
+            Ok(report)
+        })
         .await?;
+    // A key made just before is dead now: never show it.
+    puffin.fresh_keys.forget(id);
     tracing::info!(
         actor = user.id,
         person = id,

@@ -38,9 +38,22 @@ fn migrations() -> Vec<(String, String)> {
         .collect()
 }
 
-fn no_fixups(_: &mut Connection) -> Result<(), MigrationError> {
+/// Run after the migrations at every start: puts back what a later kit
+/// migration could have dropped. Migration 0009's trigger lives on the
+/// kit's `users` table, and SQLite drops a table's triggers when a migration
+/// rebuilds the table; without it, deleting an account would leave its
+/// import links behind.
+fn after_migrations(conn: &mut Connection) -> Result<(), MigrationError> {
+    conn.execute_batch(IMPORT_LINKS_TRIGGER)?;
     Ok(())
 }
+
+/// The trigger of `0009_privacy.sql`, created when it is missing.
+pub const IMPORT_LINKS_TRIGGER: &str = "
+CREATE TRIGGER IF NOT EXISTS users_delete_import_links AFTER DELETE ON users
+BEGIN
+    DELETE FROM import_map WHERE kind = 'member' AND local_id = OLD.id;
+END;";
 
 /// The kit's core set first, then Puffin's (a fresh product: nothing to adopt).
 pub static MIGRATIONS: MigrationSet = MigrationSet {
@@ -49,7 +62,7 @@ pub static MIGRATIONS: MigrationSet = MigrationSet {
     migrations,
     fk_off_marker: "-- pf:foreign_keys=off",
     baseline: None,
-    after: no_fixups,
+    after: after_migrations,
 };
 
 /// Runs `f` as one write: all of it is kept or none of it.
