@@ -338,7 +338,7 @@ fn project_label(p: Option<&Project>) -> (String, String) {
     }
 }
 
-fn row_of(v: &EntryView, tz: &TimeZone, tags: &HashMap<i64, Vec<Tag>>) -> EntryRow {
+pub(crate) fn row_of(v: &EntryView, tz: &TimeZone, tags: &HashMap<i64, Vec<Tag>>) -> EntryRow {
     let (project, color) = project_label(v.project.as_ref());
     EntryRow {
         href: format!("/entries/{}", v.entry.id),
