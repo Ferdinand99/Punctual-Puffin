@@ -261,7 +261,8 @@ async fn revoke_key(
     jar: SignedCookieJar,
     Path(id): Path<i64>,
 ) -> ApiResult<Response> {
-    crate::access::require_write(&user)?;
+    // Anyone may revoke their own key, a viewer too: revoking only takes
+    // access away (a person made a viewer keeps the keys they made before).
     let (now, uid) = (puffin.clock.now(), user.id);
     let done = core
         .with_conn(move |c| keys::revoke(c, now, Actor::User(uid), uid, id))

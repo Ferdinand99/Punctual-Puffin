@@ -287,6 +287,10 @@ fix_one = "Fix {item}"
 approve_week_of = "Approve everything in {week}"
 err_needs_target = "It cannot go back: it was a full day, and that day has no weekly target now. Fix it instead."
 err_edited_since = "You have changed it since, so undoing would undo your own changes too. Fix it instead, or approve it."
+err_changed_since = "The app has changed it since (it closed or moved it), so undoing would undo that too. Fix it instead, or approve it."
+reason_zone_refused = "Zone stay not recorded"
+refused_when = "{day} from {time}"
+refused_note = "You were in the zone, but your other entries already cover that time, so it made no entry. Check those entries."
 
 [timesheet]
 title = "Timesheet"
@@ -440,7 +444,6 @@ err_calendar = "Pick a public holiday calendar."
 
 [shell]
 manage = "Manage"
-people = "People"
 
 [zones]
 title = "Zones"

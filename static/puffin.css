@@ -167,13 +167,17 @@
   flex-wrap: wrap;
   gap: var(--sp-3);
 }
+/* A viewer's settings: a disabled fieldset around the form, with no frame. */
+.pf-readonly {
+  border: 0;
+  margin: 0;
+  min-width: 0;
+  padding: 0;
+}
 /* Needs a look. */
 .pf-review {
   align-items: flex-start;
   gap: var(--sp-3);
-}
-.pf-review .pf-dot {
-  margin-top: 0.4rem;
 }
 .pf-review-before {
   margin-top: var(--sp-1);

@@ -7,6 +7,10 @@
 {{ pf::head("user", tr("me.title"), tr("me.sub")) }}
 
 <form class="form form-narrow" method="post" action="/settings/me">
+  {%- if !can_edit %}
+  {#- A viewer only reads: every field is shown, none can be changed. #}
+  <fieldset class="pf-readonly" disabled>
+  {%- endif %}
   <div class="card">
     {%- if !form.error.is_empty() %}
     {{ m::callout("danger", form.error) }}
@@ -45,6 +49,8 @@
   <div class="form-actions">
     {{ m::button(tr("common.save")) }}
   </div>
+  {%- else %}
+  </fieldset>
   {%- endif %}
 </form>
 

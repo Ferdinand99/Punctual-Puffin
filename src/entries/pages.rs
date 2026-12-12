@@ -34,12 +34,11 @@ use super::{
 use crate::Puffin;
 use crate::absences::{self, Absence, AbsenceRow, VacationView};
 use crate::access::{self, Mode, Picker, Shown, Want};
-use crate::audit::{Actor, Subject};
+use crate::audit::Actor;
 use crate::db::{ReviewReason, Source, Status, write};
 use crate::org::{self, ORG_ID, Org};
 use crate::period::{self, BreakError, BreakSpan, IsoWeek, TargetPlan};
 use crate::projects::{self, Project};
-use crate::review;
 use crate::summary::{self, AbsenceLine, Totals, WorkLine};
 
 /// The routes of the time pages and the timer buttons.
@@ -1054,11 +1053,7 @@ async fn create(
             let added = core
                 .with_conn(move |c| {
                     Ok(write(c, || {
-                        let id =
-                            super::insert(c, now, actor, ORG_ID, person, &input, Source::Manual)?;
-                        // Made by someone else: the person approves it.
-                        review::created_by_other(c, now, actor, ORG_ID, Subject::Entry(id))?;
-                        Ok::<_, EntryError>(id)
+                        super::insert(c, now, actor, ORG_ID, person, &input, Source::Manual)
                     }))
                 })
                 .await?;
@@ -1140,14 +1135,7 @@ async fn save(
                         end,
                         tag_ids: tag_ids(c, id)?,
                     };
-                    Ok(review::by_other(
-                        c,
-                        now,
-                        actor,
-                        ORG_ID,
-                        Subject::Entry(id),
-                        || super::update(c, now, actor, ORG_ID, id, &input),
-                    ))
+                    Ok(super::update(c, now, actor, ORG_ID, id, &input))
                 })
                 .await?;
             match result {
@@ -1321,16 +1309,7 @@ async fn add_break(
         Ok(span) => {
             let actor = Actor::User(user.id);
             let added = core
-                .with_conn(move |c| {
-                    Ok(review::by_other(
-                        c,
-                        now,
-                        actor,
-                        ORG_ID,
-                        Subject::Entry(id),
-                        || breaks::add_break(c, now, actor, ORG_ID, id, span),
-                    ))
-                })
+                .with_conn(move |c| Ok(breaks::add_break(c, now, actor, ORG_ID, id, span)))
                 .await?;
             match added {
                 Ok(_) => {
@@ -1370,18 +1349,9 @@ async fn delete_break(
     let org = load_org(&core).await?;
     load_entry(&core, &user, &org, id, Want::Edit).await?;
     let actor = Actor::User(user.id);
-    core.with_conn(move |c| {
-        Ok(review::by_other(
-            c,
-            now,
-            actor,
-            ORG_ID,
-            Subject::Entry(id),
-            || breaks::delete_break(c, now, actor, ORG_ID, id, bid),
-        ))
-    })
-    .await?
-    .map_err(fatal)?;
+    core.with_conn(move |c| Ok(breaks::delete_break(c, now, actor, ORG_ID, id, bid)))
+        .await?
+        .map_err(fatal)?;
     let jar = flash(jar, "success", i18n::t("breaks.deleted"));
     Ok((jar, Redirect::to(&format!("/entries/{id}"))).into_response())
 }
@@ -1455,15 +1425,11 @@ async fn timer_stop(
                     timer::stop_timer(c, now, actor, ORG_ID, person, timer::StopReason::Person)
                 }
                 // A stop by another never drops the person's entry: one that
-                // started this very second is left running ("just started").
-                Mode::Other => write(c, || {
-                    if running(c, ORG_ID, person)?
-                        .is_some_and(|e| e.start >= super::whole_second(now))
-                    {
-                        return Err(EntryError::JustStarted);
-                    }
+                // started this very second is left running ("just started",
+                // see `timer`).
+                Mode::Other => {
                     timer::stop_timer(c, now, actor, ORG_ID, person, timer::StopReason::Other)
-                }),
+                }
             })
         })
         .await?;
