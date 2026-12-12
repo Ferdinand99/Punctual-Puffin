@@ -299,7 +299,7 @@ pub const PERSON_COLUMNS: &[(&str, &str, Handling)] = &[
 
 /// Columns whose names look like a person's but hold something else, with
 /// what they hold. The schema test asks every column ending in `_by` or
-/// naming a user, person, member or owner to be in [`PERSON_COLUMNS`] or
+/// naming a user, person or member (and the like) to be in [`PERSON_COLUMNS`] or
 /// here.
 pub const NOT_A_PERSON: &[(&str, &str, &str)] = &[(
     "time_entries",
