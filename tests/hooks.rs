@@ -1181,15 +1181,17 @@ async fn the_side_menu_lists_zones_and_keys() {
 
 #[tokio::test]
 async fn a_viewer_revokes_their_own_key() {
-    // A person made a viewer after making a key: the key still works, and
-    // they can take it away themselves (revoking only removes access).
+    // A person made a viewer after making a key: the key still
+    // authenticates (the hook answers read_only), and they can take it away
+    // themselves (revoking only removes access).
     let (app, _) = app().await;
     let mut viewer = Web::new(&app, "carol", "viewer").await;
     let carol = user_id(&app, "carol").await;
     let z = zone(&app, carol, None).await;
     let k = key(&app, carol, HookKind::Zone).await;
-    let ok = hook(&app, &k, event(&z, "enter", "2026-12-10T06:00:00Z", None)).await;
-    assert_eq!(ok.status, StatusCode::OK, "{}", ok.body);
+    let res = hook(&app, &k, event(&z, "enter", "2026-12-10T06:00:00Z", None)).await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN, "{}", res.body);
+    assert_eq!(code_of(&res), "read_only");
     let id: i64 = db(&app, |c| {
         c.query_row("SELECT id FROM hook_keys", [], |r| r.get(0))
     })
