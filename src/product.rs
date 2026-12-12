@@ -119,6 +119,7 @@ pub static KIT: KitConfig = KitConfig {
         settings_tabs: &[
             SettingsTab::GENERAL,
             crate::admin::TAB,
+            crate::import::pages::TAB,
             crate::me::TAB,
             crate::projects::TAB,
             crate::clients::TAB,
@@ -252,6 +253,7 @@ pub static SIDEBAR: Sidebar = Sidebar {
             items: &[
                 SidebarItem::Tab(&PEOPLE_TAB),
                 SidebarItem::Tab(&crate::admin::TAB),
+                SidebarItem::Tab(&crate::import::pages::TAB),
                 SidebarItem::Tab(&SettingsTab::GENERAL),
             ],
         },

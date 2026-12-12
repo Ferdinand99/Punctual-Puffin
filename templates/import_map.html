@@ -1,0 +1,91 @@
+{% extends "kit/settings_layout.html" %}
+{% import "kit/macros.html" as m %}
+{% import "partials/pf.html" as pf %}
+
+{% block settings_content %}
+<link rel="stylesheet" href="/static/puffin.css">
+{{ pf::head("upload", tr("import.map_title"), tr1("import.map_sub", "file", file_name)) }}
+
+{%- if !error.is_empty() %}
+<div id="import-error">{{ m::callout("danger", error, tr("import.err_title")) }}</div>
+{%- endif %}
+{%- if !version_known %}
+{{ m::callout("warning", tr1("import.version_unknown", "version", version)) }}
+{%- endif %}
+{%- if !imported_before.is_empty() %}
+{{ m::callout("info", tr1("import.imported_before", "at", imported_before)) }}
+{%- endif %}
+
+<div class="pf-listcard">
+  <div class="table-wrap">
+    <table class="table" id="totals">
+      <tbody>
+        {%- for t in totals %}
+        <tr><td>{{ t.label }}</td><td class="num">{{ t.n }}</td></tr>
+        {%- endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<section class="section" aria-labelledby="members-title">
+  {% call m::section_head(tr("import.members"), tr("import.members_sub"), "members-title") %}{% endcall %}
+  <form method="post" action="/settings/import/{{ id }}">
+    <div class="pf-listcard">
+      <div class="table-wrap">
+        <table class="table table-stack" id="members">
+          <thead><tr>
+            <th>{{ tr("import.member") }}</th>
+            <th class="num">{{ tr("import.member_entries") }}</th>
+            <th>{{ tr("import.member_period") }}</th>
+            <th>{{ tr("import.person") }}</th>
+          </tr></thead>
+          <tbody>
+            {%- for r in members %}
+            <tr>
+              <td class="td-primary">{{ r.name }}{% if !r.email.is_empty() %}<br><span class="muted">{{ r.email }}</span>{% endif %}</td>
+              <td data-label="{{ tr("import.member_entries") }}" class="num">{{ r.entries }}</td>
+              <td data-label="{{ tr("import.member_period") }}">{% if r.first.is_empty() %}—{% else %}{{ r.first }} – {{ r.last }}{% endif %}</td>
+              <td data-label="{{ tr("import.person") }}">
+                <select name="{{ r.field }}" aria-label="{{ tr1("import.person_for", "name", r.name) }}">
+                  <option value=""{% if r.skip_selected %} selected{% endif %}>{{ tr("import.skip") }}</option>
+                  {%- for p in r.people %}
+                  <option value="{{ p.id }}"{% if p.selected %} selected{% endif %}>{{ p.name }}</option>
+                  {%- endfor %}
+                </select>
+              </td>
+            </tr>
+            {%- endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+    <div class="form-actions">
+      {{ m::button(tr("import.check"), "secondary", "search") }}
+      {{ m::link_button("/settings/import", tr("common.cancel")) }}
+    </div>
+  </form>
+</section>
+
+{%- if checked %}
+<section class="section" aria-labelledby="preview-title">
+  {% call m::section_head(tr("import.preview"), tr("import.preview_sub"), "preview-title") %}{% endcall %}
+  <div class="pf-listcard">
+    <div class="table-wrap">
+      <table class="table" id="preview">
+        <tbody>
+          {%- for l in preview %}
+          <tr><td>{{ l.label }}</td><td class="num">{{ l.n }}</td></tr>
+          {%- endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+  <form method="post" action="/settings/import/{{ id }}/apply">
+    <div class="form-actions">
+      {{ m::button(tr("import.apply"), "primary", "download") }}
+    </div>
+  </form>
+</section>
+{%- endif %}
+{% endblock %}

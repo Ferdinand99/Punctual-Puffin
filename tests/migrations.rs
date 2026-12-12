@@ -87,7 +87,8 @@ fn a_database_from_the_first_schema_upgrades_to_the_fresh_one() {
         vec![
             "0002_zone_reconcile.sql".to_string(),
             "0003_followups.sql".to_string(),
-            "0004_clients_tags.sql".to_string()
+            "0004_clients_tags.sql".to_string(),
+            "0008_import.sql".to_string()
         ]
     );
 
@@ -153,7 +154,8 @@ fn a_database_with_zone_reconciliation_upgrades_to_the_fresh_one() {
         applied,
         vec![
             "0003_followups.sql".to_string(),
-            "0004_clients_tags.sql".to_string()
+            "0004_clients_tags.sql".to_string(),
+            "0008_import.sql".to_string()
         ]
     );
 

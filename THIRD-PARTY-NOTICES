@@ -13,7 +13,7 @@ are not repeated here. The container image is based on Alpine Linux; the package
 installs keep their own licence information in the image (/lib/apk/db/installed).
 
 ==============================================================================
-Rust crates (249 packages)
+Rust crates (253 packages)
 ==============================================================================
 
 --- BSD Zero Clause License (0BSD) ---
@@ -576,6 +576,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 
 Used by:
   constant_time_eq 0.4.2 (https://github.com/cesarb/constant_time_eq)
+  constant_time_eq 0.6.2 (https://codeberg.org/cesarb/constant_time_eq)
   ryu 1.0.23 (https://github.com/dtolnay/ryu)
   sync_wrapper 1.0.3 (https://github.com/Actyx/sync_wrapper)
 
@@ -4307,6 +4308,7 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
   chacha20 0.10.2 (https://github.com/RustCrypto/stream-ciphers)
+  zeroize_derive 1.5.0 (https://github.com/RustCrypto/utils)
 
 Copyright (c) 2019-2026 The RustCrypto Project Developers
 
@@ -5555,6 +5557,7 @@ Used by:
   syn 3.0.10 (https://github.com/dtolnay/syn)
   thiserror-impl 2.0.21 (https://github.com/dtolnay/thiserror)
   thiserror 2.0.21 (https://github.com/dtolnay/thiserror)
+  typed-path 0.13.0 (https://github.com/chipsenkbeil/typed-path)
   unicode-ident 1.0.27 (https://github.com/dtolnay/unicode-ident)
   zmij 1.0.23 (https://github.com/dtolnay/zmij)
 
@@ -5655,6 +5658,7 @@ SOFTWARE.
 
 Used by:
   tracing-core 0.1.36 (https://github.com/tokio-rs/tracing)
+  zip 9.9.0 (https://github.com/zip-rs/zip2)
 
 The MIT License (MIT)
 

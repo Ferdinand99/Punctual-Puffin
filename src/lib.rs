@@ -17,6 +17,7 @@ pub mod config;
 pub mod db;
 pub mod entries;
 pub mod hooks;
+pub mod import;
 pub mod me;
 pub mod names;
 pub mod org;
@@ -70,6 +71,8 @@ pub struct Puffin {
     /// Webhook keys just made, per person, waiting to be shown once on the
     /// Keys page after the redirect (never in a cookie or the database).
     pub fresh_keys: hooks::FreshKeys,
+    /// solidtime exports uploaded and waiting for their import (memory only).
+    pub imports: import::Pending,
 }
 
 /// Installs the configuration, opens and migrates the database in
@@ -119,6 +122,7 @@ pub async fn start_with_clock(
         hook_fail_budgets: Arc::new(TokenBuckets::new()),
         zone_wake: Arc::new(tokio::sync::Notify::new()),
         fresh_keys: hooks::FreshKeys::default(),
+        imports: import::Pending::default(),
     })
 }
 
@@ -142,6 +146,7 @@ pub fn router(puffin: Puffin) -> Router {
         .merge(zones::pages::router())
         .merge(hooks::router())
         .merge(workouts::pages::router())
+        .merge(import::pages::router())
         .merge(kit_pages::router())
         .route_layer(from_fn_with_state(core.clone(), guard::require_auth));
     // Programs, not browsers: the machine headers on every answer.
