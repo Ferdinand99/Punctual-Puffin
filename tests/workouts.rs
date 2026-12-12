@@ -992,9 +992,16 @@ async fn garmin_snippet_matches_fixture() {
     );
     assert_eq!(call["continue_on_error"].as_bool(), Some(true));
     let answer = call["response_variable"].as_str().unwrap();
-    let done = repeat["sequence"][1]["if"][0].as_str().unwrap();
-    assert!(done.contains(&format!("{answer}.status < 500")), "{done}");
-    assert_eq!(repeat["sequence"][2]["then"][0]["delay"].as_u64(), Some(30));
+    let took = repeat["sequence"][1]["if"][0].as_str().unwrap();
+    assert!(took.contains(&format!("{answer}.status < 400")), "{took}");
+    let refused = &repeat["sequence"][2];
+    let cond = refused["if"][0].as_str().unwrap();
+    assert!(
+        cond.contains(&format!("{answer}.content is mapping")),
+        "{cond}"
+    );
+    assert_eq!(refused["then"][0]["error"].as_bool(), Some(true));
+    assert_eq!(repeat["sequence"][3]["then"][0]["delay"].as_u64(), Some(30));
     assert_eq!(actions[1]["error"].as_bool(), Some(true));
     // Without names, the template sends no name at all.
     let nameless = workouts::ha::garmin_snippet(

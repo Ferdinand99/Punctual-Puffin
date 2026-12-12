@@ -56,10 +56,22 @@ fn after_migrations(conn: &mut Connection) -> Result<(), MigrationError> {
     Ok(())
 }
 
-/// Every trigger Puffin's migrations make, each created when it is missing.
-/// The text after `IF NOT EXISTS` is the migration's own, so a trigger put
-/// back is the same as on a fresh install; a test holds the two together.
-/// A migration that adds a trigger adds it here too.
+/// Every trigger the migrations leave in the database, each created at
+/// start when it is missing. The text after `IF NOT EXISTS` is exactly what
+/// the migrations leave, so a trigger put back is the same as on a fresh
+/// install; a test compares this list with the triggers of a database made
+/// by the migrations alone (names and SQL).
+///
+/// The list follows the schema, not the migration files:
+/// - a migration that adds a trigger adds its constant here;
+/// - a migration that redefines a trigger (drops it and creates it again
+///   under the same name) changes that trigger's constant to the new
+///   definition; it never adds a second one with the same name;
+/// - a migration that drops a trigger for good removes its constant, or
+///   every start would bring the trigger back.
+///
+/// `IF NOT EXISTS` matches by name only, and an existing trigger costs no
+/// schema write at start.
 pub const TRIGGERS: &[&str] = &[
     WORKOUT_DISMISS_TRIGGER,
     CLIENTS_NAME_KEY_TRIGGER,
@@ -287,18 +299,50 @@ mod tests {
 
     use super::*;
 
-    /// Each trigger put back at start is, word for word, the one a
-    /// migration makes (without `IF NOT EXISTS`), and every trigger in the
-    /// migrations is in [`TRIGGERS`].
+    fn nothing_after(_: &mut Connection) -> Result<(), MigrationError> {
+        Ok(())
+    }
+
+    /// Puffin's migrations without the start-up step that puts triggers back.
+    static MIGRATIONS_ONLY: MigrationSet = MigrationSet {
+        core: migrate::CORE,
+        adopt_core: None,
+        migrations,
+        fk_off_marker: "-- pf:foreign_keys=off",
+        baseline: None,
+        after: nothing_after,
+    };
+
+    /// [`TRIGGERS`] is exactly the triggers a database made by the
+    /// migrations alone has: the same names, each once, and each constant
+    /// without `IF NOT EXISTS` is the SQL SQLite stores for it.
     #[test]
     fn the_start_up_triggers_are_the_migrations_own() {
-        let all: String = MIGRATION_FILES.iter().map(|(_, sql)| *sql).collect();
-        for trigger in TRIGGERS {
-            let plain = trigger.replacen("CREATE TRIGGER IF NOT EXISTS ", "CREATE TRIGGER ", 1);
-            assert_ne!(&plain, trigger, "{trigger}");
-            assert!(all.contains(&plain), "not in a migration: {plain}");
-        }
-        assert_eq!(all.matches("CREATE TRIGGER ").count(), TRIGGERS.len());
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate::apply_migrations_with(&mut conn, &MIGRATIONS_ONLY).unwrap();
+        let stored: Vec<(String, String)> = conn
+            .prepare("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' ORDER BY name")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let mut listed: Vec<(String, String)> = TRIGGERS
+            .iter()
+            .map(|trigger| {
+                let rest = trigger
+                    .strip_prefix("CREATE TRIGGER IF NOT EXISTS ")
+                    .unwrap_or_else(|| panic!("not CREATE TRIGGER IF NOT EXISTS: {trigger}"));
+                let name = rest.split_whitespace().next().unwrap().to_string();
+                let sql = format!("CREATE TRIGGER {}", rest.trim_end_matches(';'));
+                (name, sql)
+            })
+            .collect();
+        listed.sort();
+        let mut names: Vec<&str> = listed.iter().map(|(name, _)| name.as_str()).collect();
+        names.dedup();
+        assert_eq!(names.len(), TRIGGERS.len(), "a name is listed twice");
+        assert_eq!(listed, stored);
     }
 
     fn table() -> Connection {

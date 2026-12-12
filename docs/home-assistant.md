@@ -106,12 +106,37 @@ automation:
         zone: zone.office
         event: leave
     actions:
-      - action: rest_command.punctual_puffin_zone_alice_1
-        data:
-          zone: "pz_0123456789ABCDEF"
-          event: "{{ trigger.event }}"
-          at: "{{ trigger.to_state.last_updated.isoformat() }}"
-          event_id: "{{ trigger.to_state.context.id }}"
+      # Up to 5 tries, 30 seconds apart, until Puffin itself answers.
+      # No answer, 429, 5xx or a proxy's own error page (while Puffin
+      # restarts, for example) means try again; trying again is harmless,
+      # as Puffin knows a call it has already taken. A refusal from Puffin
+      # ends the run as an error, so the trace shows it.
+      - repeat:
+          count: 5
+          sequence:
+            - action: rest_command.punctual_puffin_zone_alice_1
+              continue_on_error: true
+              response_variable: puffin_answer
+              data:
+                zone: "pz_0123456789ABCDEF"
+                event: "{{ trigger.event }}"
+                at: "{{ trigger.to_state.last_updated.isoformat() }}"
+                event_id: "{{ trigger.to_state.context.id }}"
+            - if:
+                - "{{ puffin_answer is defined and puffin_answer.status is defined and puffin_answer.status < 400 }}"
+              then:
+                - stop: "Puffin answered"
+            - if:
+                - "{{ puffin_answer is defined and puffin_answer.status is defined and puffin_answer.status < 500 and puffin_answer.status != 429 and puffin_answer.content is mapping }}"
+              then:
+                - stop: "Puffin refused the call"
+                  error: true
+            - if:
+                - "{{ repeat.index < 5 }}"
+              then:
+                - delay: 30
+      - stop: "Puffin could not be reached"
+        error: true
 ```
 
 - Every name carries the person's user name and the zone's number in Puffin (`_alice_1`), so adding zones or people
@@ -136,9 +161,12 @@ automation:
   1–24 hours, end at midnight on or off.
 - Events that arrive twice, late or in the wrong order give the same entries as if they had come in order. Events
   older than **7 days**, or more than **5 minutes** in the future, are refused.
-- If Puffin cannot be reached (a restart, for example), or answers "too many requests" or a server error, the
-  recipe tries again: at most 5 tries, 30 seconds apart. Every event carries its own time and id, so a repeat does
-  no harm. A recipe copied before version 0.1.1 sends each event once; copy it again from the zone page to get the
+- If Puffin cannot be reached (a restart, for example), answers "too many requests" or a server error, or a reverse
+  proxy answers with its own error page while Puffin restarts, the recipe tries again: at most 5 tries, 30 seconds
+  apart. Every event carries its own time and id, so a repeat does no harm. Each failed try shows as an error in the
+  Home Assistant log, so an update can leave a few of them. When Puffin itself refuses the event (a revoked key, an
+  unknown zone, …), trying again would not help: the run stops at once and the automation's trace marks it as an
+  error. A recipe copied before version 0.1.1 sends each event once; copy it again from the zone page to get the
   retries.
 - A zone never makes an entry over another entry of yours. If you start a timer by hand while a zone entry runs,
   the timer takes over for as long as it runs; when it stops and you are still in the zone, the zone carries on with
@@ -214,7 +242,32 @@ automation:
       - condition: template
         value_template: "{{ (state_attr('sensor.alice_garmin_last_activities', 'last_activities') or []) | count > 0 }}"
     actions:
-      - action: rest_command.punctual_puffin_workouts_alice
+      # Up to 5 tries, 30 seconds apart, until Puffin itself answers.
+      # No answer, 429, 5xx or a proxy's own error page (while Puffin
+      # restarts, for example) means try again; trying again is harmless,
+      # as Puffin knows a call it has already taken. A refusal from Puffin
+      # ends the run as an error, so the trace shows it.
+      - repeat:
+          count: 5
+          sequence:
+            - action: rest_command.punctual_puffin_workouts_alice
+              continue_on_error: true
+              response_variable: puffin_answer
+            - if:
+                - "{{ puffin_answer is defined and puffin_answer.status is defined and puffin_answer.status < 400 }}"
+              then:
+                - stop: "Puffin answered"
+            - if:
+                - "{{ puffin_answer is defined and puffin_answer.status is defined and puffin_answer.status < 500 and puffin_answer.status != 429 and puffin_answer.content is mapping }}"
+              then:
+                - stop: "Puffin refused the call"
+                  error: true
+            - if:
+                - "{{ repeat.index < 5 }}"
+              then:
+                - delay: 30
+      - stop: "Puffin could not be reached"
+        error: true
 ```
 
 ### Why only five fields are sent
@@ -247,7 +300,9 @@ template knows Garmin's field names: if they change, only the recipe has to chan
 - Workouts that started more than **31 days** ago, or that start or end more than 5 minutes in the future, are
   refused one by one.
 - The workout recipe retries like the zone recipe: at most 5 tries, 30 seconds apart, when Puffin cannot be
-  reached or answers "too many requests" or a server error.
+  reached, answers "too many requests" or a server error, or a reverse proxy answers for it; each failed try shows
+  as an error in the Home Assistant log. A refusal from Puffin (such as `409 no_workout_project`) stops the run as an
+  error in its trace.
 
 To send the list again, run the `rest_command` by hand in Home Assistant (Developer tools → Actions,
 `rest_command.punctual_puffin_workouts_alice`).

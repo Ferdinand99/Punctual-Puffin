@@ -793,10 +793,32 @@ async fn snippet_matches_fixture() {
     );
 }
 
+/// The Home Assistant guide shows the recipes exactly as Puffin makes them:
+/// its complete recipes (the YAML blocks that start with the configuration
+/// lines) are the fixtures, which the fixture tests hold to the generators.
+#[test]
+fn the_guide_shows_the_recipes_as_puffin_makes_them() {
+    let guide = include_str!("../docs/home-assistant.md").replace("\r\n", "\n");
+    let recipes: Vec<&str> = guide
+        .split("```yaml\n")
+        .skip(1)
+        .filter_map(|block| block.split_once("```").map(|(body, _)| body))
+        .filter(|body| body.starts_with("# configuration.yaml"))
+        .collect();
+    let fixtures = [
+        include_str!("fixtures/ha_snippet.yaml").replace("\r\n", "\n"),
+        include_str!("fixtures/ha_garmin_snippet.yaml").replace("\r\n", "\n"),
+    ];
+    assert_eq!(recipes.len(), fixtures.len(), "{recipes:?}");
+    for (shown, fixture) in recipes.iter().zip(&fixtures) {
+        assert_eq!(*shown, fixture.as_str());
+    }
+}
+
 /// The zone recipe tries again while Puffin cannot be reached (a restart):
-/// at most five tries, 30 seconds apart, until Puffin answers with anything
-/// but 429 or 5xx; after the last one the run ends as an error. Each event
-/// carries its time and id, so a repeat is harmless.
+/// at most five tries, 30 seconds apart, until Puffin itself answers; after
+/// the last one, or on a refusal from Puffin, the run ends as an error.
+/// Each event carries its time and id, so a repeat is harmless.
 #[test]
 fn the_zone_recipe_tries_again_while_puffin_is_away() {
     let zone = Zone {
@@ -836,13 +858,27 @@ fn the_zone_recipe_tries_again_while_puffin_is_away() {
     for field in ["event", "at", "event_id"] {
         assert!(call["data"][field].as_str().is_some(), "{field}");
     }
-    let done = repeat["sequence"][1]["if"][0].as_str().unwrap();
-    assert!(
-        done.contains(&format!("{answer}.status < 500")) && done.contains("!= 429"),
-        "{done}"
-    );
-    assert!(repeat["sequence"][1]["then"][0]["stop"].as_str().is_some());
-    let wait = &repeat["sequence"][2];
+    // Below 400, Puffin took it: the run ends cleanly.
+    let took = &repeat["sequence"][1];
+    let cond = took["if"][0].as_str().unwrap();
+    assert!(cond.contains(&format!("{answer}.status < 400")), "{cond}");
+    assert!(took["then"][0]["stop"].as_str().is_some());
+    assert!(took["then"][0]["error"].is_null(), "{took:?}");
+    // A 4xx (not 429) with a JSON body is Puffin's own refusal: the run ends
+    // as an error. A 4xx with a text body (a proxy's 404 page while Puffin
+    // restarts), 429, 5xx and no answer go on to the next try.
+    let refused = &repeat["sequence"][2];
+    let cond = refused["if"][0].as_str().unwrap();
+    for part in [
+        format!("{answer}.status < 500"),
+        format!("{answer}.status != 429"),
+        format!("{answer}.content is mapping"),
+    ] {
+        assert!(cond.contains(&part), "{part}: {cond}");
+    }
+    assert!(refused["then"][0]["stop"].as_str().is_some());
+    assert_eq!(refused["then"][0]["error"].as_bool(), Some(true));
+    let wait = &repeat["sequence"][3];
     assert!(
         wait["if"][0].as_str().unwrap().contains("repeat.index < 5"),
         "{wait:?}"

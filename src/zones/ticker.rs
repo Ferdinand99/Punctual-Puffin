@@ -68,6 +68,14 @@ impl LastTick {
 /// How long ago the last full tick was, when that is more than
 /// [`STALE_AFTER`] at the app clock's now. `None` while the ticker keeps up,
 /// and when no ticker was started in this process.
+///
+/// It reads the app clock, as the stamps do (so tests can drive it), and in
+/// production that is the wall clock. A forward step of the system clock
+/// by more than [`STALE_AFTER`] (NTP correcting a board without a
+/// real-time clock after boot, say) shows a stall until the next full tick,
+/// at most one [`INTERVAL`] later; a backward step hides a real stall for
+/// the size of the step. Both are short-lived or rare, which is acceptable
+/// for a health check.
 pub fn stalled(p: &Puffin) -> Option<SignedDuration> {
     let last = p.last_tick.get()?;
     let age = p.clock.now().duration_since(last);

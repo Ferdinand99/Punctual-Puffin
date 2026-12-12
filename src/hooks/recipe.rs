@@ -23,15 +23,27 @@ const ANSWER: &str = "puffin_answer";
 
 /// An automation's `actions:` items (indented to sit under `    actions:`):
 /// calls `action` with `data` (keys and values already quoted for YAML)
-/// and tries again while Puffin cannot be reached or answers 429 or 5xx,
-/// at most [`TRIES`] times, [`RETRY_DELAY_S`] seconds apart. Home
-/// Assistant's `rest_command` never retries by itself, and a call made
-/// while Puffin restarts would be lost. A repeat is harmless: every event
-/// carries its own time and id, and a workout list is matched by id.
+/// and tries again until Puffin itself answers, at most [`TRIES`] times,
+/// [`RETRY_DELAY_S`] seconds apart. Home Assistant's `rest_command` never
+/// retries by itself, and a call made while Puffin restarts would be lost.
+/// A repeat is harmless: every event carries its own time and id, and a
+/// workout list is matched by id.
 ///
-/// `continue_on_error` keeps the run going when the call fails to connect
-/// or times out (no answer at all); after the last try the run stops as an
-/// error, so Home Assistant's trace shows it.
+/// How an answer is read (`rest_command` hands back every HTTP answer, 4xx
+/// and 5xx included, with JSON bodies as a mapping and other bodies as
+/// text):
+/// - below 400: Puffin took the call; the run ends.
+/// - a 4xx other than 429 with a JSON body: Puffin refused the call (a
+///   revoked key, an unknown zone, …); trying again would not help, so the
+///   run ends as an error and Home Assistant's trace flags it. Puffin's own
+///   4xx always carry its JSON error body.
+/// - anything else is no answer from Puffin, so it tries again: no answer
+///   at all (`continue_on_error` keeps the run going when the call cannot
+///   connect or times out, and leaves the answer unset), 429, 5xx, and a
+///   4xx with a text body, which is a reverse proxy's own page while Puffin
+///   restarts (a 404 "page not found", for example).
+///
+/// After the last try the run stops as an error.
 pub(crate) fn retried_call(action: &str, data: &[(&str, String)]) -> String {
     let mut call = format!(
         "            - action: {action}
@@ -45,17 +57,25 @@ pub(crate) fn retried_call(action: &str, data: &[(&str, String)]) -> String {
             call.push_str(&format!("                {key}: {value}\n"));
         }
     }
+    let answered = format!("{ANSWER} is defined and {ANSWER}.status is defined");
     format!(
-        "      # Up to {TRIES} tries, {RETRY_DELAY_S} seconds apart, while Puffin cannot be reached or
-      # answers 429 or 5xx (during an update, for example). Trying again is
-      # harmless: Puffin knows a call it has already taken.
+        "      # Up to {TRIES} tries, {RETRY_DELAY_S} seconds apart, until Puffin itself answers.
+      # No answer, 429, 5xx or a proxy's own error page (while Puffin
+      # restarts, for example) means try again; trying again is harmless,
+      # as Puffin knows a call it has already taken. A refusal from Puffin
+      # ends the run as an error, so the trace shows it.
       - repeat:
           count: {TRIES}
           sequence:
 {call}            - if:
-                - \"{{{{ {ANSWER} is defined and {ANSWER}.status is defined and {ANSWER}.status < 500 and {ANSWER}.status != 429 }}}}\"
+                - \"{{{{ {answered} and {ANSWER}.status < 400 }}}}\"
               then:
                 - stop: \"Puffin answered\"
+            - if:
+                - \"{{{{ {answered} and {ANSWER}.status < 500 and {ANSWER}.status != 429 and {ANSWER}.content is mapping }}}}\"
+              then:
+                - stop: \"Puffin refused the call\"
+                  error: true
             - if:
                 - \"{{{{ repeat.index < {TRIES} }}}}\"
               then:
