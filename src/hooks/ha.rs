@@ -57,7 +57,7 @@ struct Report {
 
 /// Whether the request says its body is JSON (`application/json`, with or
 /// without parameters such as a charset).
-fn is_json(headers: &HeaderMap) -> bool {
+pub(super) fn is_json(headers: &HeaderMap) -> bool {
     headers
         .get(axum::http::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -65,7 +65,7 @@ fn is_json(headers: &HeaderMap) -> bool {
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"))
 }
 
-fn error(status: StatusCode, code: &'static str, message: &str) -> Response {
+pub(super) fn error(status: StatusCode, code: &'static str, message: &str) -> Response {
     V1Error::new(status, code, message).into_response()
 }
 

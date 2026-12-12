@@ -4,6 +4,7 @@
 
 pub mod ha;
 pub mod keys;
+pub mod workout;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -85,7 +86,7 @@ impl FreshKeys {
 #[derive(Clone)]
 pub struct Fresh {
     pub key: String,
-    /// The `secrets.yaml` line for a zone key; empty for other kinds.
+    /// The `secrets.yaml` line for the key, named for its kind and person.
     pub secret_line: String,
 }
 
@@ -240,7 +241,10 @@ async fn create_key(
             let slug = crate::zones::ha::person_slug(&user.username, user.id);
             crate::zones::ha::secret_line(&slug, &key)
         }
-        HookKind::Workout => String::new(),
+        HookKind::Workout => {
+            let slug = crate::zones::ha::person_slug(&user.username, user.id);
+            crate::workouts::ha::secret_line(&slug, &key)
+        }
     };
     // Post, redirect, get: the key waits in memory for the next look at the
     // page (never in the redirect, a cookie or the database), so a reload

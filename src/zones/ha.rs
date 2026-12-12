@@ -49,7 +49,7 @@ pub fn secret_line(slug: &str, key: &str) -> String {
 
 /// A YAML double-quoted string: backslashes and quotes escaped, control
 /// characters left out.
-fn quoted(s: &str) -> String {
+pub(crate) fn quoted(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for ch in s.chars() {

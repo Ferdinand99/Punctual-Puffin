@@ -1,0 +1,52 @@
+[
+  {
+    "activityId": 1000000001,
+    "activityName": "Testløp",
+    "activityType": "running",
+    "startTime": "2026-11-18T21:36:06+00:00",
+    "duration": 2650.1,
+    "elapsedDuration": 2716.4,
+    "distance": 7012.5,
+    "calories": 512.0,
+    "averageHR": 143.217,
+    "maxHR": 171.389,
+    "startLatitude": 12.345678,
+    "startLongitude": 98.765432,
+    "endLatitude": 12.346789,
+    "endLongitude": 98.764321,
+    "hasPolyline": true
+  },
+  {
+    "activityId": 1000000002,
+    "activityName": "Testtur",
+    "activityType": "walking",
+    "startTime": "2026-11-17T16:00:00+00:00",
+    "duration": 1795.0,
+    "elapsedDuration": 1800.0,
+    "averageHR": 101.483,
+    "startLatitude": 12.345678,
+    "startLongitude": 98.765432,
+    "hasPolyline": true
+  },
+  {
+    "activityId": 1000000003,
+    "activityName": "",
+    "activityType": "strength_training",
+    "startTime": "2026-11-16T17:00:00+00:00",
+    "duration": 3500.0,
+    "elapsedDuration": 3600.2,
+    "averageHR": 118.947,
+    "hasPolyline": false
+  },
+  {
+    "activityId": 1000000004,
+    "activityName": "Testsykkel",
+    "activityType": "cycling",
+    "startTime": "2026-11-19T06:30:00+00:00",
+    "duration": 2400.6,
+    "averageHR": 132.561,
+    "startLatitude": 12.345678,
+    "startLongitude": 98.765432,
+    "hasPolyline": true
+  }
+]
