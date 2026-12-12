@@ -902,6 +902,26 @@ async fn too_old_rejected_per_item() {
     assert_eq!(app.count("SELECT COUNT(*) FROM workouts").await, 1);
 }
 
+/// A workout that would end after now has not happened yet: it is refused
+/// as `in_future`, even when it starts in the past, and makes no entry.
+#[tokio::test]
+async fn a_workout_ending_in_the_future_is_refused() {
+    let (app, _) = app().await;
+    let (alice, _) = person(&app, "alice").await;
+    let k = key(&app, alice, HookKind::Workout).await;
+    let body = json!({ "source": "garmin", "workouts": [
+        { "external_id": "1000000001", "start": "2026-11-20T12:00:00Z", "duration_s": 86400,
+          "type": "running" },
+        { "external_id": "1000000002", "start": "2026-11-20T11:00:00Z", "duration_s": 3901,
+          "type": "running" },
+        { "external_id": "1000000003", "start": "2026-11-20T11:00:00Z", "duration_s": 3900,
+          "type": "running" } ] });
+    let res = post(&app, &k, &body).await;
+    assert_eq!(statuses(&res), ["in_future", "in_future", "created"]);
+    assert_eq!(entries_of(&app, alice).await.len(), 1);
+    assert_eq!(app.count("SELECT COUNT(*) FROM workouts").await, 1);
+}
+
 #[tokio::test]
 async fn zone_key_cannot_post_workouts() {
     let (app, _) = app().await;
@@ -960,10 +980,22 @@ async fn garmin_snippet_matches_fixture() {
         payload.contains("\"name\": a.get('activityName') or ''"),
         "{payload}"
     );
+    // The call is tried again while Puffin cannot be reached (a restart):
+    // at most five tries, 30 seconds apart. Resending the list is harmless.
+    let actions = &package["automation"][0]["actions"];
+    let repeat = &actions[0]["repeat"];
+    assert_eq!(repeat["count"].as_u64(), Some(5));
+    let call = &repeat["sequence"][0];
     assert_eq!(
-        package["automation"][0]["actions"][0]["action"].as_str(),
+        call["action"].as_str(),
         Some("rest_command.punctual_puffin_workouts_alice")
     );
+    assert_eq!(call["continue_on_error"].as_bool(), Some(true));
+    let answer = call["response_variable"].as_str().unwrap();
+    let done = repeat["sequence"][1]["if"][0].as_str().unwrap();
+    assert!(done.contains(&format!("{answer}.status < 500")), "{done}");
+    assert_eq!(repeat["sequence"][2]["then"][0]["delay"].as_u64(), Some(30));
+    assert_eq!(actions[1]["error"].as_bool(), Some(true));
     // Without names, the template sends no name at all.
     let nameless = workouts::ha::garmin_snippet(
         "https://puffin.example.com/",

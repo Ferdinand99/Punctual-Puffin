@@ -740,6 +740,7 @@ fitness_equipment = "Treningsapparater"
 configuration_help = "Én gang for alle oppskrifter: da leser Home Assistant hver fil i en mappe som heter packages ved siden av configuration.yaml. Hopp over den hvis den står der fra før; under en homeassistant:-del som finnes, legg bare til linjen packages:."
 secret_help = "Linjen for nøkkelen, som vises én gang når du lager nøkkelen på siden Nøkler."
 package_help = "En ny fil med dette navnet i mappa packages (lag mappa første gang)."
+retries = "Oppskriften prøver igjen når Puffin ikke kan nås, for eksempel under en oppdatering: opptil 5 ganger, med 30 sekunders mellomrom. En oppskrift kopiert fra en tidligere Puffin sender hver hendelse bare én gang: bytt ut pakkefila med denne for å få nye forsøk."
 older = "Har du limt en tidligere Puffin-oppskrift rett inn i configuration.yaml? Den virker fortsatt, og pakkens navn er andre enn dens. Legg nye oppskrifter, som Garmin-oppskriften, i pakkefiler: Home Assistant legger da deres rest_command til den i configuration.yaml i stedet for å erstatte den."
 
 [import]

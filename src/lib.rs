@@ -40,8 +40,9 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use axum::http::StatusCode;
 use axum::middleware::{from_fn, from_fn_with_state, map_response};
-use axum::response::Redirect;
+use axum::response::{IntoResponse as _, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Router};
 use vole_kit::auth::{CurrentUser, guard, pages as kit_pages};
@@ -70,6 +71,8 @@ pub struct Puffin {
     pub hook_fail_budgets: Arc<TokenBuckets<IpAddr>>,
     /// Wakes the zone ticker when an event arrives.
     pub zone_wake: Arc<tokio::sync::Notify>,
+    /// When the zone ticker last finished a full tick (read by `/healthz/ticker`).
+    pub last_tick: zones::ticker::LastTick,
     /// Webhook keys just made, per person, waiting to be shown once on the
     /// Keys page after the redirect (never in a cookie or the database).
     pub fresh_keys: hooks::FreshKeys,
@@ -126,6 +129,7 @@ pub async fn start_with_clock(
         hook_budgets: Arc::new(TokenBuckets::new()),
         hook_fail_budgets: Arc::new(TokenBuckets::new()),
         zone_wake: Arc::new(tokio::sync::Notify::new()),
+        last_tick: zones::ticker::LastTick::default(),
         fresh_keys: hooks::FreshKeys::default(),
         imports: import::Pending::default(),
         data_dir: data_dir.to_path_buf(),
@@ -163,6 +167,7 @@ pub fn router(puffin: Puffin) -> Router {
     // Sign-in, first-run setup, logout, health and static files.
     let public = Router::new()
         .route("/healthz", get(vole_kit::http::healthz))
+        .route("/healthz/ticker", get(ticker_health))
         .route("/static/{*path}", get(vole_kit::http::assets::static_asset))
         .merge(shell::routes())
         .merge(machines)
@@ -195,6 +200,26 @@ where
     S: Clone + Send + Sync + 'static,
 {
     routes.layer(map_response(headers::machine))
+}
+
+/// The zone ticker's health, for an uptime monitor: `200 ok` while its full
+/// ticks keep coming (or no ticker runs), `503` with a short reason once the
+/// last one is more than [`zones::ticker::STALE_AFTER`] old, so zones and
+/// forgotten timers no longer close. `/healthz` stays liveness only: a
+/// reverse proxy that stops routing on a failing health check keeps serving
+/// the app while the ticker is down.
+async fn ticker_health(Extension(p): Extension<Puffin>) -> Response {
+    match zones::ticker::stalled(&p) {
+        None => "ok".into_response(),
+        Some(age) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!(
+                "zone ticker stalled: last full tick {} s ago",
+                age.as_secs()
+            ),
+        )
+            .into_response(),
+    }
 }
 
 /// The Settings nav item: the first tab the user may open (General for

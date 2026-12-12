@@ -740,6 +740,7 @@ fitness_equipment = "Fitness equipment"
 configuration_help = "Once for all recipes: it makes Home Assistant read every file in a folder named packages next to configuration.yaml. Skip it when it is there already; under an existing homeassistant: section, add only the packages: line."
 secret_help = "The key’s line, shown once when you make the key on the Keys page."
 package_help = "A new file with this name in the packages folder (make the folder the first time)."
+retries = "The recipe tries again when Puffin cannot be reached, for example during an update: up to 5 times, 30 seconds apart. A recipe copied from an earlier Puffin sends each event only once: replace its package file with this one to get the retries."
 older = "Pasted an earlier Puffin recipe straight into configuration.yaml? It keeps working, and the package’s names differ from it. Put new recipes, such as the Garmin one, into package files: Home Assistant adds their rest_command to the one in configuration.yaml instead of replacing it."
 
 [import]

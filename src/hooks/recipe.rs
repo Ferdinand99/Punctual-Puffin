@@ -14,6 +14,58 @@
 /// `configuration.yaml` once for all recipes.
 pub const PACKAGES_LINES: &str = "homeassistant:\n  packages: !include_dir_named packages\n";
 
+/// How many times an automation tries its call before it gives up.
+pub const TRIES: u32 = 5;
+/// The seconds an automation waits between two tries.
+pub const RETRY_DELAY_S: u32 = 30;
+/// The `response_variable` that holds Puffin's answer to a try.
+const ANSWER: &str = "puffin_answer";
+
+/// An automation's `actions:` items (indented to sit under `    actions:`):
+/// calls `action` with `data` (keys and values already quoted for YAML)
+/// and tries again while Puffin cannot be reached or answers 429 or 5xx,
+/// at most [`TRIES`] times, [`RETRY_DELAY_S`] seconds apart. Home
+/// Assistant's `rest_command` never retries by itself, and a call made
+/// while Puffin restarts would be lost. A repeat is harmless: every event
+/// carries its own time and id, and a workout list is matched by id.
+///
+/// `continue_on_error` keeps the run going when the call fails to connect
+/// or times out (no answer at all); after the last try the run stops as an
+/// error, so Home Assistant's trace shows it.
+pub(crate) fn retried_call(action: &str, data: &[(&str, String)]) -> String {
+    let mut call = format!(
+        "            - action: {action}
+              continue_on_error: true
+              response_variable: {ANSWER}
+"
+    );
+    if !data.is_empty() {
+        call.push_str("              data:\n");
+        for (key, value) in data {
+            call.push_str(&format!("                {key}: {value}\n"));
+        }
+    }
+    format!(
+        "      # Up to {TRIES} tries, {RETRY_DELAY_S} seconds apart, while Puffin cannot be reached or
+      # answers 429 or 5xx (during an update, for example). Trying again is
+      # harmless: Puffin knows a call it has already taken.
+      - repeat:
+          count: {TRIES}
+          sequence:
+{call}            - if:
+                - \"{{{{ {ANSWER} is defined and {ANSWER}.status is defined and {ANSWER}.status < 500 and {ANSWER}.status != 429 }}}}\"
+              then:
+                - stop: \"Puffin answered\"
+            - if:
+                - \"{{{{ repeat.index < {TRIES} }}}}\"
+              then:
+                - delay: {RETRY_DELAY_S}
+      - stop: \"Puffin could not be reached\"
+        error: true
+"
+    )
+}
+
 /// A recipe: a line for `secrets.yaml` and a package file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Recipe {

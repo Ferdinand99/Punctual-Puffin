@@ -42,21 +42,75 @@ fn migrations() -> Vec<(String, String)> {
         .collect()
 }
 
-/// Run after the migrations at every start: puts back what a later kit
-/// migration could have dropped. Migration 0005's trigger lives on the
-/// kit's `users` table, and SQLite drops a table's triggers when a migration
-/// rebuilds the table; without it, deleting an account would leave its
-/// import links behind.
+/// Run after the migrations at every start: puts back every trigger that a
+/// later migration could have dropped. SQLite drops a table's triggers when
+/// a migration rebuilds the table (the usual way to change a column), and
+/// nothing would notice: deleted workouts and imported entries would come
+/// back, and an account's import links would outlive it. The `users`
+/// trigger sits on the kit's table, which a kit migration may rebuild; the
+/// others sit on Puffin's own tables.
 fn after_migrations(conn: &mut Connection) -> Result<(), MigrationError> {
-    conn.execute_batch(IMPORT_LINKS_TRIGGER)?;
+    for trigger in TRIGGERS {
+        conn.execute_batch(trigger)?;
+    }
     Ok(())
 }
 
-/// The trigger of `0005_privacy.sql`, created when it is missing.
-pub const IMPORT_LINKS_TRIGGER: &str = "
+/// Every trigger Puffin's migrations make, each created when it is missing.
+/// The text after `IF NOT EXISTS` is the migration's own, so a trigger put
+/// back is the same as on a fresh install; a test holds the two together.
+/// A migration that adds a trigger adds it here too.
+pub const TRIGGERS: &[&str] = &[
+    WORKOUT_DISMISS_TRIGGER,
+    CLIENTS_NAME_KEY_TRIGGER,
+    TAGS_NAME_KEY_TRIGGER,
+    IMPORT_LINKS_TRIGGER,
+    IMPORT_TOMBSTONE_TRIGGER,
+];
+
+/// The trigger of `0001_puffin.sql`: deleting an entry marks its workout
+/// dismissed, so the workout is never made into an entry again.
+pub const WORKOUT_DISMISS_TRIGGER: &str = "\
+CREATE TRIGGER IF NOT EXISTS entries_dismiss_workout BEFORE DELETE ON time_entries
+BEGIN
+    UPDATE workouts SET dismissed = 1 WHERE entry_id = OLD.id;
+END;";
+
+/// The first trigger of `0004_clients_tags.sql`: a client added without a
+/// name key gets one.
+pub const CLIENTS_NAME_KEY_TRIGGER: &str = "\
+CREATE TRIGGER IF NOT EXISTS clients_name_key_default AFTER INSERT ON clients
+WHEN NEW.name_key = ''
+BEGIN
+    UPDATE clients SET name_key = lower(NEW.name) WHERE id = NEW.id;
+END;";
+
+/// The second trigger of `0004_clients_tags.sql`: a tag added without a
+/// name key gets one.
+pub const TAGS_NAME_KEY_TRIGGER: &str = "\
+CREATE TRIGGER IF NOT EXISTS tags_name_key_default AFTER INSERT ON tags
+WHEN NEW.name_key = ''
+BEGIN
+    UPDATE tags SET name_key = lower(NEW.name) WHERE id = NEW.id;
+END;";
+
+/// The trigger of `0005_privacy.sql`: deleting an account removes its
+/// import links.
+pub const IMPORT_LINKS_TRIGGER: &str = "\
 CREATE TRIGGER IF NOT EXISTS users_delete_import_links AFTER DELETE ON users
 BEGIN
     DELETE FROM import_map WHERE kind = 'member' AND local_id = OLD.id;
+END;";
+
+/// The trigger of `0006_import.sql`: deleting an imported entry leaves a
+/// tombstone, so importing the file again does not bring it back.
+pub const IMPORT_TOMBSTONE_TRIGGER: &str = "\
+CREATE TRIGGER IF NOT EXISTS entries_import_tombstone BEFORE DELETE ON time_entries
+WHEN OLD.source = 'import' AND OLD.external_source IS NOT NULL AND OLD.external_id IS NOT NULL
+BEGIN
+    INSERT OR IGNORE INTO import_tombstones (org_id, source, external_id, deleted_at)
+    VALUES (OLD.org_id, OLD.external_source, OLD.external_id,
+            strftime('%Y-%m-%dT%H:%M:%SZ', 'now'));
 END;";
 
 /// The kit's core set first, then Puffin's (a fresh product: nothing to adopt).
@@ -232,6 +286,20 @@ mod tests {
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
     use super::*;
+
+    /// Each trigger put back at start is, word for word, the one a
+    /// migration makes (without `IF NOT EXISTS`), and every trigger in the
+    /// migrations is in [`TRIGGERS`].
+    #[test]
+    fn the_start_up_triggers_are_the_migrations_own() {
+        let all: String = MIGRATION_FILES.iter().map(|(_, sql)| *sql).collect();
+        for trigger in TRIGGERS {
+            let plain = trigger.replacen("CREATE TRIGGER IF NOT EXISTS ", "CREATE TRIGGER ", 1);
+            assert_ne!(&plain, trigger, "{trigger}");
+            assert!(all.contains(&plain), "not in a migration: {plain}");
+        }
+        assert_eq!(all.matches("CREATE TRIGGER ").count(), TRIGGERS.len());
+    }
 
     fn table() -> Connection {
         let conn = Connection::open_in_memory().unwrap();

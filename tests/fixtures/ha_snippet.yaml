@@ -31,9 +31,27 @@ automation:
         zone: zone.office
         event: leave
     actions:
-      - action: rest_command.punctual_puffin_zone_alice_1
-        data:
-          zone: "pz_0123456789ABCDEF"
-          event: "{{ trigger.event }}"
-          at: "{{ trigger.to_state.last_updated.isoformat() }}"
-          event_id: "{{ trigger.to_state.context.id }}"
+      # Up to 5 tries, 30 seconds apart, while Puffin cannot be reached or
+      # answers 429 or 5xx (during an update, for example). Trying again is
+      # harmless: Puffin knows a call it has already taken.
+      - repeat:
+          count: 5
+          sequence:
+            - action: rest_command.punctual_puffin_zone_alice_1
+              continue_on_error: true
+              response_variable: puffin_answer
+              data:
+                zone: "pz_0123456789ABCDEF"
+                event: "{{ trigger.event }}"
+                at: "{{ trigger.to_state.last_updated.isoformat() }}"
+                event_id: "{{ trigger.to_state.context.id }}"
+            - if:
+                - "{{ puffin_answer is defined and puffin_answer.status is defined and puffin_answer.status < 500 and puffin_answer.status != 429 }}"
+              then:
+                - stop: "Puffin answered"
+            - if:
+                - "{{ repeat.index < 5 }}"
+              then:
+                - delay: 30
+      - stop: "Puffin could not be reached"
+        error: true

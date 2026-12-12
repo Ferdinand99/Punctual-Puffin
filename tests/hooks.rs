@@ -793,6 +793,65 @@ async fn snippet_matches_fixture() {
     );
 }
 
+/// The zone recipe tries again while Puffin cannot be reached (a restart):
+/// at most five tries, 30 seconds apart, until Puffin answers with anything
+/// but 429 or 5xx; after the last one the run ends as an error. Each event
+/// carries its time and id, so a repeat is harmless.
+#[test]
+fn the_zone_recipe_tries_again_while_puffin_is_away() {
+    let zone = Zone {
+        id: 1,
+        org_id: 1,
+        user_id: 1,
+        public_id: "pz_0123456789ABCDEF".into(),
+        name: "Office".into(),
+        project_id: None,
+        enter_delay_s: 180,
+        leave_grace_s: 600,
+        max_open_h: 12,
+        close_at_midnight: true,
+        active: true,
+        active_since: morning(),
+        tag_ids: Vec::new(),
+    };
+    let got = zones::ha::snippet(
+        "https://puffin.example.com",
+        &zone,
+        "alice",
+        "person.alice",
+        "zone.office",
+    );
+    let package: serde_norway::Value = serde_norway::from_str(&got.package).unwrap();
+    let actions = &package["automation"][0]["actions"];
+    let repeat = &actions[0]["repeat"];
+    assert_eq!(repeat["count"].as_u64(), Some(5));
+    let call = &repeat["sequence"][0];
+    assert_eq!(
+        call["action"].as_str(),
+        Some("rest_command.punctual_puffin_zone_alice_1")
+    );
+    assert_eq!(call["continue_on_error"].as_bool(), Some(true));
+    let answer = call["response_variable"].as_str().unwrap();
+    assert_eq!(call["data"]["zone"].as_str(), Some("pz_0123456789ABCDEF"));
+    for field in ["event", "at", "event_id"] {
+        assert!(call["data"][field].as_str().is_some(), "{field}");
+    }
+    let done = repeat["sequence"][1]["if"][0].as_str().unwrap();
+    assert!(
+        done.contains(&format!("{answer}.status < 500")) && done.contains("!= 429"),
+        "{done}"
+    );
+    assert!(repeat["sequence"][1]["then"][0]["stop"].as_str().is_some());
+    let wait = &repeat["sequence"][2];
+    assert!(
+        wait["if"][0].as_str().unwrap().contains("repeat.index < 5"),
+        "{wait:?}"
+    );
+    assert_eq!(wait["then"][0]["delay"].as_u64(), Some(30));
+    assert_eq!(actions[1]["error"].as_bool(), Some(true));
+    assert!(actions[1]["stop"].as_str().is_some());
+}
+
 /// The names a recipe puts into Home Assistant, read from its package as
 /// YAML (so the package must be valid YAML): the package (its file), the
 /// secret, each `rest_command` and each automation id.
@@ -1151,6 +1210,10 @@ async fn recipe_page_fills_in_the_entities() {
         "https://puffin.example.com/api/hooks/ha",
         z.public_id.as_str(),
         "!secret puffin_zone_key",
+        // The recipe tries again, and the page says that an older one does
+        // not and can be replaced.
+        "count: 5",
+        "replace its package file with this one to get the retries",
     ] {
         assert!(page.body.contains(part), "{part}: {}", page.body);
     }
