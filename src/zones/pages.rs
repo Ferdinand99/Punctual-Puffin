@@ -27,8 +27,9 @@ use super::{Deleted, Zone, ZoneError, ZoneInput, ha};
 use crate::Puffin;
 use crate::audit::Actor;
 use crate::db::parse_ts_at;
+use crate::entries::pages::TagChoice;
 use crate::org::ORG_ID;
-use crate::{org, period, projects};
+use crate::{org, period, projects, tags};
 
 /// How many events the zone page lists.
 pub const EVENTS_SHOWN: i64 = 50;
@@ -154,6 +155,7 @@ struct EditPage {
     form: ZoneForm,
     public_id: String,
     projects: Vec<ProjectChoice>,
+    tags: Vec<TagChoice>,
     events: Vec<EventRow>,
     can_edit: bool,
 }
@@ -196,6 +198,10 @@ fn truthy(v: &str) -> bool {
 /// reads as, so the model answers "no such project".
 const NO_SUCH_PROJECT: i64 = -1;
 
+/// A tag id that no tag has: what a value that is not a number reads as, so
+/// the model answers "no such tag".
+const NO_SUCH_TAG: i64 = -1;
+
 /// What the form says; `base` is the zone being edited (`None`: a new one).
 /// The page's own form always sends both switches (a hidden `false` first).
 fn read_form(body: &[u8], base: Option<&Zone>) -> ZoneForm {
@@ -224,6 +230,14 @@ fn read_form(body: &[u8], base: Option<&Zone>) -> ZoneForm {
     }
     if let Some(v) = form_value(body, "active") {
         form.active = truthy(&v);
+    }
+    // The page's form lists the tags (a hidden `tags`) when there are tags
+    // to pick from; a post without it leaves the zone's tags as they are.
+    if form_value(body, "tags").is_some() {
+        form.tag_ids = url::form_urlencoded::parse(body)
+            .filter(|(k, _)| k == "tag_id")
+            .map(|(_, v)| v.trim().parse().unwrap_or(NO_SUCH_TAG))
+            .collect();
     }
     form
 }
@@ -295,13 +309,14 @@ fn project_choices(
     conn: &Connection,
     selected: Option<i64>,
 ) -> rusqlite::Result<Vec<ProjectChoice>> {
+    let clients = crate::clients::names(conn, ORG_ID)?;
     Ok(projects::list(conn, ORG_ID, true)?
         .into_iter()
         .filter(|p| !p.archived || Some(p.id) == selected)
         .map(|p| ProjectChoice {
             selected: Some(p.id) == selected,
             id: p.id,
-            name: p.name,
+            name: crate::clients::project_label(&p.name, p.client_id, &clients),
         })
         .collect())
 }
@@ -454,14 +469,23 @@ async fn render_edit(
     };
     let selected = form.project_id;
     let zone_id = stored.map(|z| z.id);
-    let (projects, events) = core
+    let ticked = form.tag_ids.clone();
+    let (projects, tag_choices, events) = core
         .with_conn(move |c| {
             let tz = period::tz_from_name(&org::timezone(c)?);
             let events = match zone_id {
                 Some(id) => events(c, id, &tz)?,
                 None => Vec::new(),
             };
-            Ok((project_choices(c, selected)?, events))
+            let tag_choices = tags::list(c, ORG_ID)?
+                .into_iter()
+                .map(|t| TagChoice {
+                    checked: ticked.contains(&t.id),
+                    id: t.id,
+                    name: t.name,
+                })
+                .collect();
+            Ok((project_choices(c, selected)?, tag_choices, events))
         })
         .await?;
     let (ctx, jar) = PageCtx::build(core, Some(user), jar, title.clone(), "zones", "").await;
@@ -473,6 +497,7 @@ async fn render_edit(
             public_id: stored.map(|z| z.public_id.clone()).unwrap_or_default(),
             form,
             projects,
+            tags: tag_choices,
             events,
             can_edit: user.can_edit(),
         }),

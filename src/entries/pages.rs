@@ -41,6 +41,7 @@ use crate::period::{self, BreakError, BreakSpan, IsoWeek, TargetPlan};
 use crate::projects::{self, Project};
 use crate::review;
 use crate::summary::{self, AbsenceLine, Totals, WorkLine};
+use crate::tags::{self, Tag};
 
 /// The routes of the time pages and the timer buttons.
 pub fn router() -> Router<Core> {
@@ -79,6 +80,8 @@ pub struct EntryRow {
     pub review: String,
     /// Where an automatic entry came from; empty for manual and timer ones.
     pub source: String,
+    /// The names of the entry's tags.
+    pub tags: Vec<String>,
 }
 
 /// The week's sums: worked, target and deviation.
@@ -126,6 +129,37 @@ pub struct ProjectChoice {
     pub selected: bool,
 }
 
+/// One tag in the entry form.
+pub struct TagChoice {
+    pub id: i64,
+    pub name: String,
+    pub checked: bool,
+}
+
+/// One option of a filter on the week list.
+pub struct FilterChoice {
+    pub id: i64,
+    pub name: String,
+    pub selected: bool,
+}
+
+/// The filters of the week list: what the person picked, and what they can
+/// pick from.
+pub struct WeekFilter {
+    pub projects: Vec<FilterChoice>,
+    pub clients: Vec<FilterChoice>,
+    pub tags: Vec<FilterChoice>,
+    /// Whether the list is filtered.
+    pub active: bool,
+}
+
+impl WeekFilter {
+    /// Whether there is anything to filter on.
+    pub fn any(&self) -> bool {
+        !(self.projects.is_empty() && self.clients.is_empty() && self.tags.is_empty())
+    }
+}
+
 /// The add or edit form (`id` 0: add). The fields hold what was typed.
 pub struct EntryForm {
     pub id: i64,
@@ -136,6 +170,11 @@ pub struct EntryForm {
     pub duration: String,
     pub project_id: Option<i64>,
     pub description: String,
+    /// The tags ticked in the form; only meaningful when `tags_posted`.
+    pub tag_ids: Vec<i64>,
+    /// The form listed the tags (a person with no tags to pick from sends
+    /// nothing): without this the entry keeps the tags it has.
+    pub tags_posted: bool,
     /// What is wrong; shown above the form.
     pub error: String,
     /// The entry runs: the end may stay empty.
@@ -219,6 +258,11 @@ struct WeekPage {
     can_edit: bool,
     other_name: String,
     picker: Option<Picker>,
+    filters: WeekFilter,
+    /// The person shown, as a hidden field for the filter form (empty for
+    /// the viewer's own).
+    user_field: String,
+    clear_href: String,
 }
 
 #[derive(Template)]
@@ -229,6 +273,7 @@ struct EditPage {
     back_href: String,
     form: EntryForm,
     projects: Vec<ProjectChoice>,
+    tags: Vec<TagChoice>,
     info: Option<EntryInfo>,
     breaks: Vec<BreakRow>,
     break_form: BreakForm,
@@ -292,7 +337,7 @@ fn project_label(p: Option<&Project>) -> (String, String) {
     }
 }
 
-fn row_of(v: &EntryView, tz: &TimeZone) -> EntryRow {
+fn row_of(v: &EntryView, tz: &TimeZone, tags: &HashMap<i64, Vec<Tag>>) -> EntryRow {
     let (project, color) = project_label(v.project.as_ref());
     EntryRow {
         href: format!("/entries/{}", v.entry.id),
@@ -304,6 +349,10 @@ fn row_of(v: &EntryView, tz: &TimeZone) -> EntryRow {
         running: v.entry.end.is_none(),
         review: review_of(&v.entry),
         source: source_label(v.entry.source).to_string(),
+        tags: tags
+            .get(&v.entry.id)
+            .map(|t| t.iter().map(|t| t.name.clone()).collect())
+            .unwrap_or_default(),
     }
 }
 
@@ -388,12 +437,16 @@ fn day_label(d: civil::Date) -> String {
     i18n::fmt_weekday_day_month_in(i18n::current(), d)
 }
 
-fn choices(projects: &[Project], selected: Option<i64>) -> Vec<ProjectChoice> {
+fn choices(
+    projects: &[Project],
+    selected: Option<i64>,
+    clients: &HashMap<i64, String>,
+) -> Vec<ProjectChoice> {
     projects
         .iter()
         .map(|p| ProjectChoice {
             id: p.id,
-            name: p.name.clone(),
+            name: crate::clients::project_label(&p.name, p.client_id, clients),
             selected: selected == Some(p.id),
         })
         .collect()
@@ -424,6 +477,18 @@ fn project_field(body: &[u8]) -> Option<i64> {
         Some(raw) if !raw.trim().is_empty() => Some(raw.trim().parse().unwrap_or(NO_SUCH_PROJECT)),
         _ => None,
     }
+}
+
+/// A tag id that no tag has: what a `tag_id` that is not a number reads as,
+/// so that the model answers "no such tag".
+const NO_SUCH_TAG: i64 = -1;
+
+/// The tags ticked in the form.
+fn tag_field(body: &[u8]) -> Vec<i64> {
+    url::form_urlencoded::parse(body)
+        .filter(|(k, _)| k == "tag_id")
+        .map(|(_, v)| v.trim().parse().unwrap_or(NO_SUCH_TAG))
+        .collect()
 }
 
 /// A duration in seconds: `7:30` (hours and minutes) or `7,5` / `7.5` / `7`
@@ -465,6 +530,8 @@ fn read_form(body: &[u8], base: EntryForm) -> EntryForm {
         duration: field("duration"),
         project_id: project_field(body),
         description: form_value(body, "description").unwrap_or_default(),
+        tags_posted: form_value(body, "tags").is_some(),
+        tag_ids: tag_field(body),
         error: String::new(),
         ..base
     }
@@ -610,11 +677,12 @@ async fn today(
     let week = period::iso_week(today);
     let (from, to) = week_bounds(week, &tz);
     let (monday, sunday) = (week.days()[0], week.days()[6]);
-    let (views, run, pinned, all, target, absent, vacation) = core
+    let (views, run, pinned, all, target, absent, vacation, tag_map, client_names) = core
         .with_conn(move |c| {
             org::ensure_member(c, uid)?;
             let target = org::target_plan(c, uid)?;
             let views = list_range(c, ORG_ID, uid, from, to, now)?;
+            let tag_map = tags::for_entries(c, views.iter().map(|v| v.entry.id))?;
             let absent = absences::list_range(c, ORG_ID, uid, monday, sunday)?;
             let vacation = absences::load_vacation(c, ORG_ID, uid, today.year())?;
             let run = match running(c, ORG_ID, uid)? {
@@ -630,7 +698,18 @@ async fn today(
             };
             let pinned = projects::pinned(c, ORG_ID, uid)?;
             let all = projects::list(c, ORG_ID, false)?;
-            Ok((views, run, pinned, all, target, absent, vacation))
+            let client_names = crate::clients::names(c, ORG_ID)?;
+            Ok((
+                views,
+                run,
+                pinned,
+                all,
+                target,
+                absent,
+                vacation,
+                tag_map,
+                client_names,
+            ))
         })
         .await?;
     let lines = work_lines(&views, &tz);
@@ -648,7 +727,7 @@ async fn today(
     let rows = views
         .iter()
         .filter(|v| period::local_date(v.entry.start, &tz) == today)
-        .map(|v| row_of(v, &tz))
+        .map(|v| row_of(v, &tz, &tag_map))
         .collect();
     let absence_rows = absent
         .iter()
@@ -683,7 +762,7 @@ async fn today(
             date_label: day_label(today),
             running,
             pinned,
-            projects: choices(&all, None),
+            projects: choices(&all, None, &client_names),
             rows,
             absences: absence_rows,
             day_total: period::fmt_hours(logged_s(&day_totals)),
@@ -703,6 +782,94 @@ async fn today(
 // The week
 // ---------------------------------------------------------------------------
 
+/// What the week list is filtered on: `?project=`, `?client=` (the client
+/// of the entry's project) and `?tag=`, each an id; empty means no filter.
+#[derive(Debug, Default, Clone, Copy)]
+struct Filter {
+    project: Option<i64>,
+    client: Option<i64>,
+    tag: Option<i64>,
+}
+
+impl Filter {
+    /// The filter the query says. A value that is not a number is "not
+    /// found", never a quiet "no filter".
+    fn read(uri: &Uri) -> Result<Filter, ApiError> {
+        let id = |key: &str| -> Result<Option<i64>, ApiError> {
+            match query_value(uri, key).map(|v| v.trim().to_string()) {
+                None => Ok(None),
+                Some(v) if v.is_empty() => Ok(None),
+                Some(v) => v.parse().map(Some).map_err(|_| ApiError::NotFound),
+            }
+        };
+        Ok(Filter {
+            project: id("project")?,
+            client: id("client")?,
+            tag: id("tag")?,
+        })
+    }
+
+    fn active(&self) -> bool {
+        self.project.is_some() || self.client.is_some() || self.tag.is_some()
+    }
+
+    /// Whether the entry (with its tags) passes every filter that is set.
+    fn matches(&self, v: &EntryView, tags: &[Tag]) -> bool {
+        self.project.is_none_or(|p| v.entry.project_id == Some(p))
+            && self
+                .client
+                .is_none_or(|c| v.project.as_ref().and_then(|p| p.client_id) == Some(c))
+            && self.tag.is_none_or(|t| tags.iter().any(|x| x.id == t))
+    }
+
+    /// `&project=..&client=..&tag=..` for the links that keep the filter.
+    fn query(&self) -> String {
+        let mut q = String::new();
+        for (key, value) in [
+            ("project", self.project),
+            ("client", self.client),
+            ("tag", self.tag),
+        ] {
+            if let Some(v) = value {
+                q.push_str(&format!("&{key}={v}"));
+            }
+        }
+        q
+    }
+}
+
+/// The options the filter bar offers, with the picked ones selected.
+fn filter_options(c: &rusqlite::Connection, filter: Filter) -> rusqlite::Result<WeekFilter> {
+    let pick = |id: i64, picked: Option<i64>| picked == Some(id);
+    Ok(WeekFilter {
+        projects: projects::list(c, ORG_ID, true)?
+            .into_iter()
+            .map(|p| FilterChoice {
+                selected: pick(p.id, filter.project),
+                id: p.id,
+                name: p.name,
+            })
+            .collect(),
+        clients: crate::clients::list(c, ORG_ID, true)?
+            .into_iter()
+            .map(|x| FilterChoice {
+                selected: pick(x.id, filter.client),
+                id: x.id,
+                name: x.name,
+            })
+            .collect(),
+        tags: tags::list(c, ORG_ID)?
+            .into_iter()
+            .map(|t| FilterChoice {
+                selected: pick(t.id, filter.tag),
+                id: t.id,
+                name: t.name,
+            })
+            .collect(),
+        active: filter.active(),
+    })
+}
+
 async fn week_page(
     State(core): State<Core>,
     Extension(puffin): Extension<Puffin>,
@@ -713,8 +880,10 @@ async fn week_page(
     let now = puffin.clock.now();
     let org = load_org(&core).await?;
     let shown = shown_person(&core, &user, &org, query_value(&uri, "user")).await?;
+    let filter = Filter::read(&uri)?;
     let uid = shown.user_id;
     let user_q = shown.query('&');
+    let keep_q = format!("{user_q}{}", filter.query());
     let tz = period::tz_of(&org);
     let this_week = period::iso_week(period::local_date(now, &tz));
     let week = query_value(&uri, "week")
@@ -723,13 +892,14 @@ async fn week_page(
     let (from, to) = week_bounds(week, &tz);
     let days = week.days();
     let (monday, sunday) = (days[0], days[6]);
-    let (views, target, absent) = core
+    let (views, target, absent, tag_map, options) = core
         .with_conn(move |c| {
             org::ensure_member(c, uid)?;
             let target = org::target_plan(c, uid)?;
             let views = list_range(c, ORG_ID, uid, from, to, now)?;
             let absent = absences::list_range(c, ORG_ID, uid, monday, sunday)?;
-            Ok((views, target, absent))
+            let tag_map = tags::for_entries(c, views.iter().map(|v| v.entry.id))?;
+            Ok((views, target, absent, tag_map, filter_options(c, filter)?))
         })
         .await?;
     let lines = work_lines(&views, &tz);
@@ -738,10 +908,14 @@ async fn week_page(
     let week_totals = summary::totals(&lines, &absence_lines, &target, monday, sunday, cal);
     let mut by_day: HashMap<civil::Date, Vec<EntryRow>> = HashMap::new();
     for v in &views {
+        let tags_of = tag_map.get(&v.entry.id).map(Vec::as_slice).unwrap_or(&[]);
+        if !filter.matches(v, tags_of) {
+            continue;
+        }
         by_day
             .entry(period::local_date(v.entry.start, &tz))
             .or_default()
-            .push(row_of(v, &tz));
+            .push(row_of(v, &tz, &tag_map));
     }
     let groups = days
         .iter()
@@ -772,15 +946,18 @@ async fn week_page(
         HtmlTemplate(WeekPage {
             ctx,
             title,
-            prev_href: week_href(week.prev(), &user_q),
-            next_href: week_href(week.next(), &user_q),
-            this_week_href: week_href(this_week, &user_q),
+            prev_href: week_href(week.prev(), &keep_q),
+            next_href: week_href(week.next(), &keep_q),
+            this_week_href: week_href(this_week, &keep_q),
             is_this_week: week == this_week,
             days: groups,
             strip: strip_of(week, &week_totals, &user_q),
             add_href: format!("/entries/new{}", shown.query('?')),
             week_field: week.to_string(),
             can_edit: user.can_edit(),
+            filters: options,
+            user_field: user_field(&shown),
+            clear_href: format!("/entries?week={week}{user_q}"),
             other_name: shown.other_name,
             picker: shown.picker,
         }),
@@ -812,6 +989,8 @@ fn form_of(e: &Entry, tz: &TimeZone) -> EntryForm {
         duration: String::new(),
         project_id: e.project_id,
         description: e.description.clone(),
+        tag_ids: Vec::new(),
+        tags_posted: false,
         error: String::new(),
         running: e.end.is_none(),
     }
@@ -829,6 +1008,8 @@ fn new_form(start: Option<String>, today: civil::Date) -> EntryForm {
         duration: String::new(),
         project_id: None,
         description: String::new(),
+        tag_ids: Vec::new(),
+        tags_posted: false,
         error: String::new(),
         running: false,
     };
@@ -880,7 +1061,9 @@ async fn render_edit(
 ) -> ApiResult<(SignedCookieJar, HtmlTemplate<EditPage>)> {
     let current_project = entry.and_then(|e| e.project_id);
     let entry_id = entry.map(|e| e.id);
-    let (all, breaks, other_name) = core
+    // The tags ticked: what was posted, else the entry's own.
+    let posted = form.tags_posted.then(|| form.tag_ids.clone());
+    let (all, breaks, other_name, tag_choices, client_names) = core
         .with_conn(move |c| {
             let mut all = projects::list(c, ORG_ID, false)?;
             // An archived project stays on the entry that has it.
@@ -900,7 +1083,21 @@ async fn render_edit(
                     .map(|m| m.display_name)
                     .unwrap_or_default(),
             };
-            Ok((all, breaks, other_name))
+            let ticked = match (posted, entry_id) {
+                (Some(ids), _) => ids,
+                (None, Some(id)) => tag_ids(c, id)?,
+                (None, None) => Vec::new(),
+            };
+            let tag_choices = tags::list(c, ORG_ID)?
+                .into_iter()
+                .map(|t| TagChoice {
+                    checked: ticked.contains(&t.id),
+                    id: t.id,
+                    name: t.name,
+                })
+                .collect();
+            let client_names = crate::clients::names(c, ORG_ID)?;
+            Ok((all, breaks, other_name, tag_choices, client_names))
         })
         .await?;
     let info = entry.map(|e| EntryInfo {
@@ -933,7 +1130,7 @@ async fn render_edit(
         ),
     };
     let (ctx, jar) = PageCtx::build(core, Some(user), jar, title, "entries", "").await;
-    let projects = choices(&all, form.project_id);
+    let projects = choices(&all, form.project_id, &client_names);
     Ok((
         jar,
         HtmlTemplate(EditPage {
@@ -942,6 +1139,7 @@ async fn render_edit(
             back_href,
             form,
             projects,
+            tags: tag_choices,
             info,
             breaks: break_rows,
             break_form,
@@ -1048,7 +1246,7 @@ async fn create(
                 description: form.description.clone(),
                 start,
                 end,
-                tag_ids: Vec::new(),
+                tag_ids: form.tag_ids.clone(),
             };
             let (actor, person) = (Actor::User(user.id), whose.person);
             let added = core
@@ -1129,16 +1327,21 @@ async fn save(
         Ok((start, end)) => {
             let project_id = form.project_id;
             let description = form.description.clone();
+            let posted = form.tags_posted.then(|| form.tag_ids.clone());
             let actor = Actor::User(user.id);
             let result = core
                 .with_conn(move |c| {
-                    // The form has no tags (yet): the entry keeps its own.
+                    // A form that does not list the tags (a program's post)
+                    // leaves the entry's own as they are.
                     let input = EntryInput {
                         project_id,
                         description,
                         start,
                         end,
-                        tag_ids: tag_ids(c, id)?,
+                        tag_ids: match posted {
+                            Some(ids) => ids,
+                            None => tag_ids(c, id)?,
+                        },
                     };
                     Ok(review::by_other(
                         c,

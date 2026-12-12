@@ -25,6 +25,50 @@
 {{ m::callout("info", tr1("people.viewing", "name", other_name)) }}
 {%- endif %}
 
+{%- if filters.any() %}
+<form class="pf-bar pf-filter" method="get" action="/entries" aria-label="{{ tr("entries.filter") }}">
+  <input type="hidden" name="week" value="{{ week_field }}">
+  {%- if !user_field.is_empty() %}
+  <input type="hidden" name="user" value="{{ user_field }}">
+  {%- endif %}
+  <span class="pf-person-label">{{ m::icon("filter") }}<span>{{ tr("entries.filter") }}</span></span>
+  {%- if !filters.projects.is_empty() %}
+  <label class="vh" for="f-fproject">{{ tr("entries.filter_project") }}</label>
+  <select id="f-fproject" name="project">
+    <option value="">{{ tr("entries.filter_project") }}: {{ tr("entries.filter_all") }}</option>
+    {%- for o in filters.projects %}
+    <option value="{{ o.id }}"{% if o.selected %} selected{% endif %}>{{ o.name }}</option>
+    {%- endfor %}
+  </select>
+  {%- endif %}
+  {%- if !filters.clients.is_empty() %}
+  <label class="vh" for="f-fclient">{{ tr("entries.filter_client") }}</label>
+  <select id="f-fclient" name="client">
+    <option value="">{{ tr("entries.filter_client") }}: {{ tr("entries.filter_all") }}</option>
+    {%- for o in filters.clients %}
+    <option value="{{ o.id }}"{% if o.selected %} selected{% endif %}>{{ o.name }}</option>
+    {%- endfor %}
+  </select>
+  {%- endif %}
+  {%- if !filters.tags.is_empty() %}
+  <label class="vh" for="f-ftag">{{ tr("entries.filter_tag") }}</label>
+  <select id="f-ftag" name="tag">
+    <option value="">{{ tr("entries.filter_tag") }}: {{ tr("entries.filter_all") }}</option>
+    {%- for o in filters.tags %}
+    <option value="{{ o.id }}"{% if o.selected %} selected{% endif %}>{{ o.name }}</option>
+    {%- endfor %}
+  </select>
+  {%- endif %}
+  <button type="submit" class="btn btn-secondary btn-sm"><span>{{ tr("entries.filter_apply") }}</span></button>
+  {%- if filters.active %}
+  <a class="btn btn-plain btn-sm" href="{{ clear_href }}">{{ m::icon("x") }}<span>{{ tr("entries.filter_clear") }}</span></a>
+  {%- endif %}
+</form>
+{%- if filters.active %}
+<p class="help">{{ tr("entries.filter_note") }}</p>
+{%- endif %}
+{%- endif %}
+
 <div class="pf-listcard">
   <div class="pf-listcard-head pf-strip">
     <span class="pf-strip-title">{{ tr("entries.week_total") }}</span>
