@@ -168,7 +168,7 @@ struct RecipePage {
     ha_zone: String,
     person_error: String,
     ha_zone_error: String,
-    snippet: String,
+    recipe: Option<crate::hooks::recipe::Recipe>,
     /// No public address is set: the recipe uses the address of this
     /// request.
     guessed_url: bool,
@@ -638,16 +638,16 @@ async fn recipe_page(
     }
     let stored = core.with_conn(|c| settings::base_url(c)).await?;
     let (url, guessed_url) = base_url(stored, &headers);
-    let snippet = if asked && person_error.is_empty() && ha_zone_error.is_empty() {
-        ha::snippet(
+    let recipe = if asked && person_error.is_empty() && ha_zone_error.is_empty() {
+        Some(ha::snippet(
             &url,
             &zone,
             &ha::person_slug(&user.username, user.id),
             &person,
             &ha_zone,
-        )
+        ))
     } else {
-        String::new()
+        None
     };
     let title = i18n::tf("zones.recipe_title", &[("name", &zone.name)]).to_string();
     let (ctx, jar) = PageCtx::build(&core, Some(&user), &jar, title, "zones", "").await;
@@ -661,7 +661,7 @@ async fn recipe_page(
             ha_zone,
             person_error,
             ha_zone_error,
-            snippet,
+            recipe,
             guessed_url,
         }),
     ))

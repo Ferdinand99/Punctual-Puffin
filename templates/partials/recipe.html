@@ -1,0 +1,19 @@
+{#- The parts of a Home Assistant recipe (`rc`, a hooks::recipe::Recipe), each with a copy button. -#}
+<div class="card">
+  <p class="label">configuration.yaml</p>
+  <p class="help">{{ tr("recipe.configuration_help") }}</p>
+  <pre class="code" id="recipe-configuration"><code>{{ rc.configuration() }}</code></pre>
+  <button type="button" class="btn btn-secondary btn-sm" data-copy="#recipe-configuration">{{ m::icon("copy") }}<span>{{ tr("common.copy") }}</span></button>
+</div>
+<div class="card">
+  <p class="label">secrets.yaml</p>
+  <p class="help">{{ tr("recipe.secret_help") }}</p>
+  <pre class="code" id="recipe-secret"><code>{{ rc.secret }}</code></pre>
+</div>
+<div class="card">
+  <p class="label">{{ rc.file }}</p>
+  <p class="help">{{ tr("recipe.package_help") }}</p>
+  <pre class="code" id="recipe"><code>{{ rc.package }}</code></pre>
+  <button type="button" class="btn btn-secondary btn-sm" data-copy="#recipe">{{ m::icon("copy") }}<span>{{ tr("common.copy") }}</span></button>
+</div>
+{{ m::callout("info", tr("recipe.older")) }}

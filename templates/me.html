@@ -21,7 +21,7 @@
         <option value="{{ p.id }}"{% if p.selected %} selected{% endif %}>{{ p.name }}</option>
         {%- endfor %}
       </select>
-      <p class="help" id="f-workout_project_id-help">{{ tr("me.workout_project_help") }}</p>
+      <p class="help" id="f-workout_project_id-help">{{ tr("me.workout_project_help") }} <a href="/settings/me/workouts">{{ tr("workouts.recipes_link") }}</a></p>
     </div>
   </div>
 
