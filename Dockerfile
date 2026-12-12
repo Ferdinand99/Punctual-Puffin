@@ -27,14 +27,15 @@ ENV CARGO_PROFILE_RELEASE_STRIP=symbols \
     CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
     CARGO_TERM_COLOR=never
 
-# Everything the build reads: templates, static files, migrations and locales
-# are compiled into the server. vole-kit comes from its git tag (Cargo.lock).
+# Everything the build reads: templates, static files, migrations, locales and
+# the PDF fonts are compiled into the server. vole-kit comes from its git tag (Cargo.lock).
 COPY Cargo.toml Cargo.lock build.rs ./
 COPY src ./src
 COPY templates ./templates
 COPY static ./static
 COPY migrations ./migrations
 COPY locales ./locales
+COPY assets/fonts ./assets/fonts
 
 # BUILD_JOBS (build arg): cap parallel compile jobs on a shared machine.
 ARG BUILD_JOBS=

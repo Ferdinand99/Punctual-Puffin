@@ -76,7 +76,11 @@
     <input type="hidden" name="user" value="{{ user_field }}">
     {%- endif %}
     {{ m::checkbox("signature", tr("timesheet.signature"), false, tr("timesheet.signature_help")) }}
-    {{ m::button(tr("timesheet.download"), "primary", "download") }}
+    <div class="pf-sheet-download-buttons">
+      {{ m::button(tr("timesheet.download"), "primary", "download") }}
+      <button type="submit" class="btn btn-secondary" formaction="/timesheet.pdf"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#download"></use></svg><span>{{ tr("timesheet.download_pdf") }}</span></button>
+      <button type="submit" class="btn btn-secondary" formaction="/timesheet.csv"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#download"></use></svg><span>{{ tr("timesheet.download_csv") }}</span></button>
+    </div>
   </form>
 </section>
 

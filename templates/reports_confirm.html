@@ -1,0 +1,24 @@
+{% extends "kit/layout.html" %}
+{% import "kit/macros.html" as m %}
+{% import "partials/pf.html" as pf %}
+
+{% block content %}
+<link rel="stylesheet" href="/static/puffin.css">
+<link rel="stylesheet" href="/static/timesheet.css">
+{{ pf::head("alert", tr("reports.confirm_title"), tr1("reports.confirm_sub", "period", period_label)) }}
+
+<div class="pf-listcard pf-sheet-confirm" id="confirm">
+  {%- if needs_review > 0 %}
+  {{ m::callout("warning", trn("reports.confirm_review", needs_review)) }}
+  {%- endif %}
+  {%- if running > 0 %}
+  {{ m::callout("warning", trn("reports.confirm_running", running)) }}
+  {%- endif %}
+
+  <div class="form-actions pf-sheet-confirm-actions">
+    {{ m::link_button(review_href.as_str(), tr("reports.go_review"), "primary", "alert-circle") }}
+    {{ m::link_button(download_href.as_str(), tr("reports.confirm_go"), "secondary", "download") }}
+    {{ m::link_button(back_href.as_str(), tr("reports.confirm_back"), "plain", "chevron-left") }}
+  </div>
+</div>
+{% endblock %}

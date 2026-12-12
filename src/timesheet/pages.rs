@@ -2,7 +2,8 @@
 //!
 //! - `GET /timesheet?user=&from=&to=&preset=week|month` shows the sheet for
 //!   a period (this week when nothing is asked).
-//! - `GET /timesheet.docx?…&signature=true` gives the Word file. When the
+//! - `GET /timesheet.docx?…&signature=true` gives the Word file, and
+//!   `/timesheet.pdf` and `/timesheet.csv` the same sheet as PDF and CSV. When the
 //!   period has entries that need a look or still run, or a day with both a
 //!   full day of absence and work, and `confirm=1` is missing, it shows a
 //!   page that lists them and asks first. Each file handed out is a row in
@@ -14,13 +15,12 @@
 
 use askama::Template;
 use axum::extract::State;
-use axum::http::{HeaderValue, Method, Uri, header};
+use axum::http::{Method, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get as on_get;
 use axum::{Extension, Router};
 use axum_extra::extract::cookie::SignedCookieJar;
 use jiff::{Timestamp, ToSpan as _, civil};
-use rusqlite::{Connection, params};
 use serde_json::json;
 use vole_kit::auth::CurrentUser;
 use vole_kit::http::{ApiError, ApiResult, HtmlTemplate};
@@ -28,16 +28,16 @@ use vole_kit::i18n::{self, Tr as _};
 use vole_kit::page::PageCtx;
 use vole_kit::state::Core;
 
+use super::csv::{self, Dialect};
 use super::{
-    Options, PeriodError, Row, SumLine, Timesheet, build, check_period, docx, file_name, kind_text,
-    mark_text, project_text, sum_lines, target_days, vacation_line, week_title,
+    Options, PeriodError, Row, SumLine, Timesheet, build, check_period, docx, file_name_as,
+    kind_text, mark_text, pdf, project_text, sum_lines, target_days, vacation_line, week_title,
 };
 use crate::Puffin;
 use crate::access::{self, Picker, Shown};
-use crate::audit::{Actor, Subject, record_at};
-use crate::db::{ts, write};
 use crate::org::{self, Org};
 use crate::period;
+use crate::reports::{Format, file_response, log_export};
 use crate::review;
 
 /// The media type of a `.docx` file.
@@ -49,6 +49,8 @@ pub fn router() -> Router<Core> {
     Router::new()
         .route("/timesheet", on_get(page))
         .route("/timesheet.docx", on_get(download))
+        .route("/timesheet.pdf", on_get(download))
+        .route("/timesheet.csv", on_get(download))
 }
 
 // ---------------------------------------------------------------------------
@@ -477,53 +479,6 @@ async fn page(
     ))
 }
 
-/// Writes the export to `exports` and the audit log, at `now`.
-fn log_export(
-    conn: &Connection,
-    now: Timestamp,
-    viewer: i64,
-    org_id: i64,
-    sheet: &Timesheet,
-    person: i64,
-) -> rusqlite::Result<()> {
-    write(conn, || {
-        conn.execute(
-            "INSERT INTO exports (org_id, subject_user_id, requested_by, kind, format,
-                                  period_from, period_to, needs_review_count, at)
-             VALUES (?1, ?2, ?3, 'timesheet', 'docx', ?4, ?5, ?6, ?7)",
-            params![
-                org_id,
-                person,
-                viewer,
-                sheet.from.to_string(),
-                sheet.to.to_string(),
-                i64::try_from(sheet.needs_review).unwrap_or(i64::MAX),
-                ts(now),
-            ],
-        )?;
-        let id = conn.last_insert_rowid();
-        record_at(
-            conn,
-            now,
-            Actor::User(viewer),
-            Some(person),
-            Subject::Export(id),
-            "export",
-            None,
-            Some(&json!({
-                "kind": "timesheet",
-                "format": "docx",
-                "from": sheet.from.to_string(),
-                "to": sheet.to.to_string(),
-                "needs_review": sheet.needs_review,
-                "running": sheet.running,
-                "signature": sheet.signature,
-            })),
-        )?;
-        Ok(())
-    })
-}
-
 async fn download(
     State(core): State<Core>,
     Extension(puffin): Extension<Puffin>,
@@ -532,11 +487,20 @@ async fn download(
     method: Method,
     uri: Uri,
 ) -> ApiResult<Response> {
+    let format = Format::of_path(uri.path()).ok_or(ApiError::NotFound)?;
     let now = puffin.clock.now();
     let org = load_org(&core).await?;
     let shown = shown_person(&core, &user, &org, query_value(&uri, "user")).await?;
     let today = period::local_date(now, &period::tz_of(&org));
-    let range = asked_period(&uri, today).map_err(|key| ApiError::bad_request(i18n::t(key)))?;
+    let range = asked_period(&uri, today).map_err(|key| {
+        // A file request shows nothing instead: the message says only
+        // what is wrong.
+        ApiError::bad_request(i18n::t(match key {
+            "timesheet.err_reversed" => "timesheet.file_err_reversed",
+            "timesheet.err_too_long" => "timesheet.file_err_too_long",
+            _ => "timesheet.file_err_date",
+        }))
+    })?;
     let opts = Options {
         signature: truthy(query_value(&uri, "signature")),
     };
@@ -544,7 +508,12 @@ async fn download(
     let user_q = shown.query('&');
 
     if sheet.needs_confirm() && !truthy(query_value(&uri, "confirm")) {
-        let mut download_href = sheet_href("/timesheet.docx", sheet.from, sheet.to, &user_q);
+        let mut download_href = sheet_href(
+            &format!("/timesheet.{}", format.as_str()),
+            sheet.from,
+            sheet.to,
+            &user_q,
+        );
         if opts.signature {
             download_href.push_str("&signature=true");
         }
@@ -579,25 +548,41 @@ async fn download(
         return Ok((jar, HtmlTemplate(page)).into_response());
     }
 
-    let bytes = docx::render(&sheet);
-    let name = file_name(&sheet);
+    let bytes = match format {
+        Format::Docx => docx::render(&sheet),
+        Format::Pdf => pdf::render(
+            &pdf::layout_timesheet(&sheet),
+            &pdf::DocInfo {
+                title: i18n::t_in(i18n::Lang::NB, "sheet.title").to_string(),
+                lang: i18n::Lang::NB,
+            },
+        ),
+        Format::Csv => csv::timesheet_csv(&sheet, Dialect::for_lang(i18n::current())).into_bytes(),
+    };
+    let name = file_name_as(&sheet, format.as_str());
     let (person, org_id, viewer) = (shown.user_id, org.id, user.id);
     // A HEAD request hands out no file, so it is not an export.
     if method != Method::HEAD {
-        core.with_conn(move |c| log_export(c, now, viewer, org_id, &sheet, person))
-            .await?;
+        let period = (sheet.from, sheet.to);
+        let needs_review = sheet.needs_review;
+        let extra = json!({ "running": sheet.running, "signature": sheet.signature });
+        core.with_conn(move |c| {
+            log_export(
+                c,
+                now,
+                viewer,
+                org_id,
+                Some(person),
+                "timesheet",
+                format,
+                period,
+                needs_review,
+                extra,
+            )
+        })
+        .await?;
     }
-    let disposition = HeaderValue::from_str(&format!("attachment; filename=\"{name}\""))
-        .map_err(ApiError::internal)?;
-    Ok((
-        [
-            (header::CONTENT_TYPE, HeaderValue::from_static(DOCX_TYPE)),
-            (header::CONTENT_DISPOSITION, disposition),
-            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
-        ],
-        bytes,
-    )
-        .into_response())
+    file_response(format, &name, bytes)
 }
 
 #[cfg(test)]
