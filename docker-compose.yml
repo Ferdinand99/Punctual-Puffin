@@ -1,9 +1,10 @@
 services:
   punctual-puffin:
-    # There is no published image before the first release: build from this checkout.
-    build: { context: ., target: server }
-    # After the first release, pull the image instead (and drop the build line):
-    # image: ghcr.io/ferdinand99/punctual-puffin:latest
+    # The published image (amd64 and arm64). `0.1.0` pins a version; `latest` follows the newest release.
+    image: ghcr.io/ferdinand99/punctual-puffin:latest
+    # To build from this checkout instead, replace the `image:` line above with this one,
+    # and start with `docker compose up -d --build`:
+    # build: { context: ., target: server }
     container_name: punctual-puffin
     restart: unless-stopped
     ports:
