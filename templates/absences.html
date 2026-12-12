@@ -9,14 +9,14 @@
 <div class="pf-bar">
   <nav class="pf-pills" aria-label="{{ tr("absences.year_nav") }}">
     <a class="btn btn-secondary btn-sm" href="{{ prev_href }}">{{ m::icon("chevron-left") }}<span>{{ year - 1 }}</span></a>
-    <span class="pf-pill-current num" aria-current="page">{{ year }}</span>
+    <span class="pf-pill-current num">{{ year }}</span>
     <a class="btn btn-secondary btn-sm" href="{{ next_href }}"><span>{{ year + 1 }}</span>{{ m::icon("chevron-right") }}</a>
   </nav>
   {%- if let Some(p) = picker %}
   {{ pf::picker(p, "/absences", "year", year_field) }}
   {%- endif %}
   {%- if can_edit %}
-  <div class="pf-bar-end"><a class="btn btn-primary" href="#add-title">{{ m::icon("plus") }}<span>{{ tr("absences.add") }}</span></a></div>
+  <div class="pf-bar-end"><a class="btn btn-primary" href="#f-kind">{{ m::icon("plus") }}<span>{{ tr("absences.add") }}</span></a></div>
   {%- endif %}
 </div>
 {%- if !other_name.is_empty() %}

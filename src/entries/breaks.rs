@@ -131,7 +131,7 @@ pub fn add_break(
     span: BreakSpan,
 ) -> Result<i64, EntryError> {
     let now = whole_second(now);
-    write(conn, || {
+    crate::review::by_other(conn, now, actor, org_id, Subject::Entry(entry_id), || {
         let e = get(conn, org_id, entry_id)?.ok_or(EntryError::NotFound)?;
         let new = match span {
             BreakSpan::Range(a, b) => Break {
@@ -179,7 +179,7 @@ pub fn start_break(
     entry_id: i64,
 ) -> Result<i64, EntryError> {
     let now = whole_second(now);
-    write(conn, || {
+    crate::review::by_other(conn, now, actor, org_id, Subject::Entry(entry_id), || {
         let e = get(conn, org_id, entry_id)?.ok_or(EntryError::NotFound)?;
         if e.end.is_some() {
             return Err(EntryError::NotRunning);
@@ -222,7 +222,7 @@ pub fn end_break(
     entry_id: i64,
 ) -> Result<Option<i64>, EntryError> {
     let now = whole_second(now);
-    write(conn, || {
+    crate::review::by_other(conn, now, actor, org_id, Subject::Entry(entry_id), || {
         let e = get(conn, org_id, entry_id)?.ok_or(EntryError::NotFound)?;
         let Some(open) = breaks_for(conn, org_id, entry_id)?
             .into_iter()
@@ -296,7 +296,7 @@ pub fn delete_break(
     break_id: i64,
 ) -> Result<(), EntryError> {
     let now = whole_second(now);
-    write(conn, || {
+    crate::review::by_other(conn, now, actor, org_id, Subject::Entry(entry_id), || {
         let e = get(conn, org_id, entry_id)?.ok_or(EntryError::NotFound)?;
         let before = get_break(conn, org_id, entry_id, break_id)?.ok_or(EntryError::NotFound)?;
         conn.execute("DELETE FROM breaks WHERE id = ?1", [break_id])?;

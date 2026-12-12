@@ -57,6 +57,20 @@
       </select>
     </div>
     {{ m::field_text("description", tr("entries.description"), form.description) }}
+    {%- if !tags.is_empty() %}
+    <fieldset class="field">
+      <legend class="label">{{ tr("entries.tags") }}</legend>
+      <input type="hidden" name="tags" value="1">
+      <div class="pf-tagpick">
+        {%- for t in tags %}
+        <label class="check pf-tagpick-item">
+          <input type="checkbox" name="tag_id" value="{{ t.id }}"{% if t.checked %} checked{% endif %}>
+          <span class="check-text"><span class="check-label">{{ t.name }}</span></span>
+        </label>
+        {%- endfor %}
+      </div>
+    </fieldset>
+    {%- endif %}
   </div>
   <div class="form-actions">
     {{ m::link_button(back_href.as_str(), tr("common.cancel"), "secondary") }}

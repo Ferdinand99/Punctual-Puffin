@@ -263,7 +263,9 @@ const AUDIT_ABOUT: &str = "FROM audit_log
          OR (subject_kind = 'hook_key'
              AND subject_id IN (SELECT id FROM hook_keys WHERE user_id = ?1))
          OR (subject_kind = 'export'
-             AND subject_id IN (SELECT id FROM exports WHERE subject_user_id = ?1)))";
+             AND subject_id IN (SELECT id FROM exports WHERE subject_user_id = ?1))
+         OR (subject_kind = 'zone_refusal'
+             AND subject_id IN (SELECT id FROM zone_refusals WHERE user_id = ?1)))";
 
 fn count(conn: &Connection, sql: &str, user_id: i64) -> rusqlite::Result<usize> {
     let n: i64 = conn.query_row(sql, params![user_id], |r| r.get(0))?;

@@ -5,11 +5,12 @@
     <span class="list-main">
       <span class="list-title list-title-wrap">{{ r.project }}</span>
       <span class="list-sub"><span class="num">{{ r.times }}</span>{% if !r.description.is_empty() %} · {{ r.description }}{% endif %}</span>
-      {%- if r.running || !r.review.is_empty() || !r.source.is_empty() %}
+      {%- if r.running || !r.review.is_empty() || !r.source.is_empty() || !r.tags.is_empty() %}
       <span class="pf-badges">
         {%- if r.running %}<span class="badge badge-brand">{{ tr("entries.running") }}</span>{% endif %}
         {%- if !r.review.is_empty() %}<span class="badge pf-badge-review">{{ r.review }}</span>{% endif %}
         {%- if !r.source.is_empty() %}<span class="badge">{{ r.source }}</span>{% endif %}
+        {%- for t in r.tags %}<span class="badge pf-badge-tag">{{ t }}</span>{% endfor %}
       </span>
       {%- endif %}
     </span>

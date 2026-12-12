@@ -121,6 +121,8 @@ pub static KIT: KitConfig = KitConfig {
             crate::admin::TAB,
             crate::me::TAB,
             crate::projects::TAB,
+            crate::clients::TAB,
+            crate::tags::TAB,
             crate::hooks::TAB,
             SettingsTab::USERS,
             SettingsTab::SECURITY,
@@ -209,12 +211,9 @@ pub const SETTINGS: NavItem = NavItem {
     icon: "gear",
 };
 
-/// The kit's user management (`/settings/users`), named "People" in the side
-/// menu.
-pub const PEOPLE_TAB: SettingsTab = SettingsTab {
-    label: "shell.people",
-    ..SettingsTab::USERS
-};
+/// The kit's user management (`/settings/users`). The side menu uses the
+/// kit's own name for it ("Users"), the title of the page it opens.
+pub const PEOPLE_TAB: SettingsTab = SettingsTab::USERS;
 
 /// The side menu, in the layout of the Hedgerow web vault: Puffin's pages,
 /// the person's own settings, and for administrators the organisation's.
@@ -236,6 +235,8 @@ pub static SIDEBAR: Sidebar = Sidebar {
                 SidebarItem::Nav(&TIMESHEET),
                 SidebarItem::Nav(&REVIEW),
                 SidebarItem::Tab(&crate::projects::TAB),
+                SidebarItem::Tab(&crate::clients::TAB),
+                SidebarItem::Tab(&crate::tags::TAB),
             ],
         },
         SidebarSection {

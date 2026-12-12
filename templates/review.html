@@ -40,10 +40,10 @@
   <ul class="list pf-rows" role="list">
     {%- for r in w.rows %}
     <li class="list-row pf-review" id="review-{{ r.kind }}-{{ r.id }}">
-      <span class="pf-tile{% if !r.color.is_empty() %} pf-dot-{{ r.color }}{% else %} pf-tile-none{% endif %}" aria-hidden="true"><svg class="icon"><use href="/static/icons.svg#{% if r.kind == "absence" %}sun{% else %}clock{% endif %}"></use></svg></span>
+      <span class="pf-tile{% if !r.color.is_empty() %} pf-dot-{{ r.color }}{% else %} pf-tile-none{% endif %}" aria-hidden="true"><svg class="icon"><use href="/static/icons.svg#{{ r.icon }}"></use></svg></span>
       <span class="list-main">
         <a class="list-title list-title-wrap" href="{{ r.href }}">{{ r.title }}</a>
-        <span class="list-sub"><span class="num">{{ r.when }}</span> · <span class="num">{{ r.hours }}</span></span>
+        <span class="list-sub"><span class="num">{{ r.when }}</span>{% if !r.hours.is_empty() %} · <span class="num">{{ r.hours }}</span>{% endif %}</span>
         <span class="pf-badges">
           <span class="badge pf-badge-review">{{ r.reason }}</span>
           {%- if !r.first_reason.is_empty() %}
@@ -60,6 +60,9 @@
         {%- if !r.before.is_empty() %}
         <span class="list-sub pf-review-before">{{ tr1("review.before", "text", r.before) }}</span>
         {%- endif %}
+        {%- if !r.note.is_empty() %}
+        <span class="list-sub pf-review-before">{{ r.note }}</span>
+        {%- endif %}
       </span>
       {%- if can_act %}
       <span class="list-trail pf-review-actions">
@@ -75,7 +78,9 @@
           <button type="submit" class="btn btn-secondary btn-sm" aria-label="{{ tr1("review.revert_one", "item", r.label) }}">{{ m::icon("refresh") }}<span>{{ tr("review.revert") }}</span></button>
         </form>
         {%- endif %}
+        {%- if can_edit %}
         <a class="btn btn-plain btn-sm" href="{{ r.href }}" aria-label="{{ tr1("review.fix_one", "item", r.label) }}">{{ m::icon("pencil") }}<span>{{ tr("review.fix") }}</span></a>
+        {%- endif %}
       </span>
       {%- endif %}
     </li>

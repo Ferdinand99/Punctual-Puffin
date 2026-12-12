@@ -18,6 +18,14 @@ const MIGRATION_FILES: &[(&str, &str)] = &[
         include_str!("../migrations/0002_zone_reconcile.sql"),
     ),
     (
+        "0003_followups.sql",
+        include_str!("../migrations/0003_followups.sql"),
+    ),
+    (
+        "0004_clients_tags.sql",
+        include_str!("../migrations/0004_clients_tags.sql"),
+    ),
+    (
         "0009_privacy.sql",
         include_str!("../migrations/0009_privacy.sql"),
     ),

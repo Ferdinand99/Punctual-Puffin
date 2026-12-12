@@ -3180,3 +3180,244 @@ async fn a_later_delete_does_not_widen_an_earlier_one() {
         ]
     );
 }
+
+/// A zone of `user` on `project` with the standard rules, made at `at`
+/// (it makes entries from then on).
+async fn zone_made_at(app: &App, user: i64, project: i64, at: Timestamp) -> Zone {
+    let id = db(app, move |c| {
+        Ok(zones::insert(
+            c,
+            at,
+            Actor::User(user),
+            user,
+            &ZoneInput {
+                project_id: Some(project),
+                ..ZoneInput::new("Workplace")
+            },
+        )
+        .unwrap())
+    })
+    .await;
+    get(app, id).await.unwrap()
+}
+
+/// The `discard` audit rows of the person's entries.
+async fn discards(app: &App) -> i64 {
+    app.count("SELECT COUNT(*) FROM audit_log WHERE subject_kind = 'entry' AND action = 'discard'")
+        .await
+}
+
+#[tokio::test]
+async fn a_blip_before_the_zone_was_made_leaves_no_entry() {
+    // Found live: the zone is made at 10:00. An enter at 09:52 comes in,
+    // and the stay that went on at 10:00 is made from then (marked). Then
+    // the leave of the same second comes in: the two cancel out, so the
+    // stay never was, and the entry made from 10:00 must go.
+    let (app, clock) = app().await;
+    let alice = add_user(&app, "alice", "editor").await;
+    let office = project(&app, "Praksis").await;
+    let zone = zone_made_at(&app, alice, office, thu("10:00")).await;
+    late(&app, &zone, Kind::Enter, thu("09:52"), thu("10:01")).await;
+    tick(&app, &clock, thu("10:01")).await;
+    assert_eq!(
+        spans(&app, alice).await,
+        vec![review(thu("10:00"), None, "late_event")]
+    );
+    late(&app, &zone, Kind::Leave, thu("09:52"), thu("10:02")).await;
+    let report = tick(&app, &clock, thu("10:02")).await;
+    assert_eq!(report.entries.updated, 1);
+    assert!(rows(&app, alice).await.is_empty());
+    assert_eq!(discards(&app).await, 1);
+    // Nothing comes back, and nothing more happens.
+    assert_eq!(tick(&app, &clock, thu("12:00")).await.entries, NOTHING);
+    assert!(rows(&app, alice).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_blip_in_a_stay_that_vanished_later_leaves_no_entry() {
+    // The same, with the zone made long before: the blip's enter comes in
+    // alone (the leave is late), the entry runs, then the leave cancels it.
+    let (app, clock) = app().await;
+    let alice = add_user(&app, "alice", "editor").await;
+    let office = project(&app, "Praksis").await;
+    let zone = work_zone(&app, alice, office).await;
+    ev(&app, &zone, Kind::Enter, thu("08:00")).await;
+    tick(&app, &clock, thu("08:05")).await;
+    assert_eq!(spans(&app, alice).await, vec![ok(thu("08:00"), None)]);
+    late(&app, &zone, Kind::Leave, thu("08:00"), thu("08:10")).await;
+    tick(&app, &clock, thu("08:10")).await;
+    assert!(rows(&app, alice).await.is_empty());
+    assert_eq!(discards(&app).await, 1);
+    // A real stay later in the day is made as usual.
+    ev(&app, &zone, Kind::Enter, thu("09:00")).await;
+    tick(&app, &clock, thu("09:05")).await;
+    assert_eq!(spans(&app, alice).await, vec![ok(thu("09:00"), None)]);
+}
+
+#[tokio::test]
+async fn an_orphan_entry_the_person_touched_is_kept() {
+    let (app, clock) = app().await;
+    let alice = add_user(&app, "alice", "editor").await;
+    let office = project(&app, "Praksis").await;
+    let zone = zone_made_at(&app, alice, office, thu("10:00")).await;
+    late(&app, &zone, Kind::Enter, thu("09:52"), thu("10:01")).await;
+    tick(&app, &clock, thu("10:01")).await;
+    let id = rows(&app, alice).await[0].id;
+    db(&app, move |c| {
+        punctual_puffin::review::approve(
+            c,
+            thu("10:01:30"),
+            Actor::User(alice),
+            1,
+            Subject::Entry(id),
+        )
+        .unwrap();
+        Ok(())
+    })
+    .await;
+    late(&app, &zone, Kind::Leave, thu("09:52"), thu("10:02")).await;
+    tick(&app, &clock, thu("10:02")).await;
+    assert_eq!(rows(&app, alice).await.len(), 1);
+    assert_eq!(discards(&app).await, 0);
+}
+
+#[tokio::test]
+async fn a_stay_from_before_the_zone_was_made_ends_at_the_leave() {
+    // The enter came before the zone was made, the leave after: the entry
+    // runs from when the zone was made to the leave, and stays marked.
+    let (app, clock) = app().await;
+    let alice = add_user(&app, "alice", "editor").await;
+    let office = project(&app, "Praksis").await;
+    let zone = zone_made_at(&app, alice, office, thu("10:00")).await;
+    late(&app, &zone, Kind::Enter, thu("09:52"), thu("10:01")).await;
+    tick(&app, &clock, thu("10:01")).await;
+    ev(&app, &zone, Kind::Leave, thu("10:20")).await;
+    tick(&app, &clock, thu("10:25")).await;
+    assert_eq!(
+        spans(&app, alice).await,
+        vec![review(thu("10:00"), None, "late_event")]
+    );
+    tick(&app, &clock, thu("10:31")).await;
+    assert_eq!(
+        spans(&app, alice).await,
+        vec![review(thu("10:00"), Some(thu("10:20")), "late_event")]
+    );
+    assert_eq!(discards(&app).await, 0);
+    assert_eq!(tick(&app, &clock, thu("12:00")).await.entries, NOTHING);
+    // Both events in one go give the same.
+    let bob = add_user(&app, "bob", "editor").await;
+    let zone = zone_made_at(&app, bob, office, thu("10:00")).await;
+    late(&app, &zone, Kind::Enter, thu("09:52"), thu("12:00")).await;
+    late(&app, &zone, Kind::Leave, thu("10:20"), thu("12:00")).await;
+    tick(&app, &clock, thu("12:01")).await;
+    assert_eq!(
+        spans(&app, bob).await,
+        vec![review(thu("10:00"), Some(thu("10:20")), "late_event")]
+    );
+}
+
+#[tokio::test]
+async fn a_late_blip_leave_after_a_whole_day_keeps_the_day() {
+    // Review probe P2: the enter at 08:00 and the leave at 16:00 make the
+    // day. Then a leave stamped 08:00 comes in late: with the enter it is a
+    // blip, so the log no longer has the stay. The recorded leave at 16:00
+    // still says the person was inside: the day is kept and marked.
+    let (app, clock) = app().await;
+    let alice = add_user(&app, "alice", "editor").await;
+    let office = project(&app, "Praksis").await;
+    let zone = work_zone(&app, alice, office).await;
+    ev(&app, &zone, Kind::Enter, thu("08:00")).await;
+    tick(&app, &clock, thu("08:05")).await;
+    ev(&app, &zone, Kind::Leave, thu("16:00")).await;
+    tick(&app, &clock, thu("16:15")).await;
+    assert_eq!(
+        spans(&app, alice).await,
+        vec![ok(thu("08:00"), Some(thu("16:00")))]
+    );
+    late(&app, &zone, Kind::Leave, thu("08:00"), thu("16:30")).await;
+    tick(&app, &clock, thu("16:30")).await;
+    assert_eq!(
+        spans(&app, alice).await,
+        vec![review(thu("08:00"), Some(thu("16:00")), "late_event")]
+    );
+    assert_eq!(discards(&app).await, 0);
+    assert_eq!(tick(&app, &clock, thu("17:00")).await.entries, NOTHING);
+}
+
+#[tokio::test]
+async fn an_orphan_entry_with_the_persons_break_is_kept() {
+    // Review probe P3: Pause and Resume on the entry count as touching it.
+    let (app, clock) = app().await;
+    let alice = add_user(&app, "alice", "editor").await;
+    let office = project(&app, "Praksis").await;
+    let zone = work_zone(&app, alice, office).await;
+    ev(&app, &zone, Kind::Enter, thu("08:00")).await;
+    tick(&app, &clock, thu("08:05")).await;
+    db(&app, move |c| {
+        for (at, button) in [
+            (thu("08:06"), breaks::BreakButton::Start),
+            (thu("08:08"), breaks::BreakButton::End),
+        ] {
+            breaks::break_button(c, at, Actor::User(alice), 1, alice, button).unwrap();
+        }
+        Ok(())
+    })
+    .await;
+    late(&app, &zone, Kind::Leave, thu("08:00"), thu("08:10")).await;
+    tick(&app, &clock, thu("08:10")).await;
+    assert_eq!(rows(&app, alice).await.len(), 1);
+    assert_eq!(discards(&app).await, 0);
+}
+
+#[tokio::test]
+async fn a_long_stay_cut_by_its_own_entries_records_no_refusal() {
+    // Review probe P6: a zone without the midnight rule and a person inside
+    // for twelve days with flaps every few hours. The window's phase shifts
+    // overlap only the zone's own entries: the stay is recorded by them, so
+    // nothing is refused, nothing needs a look as "not recorded", and
+    // nothing is removed.
+    let (app, clock) = app().await;
+    let alice = add_user(&app, "alice", "editor").await;
+    let office = project(&app, "Praksis").await;
+    let zone = zone_with(
+        &app,
+        alice,
+        ZoneInput {
+            project_id: Some(office),
+            close_at_midnight: false,
+            ..ZoneInput::new("Site")
+        },
+    )
+    .await;
+    let start = utc("2026-11-20T06:00:00Z");
+    ev(&app, &zone, Kind::Enter, start).await;
+    let mut t = start;
+    let mut k = 0i64;
+    let end = start + SignedDuration::from_hours(24 * 12);
+    let mut next_flap = start + SignedDuration::from_secs(3 * 3600 + 17 * 60);
+    while t < end {
+        if t >= next_flap {
+            ev(&app, &zone, Kind::Leave, next_flap).await;
+            ev(
+                &app,
+                &zone,
+                Kind::Enter,
+                next_flap + SignedDuration::from_secs(120),
+            )
+            .await;
+            k += 1;
+            next_flap += SignedDuration::from_secs(2 * 3600 + (k * 2311) % 7200);
+        }
+        tick(&app, &clock, t).await;
+        t += SignedDuration::from_secs(1800);
+    }
+    assert_eq!(app.count("SELECT COUNT(*) FROM zone_refusals").await, 0);
+    let pending = db(&app, move |c| punctual_puffin::review::pending(c, 1, alice)).await;
+    assert!(
+        pending
+            .iter()
+            .all(|i| !matches!(i.subject, Subject::ZoneRefusal(_))),
+        "{pending:?}"
+    );
+    assert_eq!(discards(&app).await, 0);
+}

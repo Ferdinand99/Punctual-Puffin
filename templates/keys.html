@@ -42,7 +42,7 @@
           <td data-label="{{ tr("common.created") }}">{{ r.created }}</td>
           <td data-label="{{ tr("keys.last_used") }}">{{ r.last_used }}</td>
           <td class="td-actions">
-            {%- if can_edit && r.key.is_active() %}
+            {%- if r.key.is_active() %}
             <form method="post" action="/settings/keys/{{ r.key.id }}/revoke" data-confirm="{{ tr("keys.revoke_q") }}" data-confirm-destructive="true">
               {{ m::button(tr("keys.revoke"), "danger", "trash", "submit", "sm") }}
             </form>

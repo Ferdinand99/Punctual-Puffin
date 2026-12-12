@@ -1,6 +1,6 @@
 /* Punctual Puffin's brand colour on every page, the kit's included: added
    after vole-kit's style.css and shell.css (see src/shell.rs). The puffin's
-   red-orange (#e8402a) is 3.9:1 on white, too light for links and text, so
+   red-orange (#e8402a) is 4.04:1 on white, too light for links and text, so
    the light theme uses a deeper tone and the dark theme a lighter one; both
    pass 4.5:1 on the page and on the tinted fill of the current entry. */
 :root {

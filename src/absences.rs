@@ -414,7 +414,10 @@ pub fn insert(
     write(conn, || {
         let target = org::target_plan(conn, user_id)?;
         let input = checked(org, input, &target)?;
-        add(conn, now, actor, org, user_id, &input)
+        let id = add(conn, now, actor, org, user_id, &input)?;
+        // Made by someone else: the person approves it.
+        crate::review::created_by_other(conn, now, actor, org.id, Subject::Absence(id))?;
+        Ok(id)
     })
 }
 
@@ -463,14 +466,18 @@ pub fn insert_range(
                 },
                 &target,
             )?;
-            ids.push(add(conn, now, actor, org, user_id, &input)?);
+            let id = add(conn, now, actor, org, user_id, &input)?;
+            crate::review::created_by_other(conn, now, actor, org.id, Subject::Absence(id))?;
+            ids.push(id);
         }
         Ok(ids)
     })
 }
 
 /// Changes an absence (whose person's member row is `member`). Saving what is
-/// already there changes nothing and writes no audit row.
+/// already there changes nothing and writes no audit row. A change by
+/// someone other than the person is marked for them to approve
+/// (`edited_by_other`, see `crate::review`).
 pub fn update(
     conn: &Connection,
     now: Timestamp,
@@ -480,7 +487,7 @@ pub fn update(
     input: &AbsenceInput,
     member: &Member,
 ) -> Result<(), AbsenceError> {
-    write(conn, || {
+    crate::review::by_other(conn, now, actor, org.id, Subject::Absence(id), || {
         let before = get(conn, org.id, id)?.ok_or(AbsenceError::NotFound)?;
         if member.user_id != before.user_id {
             return Err(AbsenceError::Forbidden);
@@ -1151,16 +1158,6 @@ async fn create(
                                 c, now, actor, &org2, person, from, to, kind, &note, &member,
                             )?,
                         };
-                        // Made by someone else: the person approves it.
-                        for id in &ids {
-                            crate::review::created_by_other(
-                                c,
-                                now,
-                                actor,
-                                org2.id,
-                                Subject::Absence(*id),
-                            )?;
-                        }
                         Ok::<_, AbsenceError>(ids)
                     }))
                 })
@@ -1286,14 +1283,7 @@ async fn save(
             let result = core
                 .with_conn(move |c| {
                     let member = org::ensure_member(c, subject)?;
-                    Ok(crate::review::by_other(
-                        c,
-                        now,
-                        actor,
-                        org2.id,
-                        Subject::Absence(id),
-                        || update(c, now, actor, &org2, id, &input, &member),
-                    ))
+                    Ok(update(c, now, actor, &org2, id, &input, &member))
                 })
                 .await?;
             match result {
