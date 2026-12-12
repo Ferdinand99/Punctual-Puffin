@@ -29,4 +29,5 @@ Dockerfile text eol=lf
 *.webp     binary
 *.sqlite   binary
 *.zip      binary
+*.ttf      binary
 *.ini      text eol=lf

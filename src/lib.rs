@@ -25,6 +25,7 @@ pub mod period;
 pub mod privacy;
 pub mod product;
 pub mod projects;
+pub mod reports;
 pub mod review;
 pub mod server;
 pub mod shell;
@@ -144,6 +145,7 @@ pub fn router(puffin: Puffin) -> Router {
         .merge(tags::router())
         .merge(review::router())
         .merge(timesheet::pages::router())
+        .merge(reports::router())
         .merge(admin::router())
         .merge(privacy::router())
         .merge(zones::pages::router())
