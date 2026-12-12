@@ -10,7 +10,7 @@
     <title>Punctual Puffin — self-hosted time tracking that starts and stops itself</title>
     <meta
       name="description"
-      content="Punctual Puffin is self-hosted, open source time tracking with location-based entries: Home Assistant tells it when you arrive and leave, and it starts and stops the timer for you. Timer, projects, breaks, absence, a weekly target and Word timesheets already work. Pre-release: no published version yet."
+      content="Punctual Puffin is self-hosted, open source time tracking with location-based entries: Home Assistant tells it when you arrive and leave, and it starts and stops the timer for you. Timer, projects, clients and tags, a calendar, reports, timesheets as Word, PDF and CSV, and import from solidtime. Version 0.1.0 is out, with a Docker image for amd64 and arm64."
     />
     <script>document.documentElement.classList.add("js");</script>
     <link rel="canonical" href="https://hedgerow.tools/Punctual-Puffin/" />
@@ -27,7 +27,7 @@
     <meta property="og:title" content="Punctual Puffin — self-hosted time tracking that starts and stops itself" />
     <meta
       property="og:description"
-      content="Time tracking that starts and stops itself when you arrive and leave. Self-hosted, open source, only enter and leave times are stored. Pre-release."
+      content="Time tracking that starts and stops itself when you arrive and leave. Self-hosted, open source, only enter and leave times are stored. Version 0.1.0 is out."
     />
     <meta property="og:image" content="https://hedgerow.tools/Punctual-Puffin/og-image.png" />
     <meta property="og:image:type" content="image/png" />
@@ -38,7 +38,7 @@
     <meta name="twitter:title" content="Punctual Puffin — self-hosted time tracking that starts and stops itself" />
     <meta
       name="twitter:description"
-      content="Time tracking that starts and stops itself when you arrive and leave. Self-hosted, open source, only enter and leave times are stored. Pre-release."
+      content="Time tracking that starts and stops itself when you arrive and leave. Self-hosted, open source, only enter and leave times are stored. Version 0.1.0 is out."
     />
     <meta name="twitter:image" content="https://hedgerow.tools/Punctual-Puffin/og-image.png" />
     <link rel="preload" href="fonts/InterVariable.woff2" as="font" type="font/woff2" crossorigin />
@@ -48,7 +48,9 @@
         "@context": "https://schema.org",
         "@type": "SoftwareApplication",
         "name": "Punctual Puffin",
-        "description": "Self-hosted time tracking with location-based entries: Home Assistant zones start and stop tracking when you arrive and leave. Timer, projects, breaks, absence, a weekly target, workouts from Garmin and Word timesheets. Pre-release: not published yet.",
+        "description": "Self-hosted time tracking with location-based entries: Home Assistant zones start and stop tracking when you arrive and leave. Timer, projects, clients and tags, a calendar, reports, workouts from Garmin, timesheets as Word, PDF and CSV, and import from solidtime.",
+        "softwareVersion": "0.1.0",
+        "downloadUrl": "https://github.com/Ferdinand99/Punctual-Puffin/releases/tag/v0.1.0",
         "url": "https://hedgerow.tools/Punctual-Puffin/",
         "applicationCategory": "BusinessApplication",
         "operatingSystem": "Linux (Docker)",
@@ -107,7 +109,7 @@
             </div>
             <a class="live-pill" href="#status">
               <span class="dot is-live" aria-hidden="true"></span>
-              <span>Pre-release — the core works, not published yet</span>
+              <span>Version 0.1.0 is out — run it with Docker</span>
               <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#chevron-right"></use></svg>
             </a>
             <h1 class="display" id="hero-title">Time tracking that starts<br class="br-wide" /> and stops itself.</h1>
@@ -118,9 +120,9 @@
             </p>
             <p class="hero-fine">Nothing is ever sent anywhere automatically.</p>
             <div class="hero-actions">
-              <a class="btn btn-primary btn-lg" href="https://github.com/Ferdinand99/Punctual-Puffin">
-                <svg class="gh-mark" aria-hidden="true"><use href="#gh"></use></svg>
-                <span>Follow on GitHub</span>
+              <a class="btn btn-primary btn-lg" href="https://github.com/Ferdinand99/Punctual-Puffin/releases/tag/v0.1.0">
+                <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#download"></use></svg>
+                <span>Get 0.1.0</span>
               </a>
               <a class="btn btn-ghost btn-lg" href="#location">
                 <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#map-pin"></use></svg>
@@ -207,8 +209,7 @@
             <h2 class="headline" id="features-title">A timesheet that fills itself in.</h2>
             <p class="sub">
               Punctual Puffin does what a good time tracker does, with the place you work built in
-              rather than bolted on. These parts work on the main branch today; what is still
-              coming is listed below.
+              rather than bolted on. Everything here is in version 0.1.0.
             </p>
           </header>
 
@@ -220,8 +221,8 @@
             </li>
             <li class="card feature reveal d1">
               <span class="list-icon status-accent"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#folder"></use></svg></span>
-              <h3>Projects</h3>
-              <p>Sort time by project. Every activity, such as a placement, a course or working from home, can be a project of its own, with a switch for whether it counts towards the weekly target. The timesheet shows the hours for each one as well as the total.</p>
+              <h3>Projects, clients and tags</h3>
+              <p>Sort time by project. Every activity, such as a placement, a course or working from home, can be a project of its own, with a switch for whether it counts towards the weekly target. Projects can belong to a client and be archived, entries can carry tags, and you can filter by project, client or tag.</p>
             </li>
             <li class="card feature reveal d2">
               <span class="list-icon status-accent"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#pause"></use></svg></span>
@@ -250,21 +251,31 @@
             </li>
             <li class="card feature reveal d1">
               <span class="list-icon status-accent"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#file"></use></svg></span>
-              <h3>Word timesheet</h3>
-              <p>One ready-to-review timesheet per person and period, as a page in the app and as a Word document. <a href="#timesheets">See what is in it.</a></p>
+              <h3>Timesheets</h3>
+              <p>One ready-to-review timesheet per person and period, as a page in the app and as a Word document, a PDF or a CSV file. <a href="#timesheets">See what is in it.</a></p>
             </li>
             <li class="card feature reveal d2">
               <span class="list-icon status-accent"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#alert"></use></svg></span>
               <h3>Needs a look</h3>
               <p>Anything the app closed or changed by itself, and any change someone else made to your time, is listed until you approve it or undo it. An administrator can see and correct everyone’s time, if the organisation allows it.</p>
             </li>
+            <li class="card feature reveal">
+              <span class="list-icon status-accent"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#calendar"></use></svg></span>
+              <h3>Week and month calendar</h3>
+              <p>See a week as blocks on a time grid, with absence under each day, or a month with the hours per day and a mark where something needs a look. Click an empty slot to add an entry at that time.</p>
+            </li>
+            <li class="card feature reveal d1">
+              <span class="list-icon status-accent"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#chart-bar"></use></svg></span>
+              <h3>Reports</h3>
+              <p>Hours per project, client, tag, person, day or week, for a period and filtered the way you like. Read them as a table, or download them as CSV, PDF or Word.</p>
+            </li>
+            <li class="card feature reveal d2">
+              <span class="list-icon status-accent"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#upload"></use></svg></span>
+              <h3>Import from solidtime</h3>
+              <p>An administrator uploads solidtime’s export, links its members to people, checks what the import will do, and brings across clients, projects, tasks, tags and entries. It can be repeated without creating duplicates.</p>
+            </li>
           </ul>
 
-          <p class="later reveal">
-            <strong>Coming before the first release:</strong> clients and tags, a calendar,
-            reports with PDF and CSV export, import from solidtime, and a privacy page with
-            deletion of a person’s data. None of these are in the app yet.
-          </p>
         </div>
       </section>
 
@@ -333,13 +344,13 @@
                 that <strong>a person entered or left the zone with this id</strong>.
               </p>
               <p>
-                A timer you start by hand and a zone timer can’t run at the same time for the same
-                person. Whichever starts last ends the other, and the entry is marked so you can
-                see it happened.
+                A zone never makes an entry on top of another one. If you start a timer by hand
+                while a zone entry runs, the timer takes over for as long as it runs, and when it
+                stops and you are still in the zone, the zone carries on with a new entry.
               </p>
               <p>
-                Raw events are kept in a log for troubleshooting and corrections. The nightly
-                clean-up that removes old ones is still to come.
+                Raw events are kept in a log for troubleshooting and corrections, and removed by a
+                nightly clean-up after 90 days.
               </p>
             </div>
             <div class="row-art reveal">
@@ -402,11 +413,11 @@
               <p class="eyebrow">Timesheets</p>
               <h2 class="headline" id="timesheets-title">A draft you look over and hand in yourself.</h2>
               <p class="sub">
-                When a timesheet is needed, Punctual Puffin builds it from your entries, as a page in the app and as a Word file. It never
+                When a timesheet is needed, Punctual Puffin builds it from your entries, as a page in the app and as a Word, PDF or CSV file. It never
                 sends anything to anyone: you read it, correct it and deliver it.
               </p>
               <ul class="ticks">
-                <li>One <strong>Word document</strong> per person and period, a week, a month or any dates you pick. PDF and CSV export are coming.</li>
+                <li>One <strong>Word document</strong> per person and period, a week, a month or any dates you pick, and the same timesheet as a <strong>PDF</strong> or a <strong>CSV</strong> file.</li>
                 <li>A table per week with <strong>date, project, from, to, break, hours and a note</strong>, then absence with hours and a note.</li>
                 <li><strong>Sums per day and per week</strong>, the weekly target and the deviation from it, and a total for the period split into work, holiday and sickness, with the vacation balance.</li>
                 <li><strong>Hours per activity</strong> as well as the grand total.</li>
@@ -414,8 +425,8 @@
                 <li>A signature line is available, <strong>off by default</strong>.</li>
               </ul>
               <p class="split-note">
-                The Word timesheet is in Norwegian for now. The app itself comes in English and
-                Norwegian (Bokmål).
+                The Word and PDF timesheets are in Norwegian for now; the CSV file follows the language
+                of whoever downloads it. The app itself comes in English and Norwegian (Bokmål).
               </p>
             </header>
 
@@ -517,7 +528,7 @@
             <li><strong>Self-hosted.</strong> Your hours live on your server, in a SQLite database you control. The server is open source under the GNU AGPL-3.0.</li>
             <li><strong>Passkeys</strong> for signing in, CSRF protection, rate limits on sign-in and the webhook, and webhook keys that are stored hashed.</li>
             <li><strong>Everyone sees their own hours.</strong> The person who runs the organisation can see everyone’s, which is a setting. A change made by someone else is shown clearly and has to be approved by the person it concerns.</li>
-            <li><strong>Deleting a person’s data</strong> and the nightly clean-up of old raw events are coming with the privacy page. They are not in the app yet.</li>
+            <li><strong>Deleting a person’s data.</strong> A privacy page for each person says what is stored and for how long, and lets them delete their own data, or an administrator delete it for them, with no undo. A nightly clean-up removes raw zone events after 90 days and the export log after two years.</li>
           </ul>
         </div>
       </section>
@@ -528,11 +539,12 @@
           <header class="section-head reveal">
             <h2 class="headline" id="status-title">Where it stands.</h2>
             <p class="sub">
-              Punctual Puffin is pre-release and has not been published. There is nothing to
-              download yet, and no dates: each step is done when it works. If you are curious you can
-              build it from the source, as the README describes. The best way to hear about progress
-              is to follow the
-              <a href="https://github.com/Ferdinand99/Punctual-Puffin">repository on GitHub</a>.
+              Version 0.1.0 is out, with a Docker image for amd64 and arm64. It is the first
+              release, so expect rough edges, and there are no dates for what comes next. The
+              <a href="https://github.com/Ferdinand99/Punctual-Puffin/releases/tag/v0.1.0">release notes</a>
+              and the <a href="https://github.com/Ferdinand99/Punctual-Puffin/blob/main/docs/install.md">install guide</a>
+              are on GitHub, and the best way to hear about progress is to follow the
+              <a href="https://github.com/Ferdinand99/Punctual-Puffin">repository</a>.
             </p>
           </header>
 
@@ -548,32 +560,24 @@
             <li class="milestone is-done reveal">
               <span class="ms-marker" aria-hidden="true"><svg class="icon"><use href="assets/icons.svg#check"></use></svg></span>
               <div class="ms-body">
-                <p class="ms-status"><span class="pill status-up"><span class="dot"></span>Done</span></p>
-                <h3>The core</h3>
-                <p>Timer, entries and breaks, projects, absence and the vacation balance, weekly targets, zones fed by Home Assistant, workouts from Garmin, the “needs a look” list with approval of changes by others, and the Word timesheet.</p>
-              </div>
-            </li>
-            <li class="milestone is-now reveal">
-              <span class="ms-marker" aria-hidden="true"><span class="dot is-live"></span></span>
-              <div class="ms-body">
-                <p class="ms-status"><span class="pill status-accent"><span class="dot"></span>In development</span></p>
-                <h3>Finishing the first version</h3>
-                <p>Clients and tags, a calendar, reports with PDF and CSV, the solidtime import, a privacy page with deletion of a person’s data, and then the first release with a published Docker image.</p>
+                <p class="ms-status"><span class="pill status-up"><span class="dot"></span>Released</span></p>
+                <h3>Version 0.1.0</h3>
+                <p>Timer, entries and breaks, projects, clients and tags, a week and month calendar, absence and the vacation balance, weekly targets, zones fed by Home Assistant, workouts from Garmin, the “needs a look” list with approval of changes by others, reports, timesheets as Word, PDF and CSV, import from solidtime, a privacy page with deletion of a person’s data, and a Docker image for amd64 and arm64.</p>
               </div>
             </li>
             <li class="milestone reveal">
               <span class="ms-marker" aria-hidden="true"></span>
               <div class="ms-body">
-                <p class="ms-status"><span class="pill">Planned</span></p>
-                <h3>Later</h3>
-                <p>Location from the phone itself, perhaps through the Hedgerow app on iOS; several organisations with invitations and roles; billable time, rates and amounts; and a public site with sign-up and documentation for other people.</p>
+                <p class="ms-status"><span class="pill">Next</span></p>
+                <h3>What is next</h3>
+                <p>An iPhone Shortcut that reads workouts from Apple Health (postponed), nested zones, and fixes that come out of real use.</p>
               </div>
             </li>
           </ol>
 
           <p class="later reveal">
-            <strong>Not yet:</strong> no release, no published Docker image, no demo. This page will
-            say so when that changes.
+            <strong>Not available:</strong> a hosted version and a public demo. Punctual Puffin
+            runs on your own server.
           </p>
         </div>
       </section>
@@ -587,13 +591,15 @@
           <ul class="faq reveal">
             <li>
               <details>
-                <summary>When can I use it?<svg class="icon" aria-hidden="true"><use href="assets/icons.svg#chevron-down"></use></svg></summary>
+                <summary>Can I use it now?<svg class="icon" aria-hidden="true"><use href="assets/icons.svg#chevron-down"></use></svg></summary>
                 <div class="faq-body">
                   <p>
-                    Not as a finished product. The core works on the main branch and you can build it from
-                    source, but there is no release, no published image and no date. Watch or star the
-                    <a href="https://github.com/Ferdinand99/Punctual-Puffin">repository</a> to hear
-                    about it when there is.
+                    Yes. Version 0.1.0 is out, with a Docker image for amd64 and arm64:
+                    <code>ghcr.io/ferdinand99/punctual-puffin</code>. The
+                    <a href="https://github.com/Ferdinand99/Punctual-Puffin/blob/main/docs/install.md">install guide</a>
+                    has Docker Compose, plain Docker and building from source. It is the first
+                    release, so expect rough edges, and watch the
+                    <a href="https://github.com/Ferdinand99/Punctual-Puffin">repository</a> for updates.
                   </p>
                 </div>
               </details>
@@ -616,7 +622,7 @@
                   <p>
                     For tracking by place, and for workouts from a Garmin watch, yes: Home Assistant
                     is the first source of those events. Without it you still have the timer and
-                    manual entries, projects, breaks, absence, the weekly target and the timesheets.
+                    manual entries, projects, breaks, absence, the weekly target, reports and the timesheets.
                   </p>
                 </div>
               </details>
@@ -662,9 +668,10 @@
                 <summary>Can I move over from solidtime?<svg class="icon" aria-hidden="true"><use href="assets/icons.svg#chevron-down"></use></svg></summary>
                 <div class="faq-body">
                   <p>
-                    That is planned for the first version and is not built yet. The import is meant to bring across what solidtime
-                    has, and it can be run again without creating duplicates, so you can keep using
-                    solidtime next to Punctual Puffin for a while.
+                    Yes. An administrator uploads solidtime’s export and Puffin brings across clients,
+                    projects, tasks, tags and time entries. The import can be run again without
+                    creating duplicates, and changes made in Puffin are never overwritten, so you can
+                    keep using solidtime next to Punctual Puffin for a while.
                   </p>
                 </div>
               </details>
@@ -674,9 +681,8 @@
                 <summary>Will there be a phone app?<svg class="icon" aria-hidden="true"><use href="assets/icons.svg#chevron-down"></use></svg></summary>
                 <div class="faq-body">
                   <p>
-                    Not in the first version. Tracking by place directly from the phone is planned
-                    for later, perhaps through the Hedgerow app on iOS. Until then, Home Assistant is
-                    the source.
+                    Not at the moment. Home Assistant is the source of arrivals, departures and
+                    workouts. An iPhone Shortcut that reads workouts from Apple Health is postponed.
                   </p>
                 </div>
               </details>
@@ -686,9 +692,8 @@
                 <summary>Will there be a hosted version or public sign-up?<svg class="icon" aria-hidden="true"><use href="assets/icons.svg#chevron-down"></use></svg></summary>
                 <div class="faq-body">
                   <p>
-                    Not in the first version. For now Punctual Puffin is built to run on your own
-                    server. A public site, sign-up and documentation for other people are planned
-                    for later.
+                    No. Punctual Puffin is built to run on your own server, so your working hours
+                    stay with you.
                   </p>
                 </div>
               </details>
@@ -726,8 +731,7 @@
           a password manager.
         </p>
         <p>
-          Punctual Puffin is open source under the GNU AGPL-3.0 and is pre-release: not
-          published yet, and not affiliated with solidtime, Home Assistant or Garmin. This site
+          Punctual Puffin is open source under the GNU AGPL-3.0 and is not affiliated with solidtime, Home Assistant or Garmin. This site
           uses no cookies and no analytics.
         </p>
         <p class="sibling">

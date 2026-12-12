@@ -10,14 +10,14 @@
 <p align="center">
   <a href="https://github.com/Ferdinand99/Punctual-Puffin/actions/workflows/ci.yml"><img src="https://github.com/Ferdinand99/Punctual-Puffin/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue.svg" alt="License: AGPL-3.0"></a>
-  <img src="https://img.shields.io/badge/status-in%20development-orange.svg" alt="Status: in development">
+  <a href="https://github.com/Ferdinand99/Punctual-Puffin/releases/latest"><img src="https://img.shields.io/github/v/release/Ferdinand99/Punctual-Puffin?label=release" alt="Latest release"></a>
   <a href="https://hedgerow.tools/Punctual-Puffin/"><img src="https://img.shields.io/badge/website-hedgerow.tools%2FPunctual--Puffin-black.svg" alt="Website"></a>
 </p>
 
-> **Pre-release, not ready for general use.** Punctual Puffin is being built in the open and there is no release yet:
-> no published image and no version to install. All of the first version is on `main`, and you can build it
-> from source and run it (see [Get started](#get-started)). Images for amd64 and arm64 come with the first release
-> (0.1.0). Progress and the full pitch are on the [website](https://hedgerow.tools/Punctual-Puffin/).
+> **Version 0.1.0 is out.** The first release is [on GitHub](https://github.com/Ferdinand99/Punctual-Puffin/releases/tag/v0.1.0),
+> and the Docker image is published for amd64 and arm64 as `ghcr.io/ferdinand99/punctual-puffin`. See
+> [Get started](#get-started). The project is young: expect rough edges, read the release notes before you upgrade, and
+> see the [website](https://hedgerow.tools/Punctual-Puffin/) for the full pitch.
 
 Punctual Puffin ("Puffin") is a time tracker that does what a tool like Toggl or solidtime does (timer, manual entries,
 projects, clients, tags, reports) and adds location-based tracking as a built-in part, not an add-on.
@@ -77,10 +77,6 @@ The screenshots show made-up data.
   import will do, and imports clients, projects, tasks, tags and entries. It can be repeated without creating
   duplicates, and changes made in Puffin are never overwritten. See [docs/import-solidtime.md](docs/import-solidtime.md).
 - **English and Norwegian Bokmål** in the interface, in the Hedgerow sidebar layout.
-
-### Coming with the first release
-
-- The first release (0.1.0) with published Docker images for amd64 and arm64.
 
 ### How location tracking works
 
@@ -155,19 +151,44 @@ the app.
 
 ## Get started
 
-There is no published image yet, so you build it from a checkout. You need Docker 23 or later:
+You need Docker 23 or later. Images for amd64 and arm64 are published to
+`ghcr.io/ferdinand99/punctual-puffin` (`0.1.0`, or `latest` for the newest release). Save this as `docker-compose.yml`:
+
+```yaml
+services:
+  punctual-puffin:
+    image: ghcr.io/ferdinand99/punctual-puffin:latest
+    container_name: punctual-puffin
+    restart: unless-stopped
+    ports:
+      - "3020:3020"
+    volumes:
+      - ./data:/data
+    environment:
+      - PUFFIN_DATA_DIR=/data
+```
+
+Then start it:
+
+```bash
+docker compose up -d
+```
+
+The `docker-compose.yml` in this repository is the same thing with every setting explained. Open
+`http://<host>:3020/setup` and create the first administrator. Until the first administrator exists, `/setup` asks for
+a setup token: set `PUFFIN_SETUP_TOKEN`, or read the one Puffin makes up and logs at the first start
+(`docker compose logs punctual-puffin`, a line with `/setup?token=…`). Everything lives in `./data`.
+
+### Build from source
+
+To run the code on `main` or your own changes, build the image from a checkout instead. In `docker-compose.yml`, swap
+the `image:` line for the `build:` line that is there as a comment, then:
 
 ```bash
 git clone https://github.com/Ferdinand99/Punctual-Puffin.git
 cd Punctual-Puffin
 docker compose up -d --build
 ```
-
-Open `http://<host>:3020/setup` and create the first administrator. Until the first administrator exists, `/setup` asks
-for a setup token: set `PUFFIN_SETUP_TOKEN`, or read the one Puffin makes up and logs at the first start
-(`docker compose logs punctual-puffin`, a line with `/setup?token=…`). Everything lives in `./data`. Images
-(`ghcr.io/ferdinand99/punctual-puffin`, amd64 and arm64) come with the first release; `docker-compose.yml` has the
-`image:` line ready as a comment.
 
 The server reads these settings, as flags or environment variables:
 
@@ -190,15 +211,11 @@ The guides:
 - [Privacy and your data](docs/privacy.md)
 - [Development](docs/development.md): layout, tests, working on the kit, notices
 
-## Roadmap
+## What is next
 
-Planned for after the first release:
-
-- Location tracking directly from the phone (for example through the Hedgerow app on iOS).
-- Several organisations, invitations and a fuller role setup in the interface (the data model has the organisation
-  from the start).
-- Billable time, rates and amounts in the reports.
-- Public sign-up and documentation for other people.
+- An iPhone Shortcut that reads workouts from Apple Health (postponed, see [docs/shortcuts.md](docs/shortcuts.md)).
+- Nested zones.
+- Fixes and changes that come out of real use.
 
 ## Built with
 

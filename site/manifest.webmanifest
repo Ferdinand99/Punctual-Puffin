@@ -1,7 +1,7 @@
 {
   "name": "Punctual Puffin",
   "short_name": "Puffin",
-  "description": "Self-hosted time tracking that starts and stops itself when you arrive and leave. In development.",
+  "description": "Self-hosted time tracking that starts and stops itself when you arrive and leave.",
   "start_url": "./",
   "scope": "./",
   "display": "browser",

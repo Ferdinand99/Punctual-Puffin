@@ -3,21 +3,37 @@
 Puffin is one server: the web pages, the two webhooks for Home Assistant and the SQLite database, in one process.
 Run it once per household or team.
 
-**There is no published image yet.** Images for amd64 and arm64 (`ghcr.io/ferdinand99/punctual-puffin`) come with
-the first release. Until then you build the image from a checkout, as below.
+Version 0.1.0 is out ([release notes](https://github.com/Ferdinand99/Punctual-Puffin/releases/tag/v0.1.0)). The Docker
+image is published for amd64 and arm64 as `ghcr.io/ferdinand99/punctual-puffin`, tagged with the version (`0.1.0`) and
+`latest`.
 
-## Docker Compose (build from source)
+## Docker Compose
 
-You need Docker 23 or later (BuildKit) and git.
+You need Docker 23 or later. Save this as `docker-compose.yml` (the one in the repository is the same, with every
+setting explained):
 
-```bash
-git clone https://github.com/Ferdinand99/Punctual-Puffin.git
-cd Punctual-Puffin
-docker compose up -d --build
+```yaml
+services:
+  punctual-puffin:
+    image: ghcr.io/ferdinand99/punctual-puffin:latest
+    container_name: punctual-puffin
+    restart: unless-stopped
+    ports:
+      - "3020:3020"
+    volumes:
+      - ./data:/data
+    environment:
+      - PUFFIN_DATA_DIR=/data
 ```
 
-The first build compiles the server in the image and takes a few minutes; later builds reuse the cache. Then open
-`http://<host>:3020/setup` and create the first administrator.
+Then start it and open `http://<host>:3020/setup` to create the first administrator:
+
+```bash
+docker compose up -d
+```
+
+`latest` follows the newest release. To stay on one version until you choose to move, use the version tag
+(`punctual-puffin:0.1.0`) instead.
 
 Until the first administrator exists, `/setup` asks for a setup token, so nobody else on the network can claim the
 install. Either set `PUFFIN_SETUP_TOKEN` yourself, or read the one Puffin makes up and logs at the first start
@@ -27,18 +43,29 @@ install. Either set `PUFFIN_SETUP_TOKEN` yourself, or read the one Puffin makes 
 Everything lives in `./data` next to `docker-compose.yml`: the database `puffin.sqlite`, the session key and the
 copies of the database that Puffin takes before an upgrade (`backups/`). Back up that folder.
 
-After the first release, replace the `build:` line in `docker-compose.yml` with the `image:` line under it (it is
-there as a comment) and run `docker compose pull && docker compose up -d`.
-
 ## Plain Docker
 
 ```bash
-docker build --target server -t punctual-puffin .
 docker run -d --name punctual-puffin --restart unless-stopped \
   -p 3020:3020 -v /opt/punctual-puffin:/data \
   -e PUFFIN_PUBLIC_URL=https://time.example.com \
-  punctual-puffin
+  ghcr.io/ferdinand99/punctual-puffin:latest
 ```
+
+## Build from source
+
+To run the code on `main` or your own changes, build the image from a checkout. You need Docker 23 or later (BuildKit)
+and git.
+
+```bash
+git clone https://github.com/Ferdinand99/Punctual-Puffin.git
+cd Punctual-Puffin
+docker build --target server -t punctual-puffin .
+```
+
+Run `punctual-puffin` instead of the published image in the commands above. With Compose, replace the `image:` line in
+`docker-compose.yml` with the `build:` line that is there as a comment, and start with `docker compose up -d --build`.
+The first build compiles the server in the image and takes a few minutes; later builds reuse the cache.
 
 ## Without Docker
 
@@ -97,8 +124,8 @@ password. The webhooks only take requests with a webhook key, and they are rate 
 
 ## Upgrading
 
-Pull or build the new version and start it again. Before a new version changes the database, Puffin copies it into
-`backups/` in the data folder. Copies older than 30 days are removed at night, apart from the two newest, which are
+Pull the new image and start it again (`docker compose pull && docker compose up -d`), or build it from source.
+Before a new version changes the database, Puffin copies it into `backups/` in the data folder. Copies older than 30 days are removed at night, apart from the two newest, which are
 always kept. To go back to the version before, stop Puffin, put the copy back as `puffin.sqlite` (and remove
 `puffin.sqlite-wal` and `puffin.sqlite-shm` next to it), then start the older version.
 
