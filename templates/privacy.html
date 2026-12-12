@@ -1,0 +1,70 @@
+{% extends "kit/settings_layout.html" %}
+{% import "kit/macros.html" as m %}
+
+{% block settings_content %}
+<link rel="stylesheet" href="/static/puffin.css">
+{% if own %}
+{% call m::page_header(tr("privacy.title"), tr("privacy.sub"), back, back_label) %}{% endcall %}
+{% else %}
+{% call m::page_header(tr1("privacy.title_other", "name", name), tr("privacy.sub"), back, back_label) %}{% endcall %}
+{% endif %}
+
+<section class="section" aria-labelledby="stored-title">
+  {% call m::section_head(tr("privacy.stored_title"), tr("privacy.stored_sub"), "stored-title") %}{% endcall %}
+  <div class="pf-listcard">
+    <div class="table-wrap">
+      <table class="table table-stack" id="stored">
+        <thead><tr>
+          <th>{{ tr("privacy.what") }}</th>
+          <th>{{ tr("privacy.kept") }}</th>
+        </tr></thead>
+        <tbody>
+          {%- for s in stored %}
+          <tr>
+            <td class="td-primary">{{ s.what }}</td>
+            <td data-label="{{ tr("privacy.kept") }}">{{ s.kept }}</td>
+          </tr>
+          {%- endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+  <p class="help">{{ tr("privacy.never") }}</p>
+  <p class="help">{{ tr("privacy.others") }}</p>
+</section>
+
+<section class="section" aria-labelledby="delete-title">
+  {% if own %}
+  {% call m::section_head(tr("privacy.delete_title"), tr("privacy.delete_sub"), "delete-title") %}{% endcall %}
+  {% else %}
+  {% call m::section_head(tr1("privacy.delete_title_other", "name", name), tr("privacy.delete_sub"), "delete-title") %}{% endcall %}
+  {% endif %}
+  {%- if total == 0 %}
+  {{ m::callout("info", tr("privacy.nothing")) }}
+  {%- else %}
+  <form class="form form-narrow" method="post" action="{{ action }}" id="delete-form">
+    <div class="card">
+      {{ m::callout("danger", tr("privacy.irreversible")) }}
+      <ul class="list" role="list" id="counts">
+        {%- for c in counts %}
+        {%- if c.n > 0 %}
+        <li class="list-row"><span class="list-main"><span class="list-title">{{ c.label }}</span></span><span class="num">{{ c.n }}</span></li>
+        {%- endif %}
+        {%- endfor %}
+      </ul>
+      <p class="help">{{ tr("privacy.kept_account_help") }}</p>
+      {{ m::field_text("confirm", tr1("privacy.confirm", "name", username), confirm, "text", username, tr("privacy.confirm_help"), true, "off", confirm_error) }}
+      {%- if own %}
+      {{ m::field_text("password", tr("privacy.password"), "", "password", "", "", true, "current-password", password_error) }}
+      {%- else %}
+      {{ m::field_text("password", tr("privacy.password_admin"), "", "password", "", "", true, "current-password", password_error) }}
+      {%- endif %}
+    </div>
+    <div class="form-actions">
+      {{ m::link_button(back, tr("common.cancel"), "secondary") }}
+      {{ m::button(tr("privacy.delete_button"), "danger-solid", "trash") }}
+    </div>
+  </form>
+  {%- endif %}
+</section>
+{% endblock %}

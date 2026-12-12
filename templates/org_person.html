@@ -15,4 +15,10 @@
     {{ m::button(tr("common.save")) }}
   </div>
 </form>
+
+<section class="section" aria-labelledby="privacy-title">
+  {% call m::section_head(tr("privacy.title"), tr("privacy.person_sub"), "privacy-title") %}{% endcall %}
+  {%- let delete_href = "{}/delete-data"|format(action) %}
+  {{ m::link_button(delete_href, tr("privacy.person_link"), "danger", "trash") }}
+</section>
 {% endblock %}

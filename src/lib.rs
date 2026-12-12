@@ -134,6 +134,7 @@ pub fn router(puffin: Puffin) -> Router {
         .merge(review::router())
         .merge(timesheet::pages::router())
         .merge(admin::router())
+        .merge(privacy::router())
         .merge(zones::pages::router())
         .merge(hooks::router())
         .merge(workouts::pages::router())
