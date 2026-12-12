@@ -19,6 +19,10 @@
 *.svg      text eol=lf
 Dockerfile text eol=lf
 
+# Compared byte for byte with the file scripts/notices.sh makes (CI and
+# local checks), also in Windows checkouts
+THIRD-PARTY-NOTICES text eol=lf
+
 # Snapshot tests are compared byte for byte
 *.snap     text eol=lf
 
