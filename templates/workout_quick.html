@@ -1,0 +1,47 @@
+{% extends "kit/layout.html" %}
+{% import "kit/macros.html" as m %}
+
+{% block content %}
+<link rel="stylesheet" href="/static/puffin.css">
+{% call m::page_header(tr("workouts.quick_title"), tr("workouts.quick_sub"), "/", tr("today.title")) %}{% endcall %}
+
+<form class="form form-narrow" method="post" action="/workouts/quick">
+  <div class="card">
+    {%- if !form.error.is_empty() %}
+    {{ m::callout("danger", form.error) }}
+    {%- endif %}
+    <div class="field">
+      <label class="label" for="f-type">{{ tr("workouts.type") }}</label>
+      <select id="f-type" name="type" required>
+        {%- for t in types %}
+        <option value="{{ t.value }}"{% if t.selected %} selected{% endif %}>{{ t.label }}</option>
+        {%- endfor %}
+      </select>
+    </div>
+    <div class="field-row">
+      {{ m::field_text("date", tr("entries.date"), form.date, "date", "", "", true) }}
+      {{ m::field_text("start", tr("entries.start"), form.start, "time", "", "", true) }}
+    </div>
+    {{ m::field_number("minutes", tr("workouts.minutes"), form.minutes, tr("workouts.minutes_unit"), "1", "1440", "1") }}
+    {{ m::field_text("name", tr("workouts.name"), form.name, "text", "", tr("workouts.name_help")) }}
+    {%- if project_name.is_empty() %}
+    <div class="field">
+      <label class="label" for="f-project_id">{{ tr("entries.project") }}</label>
+      <select id="f-project_id" name="project_id" aria-describedby="f-project_id-help" required>
+        <option value="">{{ tr("workouts.pick_project") }}</option>
+        {%- for p in projects %}
+        <option value="{{ p.id }}"{% if p.selected %} selected{% endif %}>{{ p.name }}</option>
+        {%- endfor %}
+      </select>
+      <p class="help" id="f-project_id-help">{{ tr("workouts.no_project_help") }}</p>
+    </div>
+    {{ m::checkbox("remember", tr("workouts.remember"), form.remember) }}
+    {%- else %}
+    <p class="help">{{ tr1("workouts.goes_to", "project", project_name) }} <a href="/settings/me">{{ tr("me.title") }}</a></p>
+    {%- endif %}
+  </div>
+  <div class="form-actions">
+    {{ m::button(tr("workouts.log"), "primary", "check") }}
+  </div>
+</form>
+{% endblock %}

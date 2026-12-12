@@ -62,7 +62,9 @@ async fn each_role_sees_its_entries_in_order() {
             assert_eq!(side_link(nav, href).is_some(), admin, "{role}: {href}");
         }
         assert_eq!(nav.contains(">Manage</h2>"), admin, "{role}: {nav}");
-        assert_eq!(nav.contains(">People</span>"), admin, "{role}");
+        // The users page has the kit's name in the menu, the same as its
+        // title.
+        assert_eq!(nav.contains(">Users</span>"), admin, "{role}");
         // The settings item of the top bar is not an entry of its own.
         assert!(side_link(nav, "/settings").is_none(), "{role}");
         // The account at the foot, with the role.
@@ -143,7 +145,7 @@ async fn the_menu_speaks_norwegian() {
         "Må sjekkes",
         "Prosjekter",
         "Meg",
-        "Personer",
+        "Brukere",
         "Organisasjon",
     ] {
         assert!(nav.contains(&format!(">{label}</span>")), "{label}: {nav}");

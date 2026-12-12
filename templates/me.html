@@ -7,6 +7,10 @@
 {{ pf::head("user", tr("me.title"), tr("me.sub")) }}
 
 <form class="form form-narrow" method="post" action="/settings/me">
+  {%- if !can_edit %}
+  {#- A viewer only reads: every field is shown, none can be changed. #}
+  <fieldset class="pf-readonly" disabled>
+  {%- endif %}
   <div class="card">
     {%- if !form.error.is_empty() %}
     {{ m::callout("danger", form.error) }}
@@ -21,7 +25,7 @@
         <option value="{{ p.id }}"{% if p.selected %} selected{% endif %}>{{ p.name }}</option>
         {%- endfor %}
       </select>
-      <p class="help" id="f-workout_project_id-help">{{ tr("me.workout_project_help") }}</p>
+      <p class="help" id="f-workout_project_id-help">{{ tr("me.workout_project_help") }} <a href="/settings/me/workouts">{{ tr("workouts.recipes_link") }}</a></p>
     </div>
   </div>
 
@@ -45,6 +49,8 @@
   <div class="form-actions">
     {{ m::button(tr("common.save")) }}
   </div>
+  {%- else %}
+  </fieldset>
   {%- endif %}
 </form>
 

@@ -12,7 +12,12 @@
   {{ pf::picker(p, "/") }}
   {%- endif %}
   {%- if can_edit %}
+  {#- One primary button at a time: while a timer runs, Stop is the one. #}
+  {%- if running.is_some() %}
+  <div class="pf-bar-end">{{ m::link_button(add_href.as_str(), tr("entries.add"), "secondary", "plus") }}</div>
+  {%- else %}
   <div class="pf-bar-end">{{ m::link_button(add_href.as_str(), tr("entries.add"), "primary", "plus") }}</div>
+  {%- endif %}
   {%- endif %}
 </div>
 {%- endif %}
@@ -69,6 +74,7 @@
     <form method="post" action="/timer/start">
       <button type="submit" class="btn btn-secondary btn-lg btn-block pf-big">{{ m::icon("play") }}<span>{{ tr("timer.start_no_project") }}</span></button>
     </form>
+    <a class="btn btn-secondary btn-lg btn-block pf-big" href="/workouts/quick" id="log-workout">{{ m::icon("pulse") }}<span>{{ tr("workouts.log_button") }}</span></a>
   </div>
   {%- if pinned.is_empty() %}
   <p class="section-foot">{{ tr("today.pin_hint") }} <a href="/settings/projects">{{ tr("projects.title") }}</a></p>

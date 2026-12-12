@@ -267,6 +267,24 @@ pub fn authenticate(
     Ok(Some((id, user_id)))
 }
 
+/// Whether `user_id` may write time: an editor or an administrator. A
+/// viewer's keys still authenticate, but the hooks answer `403 read_only`:
+/// a person who may not change their time may not have it changed by Home
+/// Assistant either.
+pub fn can_write(conn: &Connection, user_id: i64) -> rusqlite::Result<bool> {
+    let role: Option<String> = conn
+        .query_row(
+            "SELECT role FROM users WHERE id = ?1",
+            params![user_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(role
+        .as_deref()
+        .and_then(vole_kit::db::role::Role::parse)
+        .is_some_and(|r| r.can_edit()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -6,11 +6,11 @@ use punctual_puffin::db::MIGRATIONS;
 use rusqlite::Connection;
 use vole_kit::db::migrate::{self, MigrationError, MigrationSet, apply_migrations_with};
 
-/// The schema main had before 0004: migrations 0001 and 0002.
+/// The schema main has before 0004: migrations 0001 to 0003.
 fn before_the_keys() -> Vec<(String, String)> {
     (MIGRATIONS.migrations)()
         .into_iter()
-        .filter(|(name, _)| name == "0001_puffin.sql" || name == "0002_zone_reconcile.sql")
+        .filter(|(name, _)| name != "0004_clients_tags.sql")
         .collect()
 }
 
