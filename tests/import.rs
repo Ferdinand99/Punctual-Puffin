@@ -1598,7 +1598,7 @@ async fn a_file_that_is_not_an_export_is_explained() {
 fn before_import() -> Vec<(String, String)> {
     (MIGRATIONS.migrations)()
         .into_iter()
-        .filter(|(name, _)| name.as_str() < "0008_import.sql")
+        .filter(|(name, _)| name.as_str() < "0006_import.sql")
         .collect()
 }
 
@@ -1646,7 +1646,7 @@ fn a_database_from_before_the_import_upgrades_to_the_fresh_one() {
     )
     .unwrap();
     let applied = apply_migrations_with(&mut old, &MIGRATIONS).unwrap();
-    assert_eq!(applied, vec!["0008_import.sql".to_string()]);
+    assert_eq!(applied, vec!["0006_import.sql".to_string()]);
     let mut fresh = open();
     apply_migrations_with(&mut fresh, &MIGRATIONS).unwrap();
     assert_eq!(schema(&old), schema(&fresh));

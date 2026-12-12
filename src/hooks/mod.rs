@@ -81,6 +81,12 @@ impl FreshKeys {
             .filter(|(_, at)| at.elapsed() < FRESH_FOR)
             .map(|(fresh, _)| fresh)
     }
+
+    /// Drops the key waiting for `user_id`, if any (their data was deleted).
+    pub fn forget(&self, user_id: i64) {
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(&user_id);
+    }
 }
 
 /// A key just made, shown once.

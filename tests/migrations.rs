@@ -82,15 +82,13 @@ fn a_database_from_the_first_schema_upgrades_to_the_fresh_one() {
     let before = jiff::Timestamp::now().as_second();
     let applied = apply_migrations_with(&mut old, &MIGRATIONS).unwrap();
     let after = jiff::Timestamp::now().as_second();
-    assert_eq!(
-        applied,
-        vec![
-            "0002_zone_reconcile.sql".to_string(),
-            "0003_followups.sql".to_string(),
-            "0004_clients_tags.sql".to_string(),
-            "0008_import.sql".to_string()
-        ]
-    );
+    // Every migration after the first, in order.
+    let later: Vec<String> = (MIGRATIONS.migrations)()
+        .into_iter()
+        .map(|(name, _)| name)
+        .filter(|name| name != "0001_puffin.sql")
+        .collect();
+    assert_eq!(applied, later);
 
     let mut fresh = open();
     apply_migrations_with(&mut fresh, &MIGRATIONS).unwrap();
@@ -150,14 +148,13 @@ fn a_database_with_zone_reconciliation_upgrades_to_the_fresh_one() {
     let before = jiff::Timestamp::now().as_second();
     let applied = apply_migrations_with(&mut old, &MIGRATIONS).unwrap();
     let after = jiff::Timestamp::now().as_second();
-    assert_eq!(
-        applied,
-        vec![
-            "0003_followups.sql".to_string(),
-            "0004_clients_tags.sql".to_string(),
-            "0008_import.sql".to_string()
-        ]
-    );
+    // Every migration after the second, in order.
+    let later: Vec<String> = (MIGRATIONS.migrations)()
+        .into_iter()
+        .map(|(name, _)| name)
+        .filter(|name| name.as_str() > "0002_zone_reconcile.sql")
+        .collect();
+    assert_eq!(applied, later);
 
     let mut fresh = open();
     apply_migrations_with(&mut fresh, &MIGRATIONS).unwrap();

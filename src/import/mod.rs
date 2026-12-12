@@ -1677,6 +1677,19 @@ impl Pending {
         Some(id)
     }
 
+    /// Forgets what is waiting about a person whose data is deleted: their
+    /// own uploads, and every upload whose summary links a member to them
+    /// (it would import their time again).
+    pub fn forget_user(&self, user_id: i64) {
+        self.lock().retain(|_, u| {
+            u.user_id != user_id
+                && !u
+                    .mapping
+                    .as_ref()
+                    .is_some_and(|m| m.members.values().any(|p| *p == Some(user_id)))
+        });
+    }
+
     /// The upload `id` of `user_id`, if it is still there.
     pub fn get(&self, id: &str, user_id: i64, now: Timestamp) -> Option<Upload> {
         let mut map = self.lock();
@@ -1785,5 +1798,21 @@ mod tests {
         assert!(pending.reading().is_none());
         drop(permit);
         assert!(pending.reading().is_some());
+    }
+
+    #[test]
+    fn deleting_a_persons_data_forgets_their_uploads() {
+        let pending = Pending::default();
+        let t0: Timestamp = "2026-12-12T10:00:00Z".parse().unwrap();
+        let own = pending.put(1, t0, "a.zip", bundle()).unwrap();
+        let about = pending.put(2, t0, "b.zip", bundle()).unwrap();
+        let other = pending.put(3, t0, "c.zip", bundle()).unwrap();
+        let mut m = Mapping::default();
+        m.members.insert("member-1".into(), Some(1));
+        assert!(pending.set_mapping(&about, 2, m));
+        pending.forget_user(1);
+        assert!(pending.get(&own, 1, t0).is_none());
+        assert!(pending.get(&about, 2, t0).is_none());
+        assert!(pending.get(&other, 3, t0).is_some());
     }
 }

@@ -67,4 +67,9 @@
   </ul>
 </section>
 {%- endif %}
+
+<section class="section" aria-labelledby="privacy-title">
+  {% call m::section_head(tr("privacy.title"), tr("privacy.me_sub"), "privacy-title") %}{% endcall %}
+  {{ m::link_button("/settings/me/delete", tr("privacy.me_link"), "secondary", "shield") }}
+</section>
 {% endblock %}
