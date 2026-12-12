@@ -189,7 +189,11 @@ async fn prune_if_due(p: &Puffin, last: Option<Date>) -> Result<Option<Date>, Ap
     let Some(day) = prune_due(last, now, &period::tz_from_name(&zone)) else {
         return Ok(last);
     };
-    let pruned = p.core.with_conn(move |c| privacy::prune(c, now)).await?;
+    let dir = p.data_dir.clone();
+    let pruned = p
+        .core
+        .with_conn(move |c| privacy::nightly(c, &dir, now))
+        .await?;
     tracing::debug!(?pruned, "nightly clean-up");
     Ok(Some(day))
 }
