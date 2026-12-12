@@ -163,8 +163,24 @@ pub fn prune(conn: &Connection, now: Timestamp) -> rusqlite::Result<PruneReport>
 /// write-ahead log, so that rows just deleted leave no readable copy on
 /// disk (SQLite keeps their bytes in free pages and the log otherwise).
 /// Runs outside a transaction. A household's database takes milliseconds.
+///
+/// A reader that holds the log open blocks the checkpoint (SQLite answers
+/// `busy` rather than failing): the old bytes then stay in the log until a
+/// later checkpoint, and a warning says so.
 pub fn scrub(conn: &Connection) -> rusqlite::Result<()> {
-    conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")
+    conn.execute_batch("VACUUM")?;
+    let (busy, log, done): (i64, i64, i64) =
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?;
+    if busy != 0 {
+        tracing::warn!(
+            log_pages = log,
+            checkpointed = done,
+            "a reader blocked emptying the database log; deleted rows stay in it until the next checkpoint"
+        );
+    }
+    Ok(())
 }
 
 /// The nightly clean-up at `now`: [`prune`], then [`scrub`] when rows were

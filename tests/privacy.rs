@@ -892,7 +892,7 @@ async fn nightly_clean_up_drops_old_copies_but_keeps_the_two_newest() {
     let stamp = |days: i64| (now() - SignedDuration::from_hours(days * 24)).as_second();
     let names = [
         // The two newest stay even when old.
-        format!("puffin-before-0009_privacy-{}.db", stamp(40)),
+        format!("puffin-before-0005_privacy-{}.db", stamp(40)),
         format!("puffin-before-0004_clients_tags-{}-2.db", stamp(45)),
         // Younger than 30 days would stay; these are older and go.
         format!("puffin-before-0003_followups-{}.db", stamp(50)),
@@ -962,7 +962,7 @@ fn none() -> Vec<(String, String)> {
 fn all_but_this_one() -> Vec<(String, String)> {
     (MIGRATIONS.migrations)()
         .into_iter()
-        .filter(|(name, _)| name != "0009_privacy.sql")
+        .filter(|(name, _)| name != "0005_privacy.sql")
         .collect()
 }
 
@@ -1080,7 +1080,7 @@ fn upgrading_adds_the_import_link_clean_up() {
     )
     .unwrap();
     let applied = apply_migrations_with(&mut old, &MIGRATIONS).unwrap();
-    assert_eq!(applied, vec!["0009_privacy.sql".to_string()]);
+    assert_eq!(applied, vec!["0005_privacy.sql".to_string()]);
     let mut fresh = open();
     apply_migrations_with(&mut fresh, &MIGRATIONS).unwrap();
     assert_eq!(schema(&old), schema(&fresh));
