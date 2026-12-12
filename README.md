@@ -111,8 +111,8 @@ later.
 
 ### Workouts
 
-Workouts count toward the weekly target when you choose a project for them in your own settings. Garmin workouts come in
-through the Garmin integration in Home Assistant, with a recipe Puffin makes for you. The "Log a workout" form adds one
+Workouts are booked on the project you choose for them in your own settings, and count toward the weekly target when
+that workout project counts toward the weekly target. Garmin workouts come in through the Garmin integration in Home Assistant, with a recipe Puffin makes for you. The "Log a workout" form adds one
 by hand.
 
 - A workout sends five fields and nothing else: an id from the source, the start, the length, the type and an optional
