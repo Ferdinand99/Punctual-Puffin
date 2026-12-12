@@ -33,6 +33,7 @@ const MIGRATION_FILES: &[(&str, &str)] = &[
         "0006_import.sql",
         include_str!("../migrations/0006_import.sql"),
     ),
+    ("0007_orgs.sql", include_str!("../migrations/0007_orgs.sql")),
 ];
 
 fn migrations() -> Vec<(String, String)> {

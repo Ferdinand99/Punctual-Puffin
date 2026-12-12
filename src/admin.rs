@@ -109,7 +109,7 @@ pub fn save_org(
         return Err(SaveError::Invalid(OrgError::MaxTimerHours));
     }
     write(conn, || {
-        let before = org::org(conn)?;
+        let before = org::org(conn, org::ORG_ID)?;
         let after = Org {
             name,
             timezone: input.timezone.clone(),
@@ -222,7 +222,7 @@ fn truthy(v: &str) -> bool {
 }
 
 async fn load_org(core: &Core) -> ApiResult<Org> {
-    core.with_conn(|c| org::org(c)).await
+    core.with_conn(|c| org::org(c, org::ORG_ID)).await
 }
 
 /// The organisation, for an administrator who is a member of it; anyone

@@ -807,7 +807,7 @@ async fn count(State(core): State<Core>, user: CurrentUser) -> ApiResult<Respons
     let uid = user.id;
     let n = core
         .with_conn(move |c| {
-            let org = org::org(c)?;
+            let org = org::org(c, org::ORG_ID)?;
             Ok(pending(c, org.id, uid)?.len())
         })
         .await?;
@@ -973,7 +973,7 @@ async fn page(
     uri: Uri,
 ) -> ApiResult<impl IntoResponse> {
     let now = puffin.clock.now();
-    let org = core.with_conn(|c| org::org(c)).await?;
+    let org = core.with_conn(|c| org::org(c, org::ORG_ID)).await?;
     let tz = period::tz_of(&org);
     let asked = query_user(&uri);
     let (viewer, org2) = (user.clone(), org.clone());
@@ -1255,7 +1255,7 @@ async fn approve_one(
     body: Bytes,
 ) -> ApiResult<Response> {
     let now = puffin.clock.now();
-    let org = core.with_conn(|c| org::org(c)).await?;
+    let org = core.with_conn(|c| org::org(c, org::ORG_ID)).await?;
     let subject = checked_subject(&core, &user, &org, &body).await?;
     let (actor, org_id) = (Actor::User(user.id), org.id);
     let done = core
@@ -1275,7 +1275,7 @@ async fn revert_one(
     body: Bytes,
 ) -> ApiResult<Response> {
     let now = puffin.clock.now();
-    let org = core.with_conn(|c| org::org(c)).await?;
+    let org = core.with_conn(|c| org::org(c, org::ORG_ID)).await?;
     let subject = checked_subject(&core, &user, &org, &body).await?;
     let (actor, org2) = (Actor::User(user.id), org.clone());
     let done = core
@@ -1298,7 +1298,7 @@ async fn approve_whole_week(
     let week = form_value(&body, "week")
         .and_then(|w| IsoWeek::parse(w.trim()))
         .ok_or_else(|| ApiError::bad_request(i18n::t("review.err_week")))?;
-    let org = core.with_conn(|c| org::org(c)).await?;
+    let org = core.with_conn(|c| org::org(c, org::ORG_ID)).await?;
     let (actor, uid, org2) = (Actor::User(user.id), user.id, org.clone());
     let done = core
         .with_conn(move |c| Ok(approve_week(c, now, actor, &org2, uid, week)))

@@ -21,6 +21,14 @@ fn up_to_the_second() -> Vec<(String, String)> {
         .collect()
 }
 
+/// Every migration up to and including 0006: what 0.1.2 installs run.
+fn up_to_the_sixth() -> Vec<(String, String)> {
+    (MIGRATIONS.migrations)()
+        .into_iter()
+        .filter(|(name, _)| name.as_str() <= "0006_import.sql")
+        .collect()
+}
+
 fn nothing_after(_: &mut Connection) -> Result<(), MigrationError> {
     Ok(())
 }
@@ -38,6 +46,15 @@ static SECOND: MigrationSet = MigrationSet {
     core: migrate::CORE,
     adopt_core: None,
     migrations: up_to_the_second,
+    fk_off_marker: "-- pf:foreign_keys=off",
+    baseline: None,
+    after: nothing_after,
+};
+
+static SIXTH: MigrationSet = MigrationSet {
+    core: migrate::CORE,
+    adopt_core: None,
+    migrations: up_to_the_sixth,
     fk_off_marker: "-- pf:foreign_keys=off",
     baseline: None,
     after: nothing_after,
@@ -218,6 +235,59 @@ fn a_database_with_zone_reconciliation_upgrades_to_the_fresh_one() {
         .collect::<rusqlite::Result<_>>()
         .unwrap();
     assert_eq!(ids, vec![1, 3]);
+    // Running it again changes nothing.
+    assert!(
+        apply_migrations_with(&mut old, &MIGRATIONS)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+fn count(c: &Connection, sql: &str) -> i64 {
+    c.query_row(sql, [], |r| r.get(0)).unwrap()
+}
+
+#[test]
+fn a_database_from_0006_upgrades_to_the_fresh_one() {
+    let mut old = open();
+    apply_migrations_with(&mut old, &SIXTH).unwrap();
+    // Two members of the one organisation, made before the upgrade.
+    old.execute_batch(
+        "INSERT INTO users (username, password_hash, role) VALUES ('alice', 'x', 'admin');
+         INSERT INTO users (username, password_hash, role) VALUES ('bob', 'x', 'editor');
+         INSERT INTO members (user_id, org_id) VALUES (1, 1), (2, 1);",
+    )
+    .unwrap();
+    let applied = apply_migrations_with(&mut old, &MIGRATIONS).unwrap();
+    assert_eq!(applied, vec!["0007_orgs.sql".to_string()]);
+
+    let mut fresh = open();
+    apply_migrations_with(&mut fresh, &MIGRATIONS).unwrap();
+    assert_eq!(schema(&old), schema(&fresh));
+
+    // The upgrade changes the schema only: nobody becomes an organisation
+    // administrator and nothing moves.
+    assert_eq!(
+        count(&old, "SELECT COUNT(*) FROM members WHERE org_admin = 0"),
+        2
+    );
+    assert_eq!(
+        count(&old, "SELECT COUNT(*) FROM members WHERE org_id = 1"),
+        2
+    );
+    assert_eq!(count(&old, "SELECT COUNT(*) FROM organisations"), 1);
+    // The flag is a boolean, and the new index exists.
+    assert!(
+        old.execute("UPDATE members SET org_admin = 2 WHERE user_id = 1", [])
+            .is_err()
+    );
+    assert_eq!(
+        count(
+            &old,
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'members_org'"
+        ),
+        1
+    );
     // Running it again changes nothing.
     assert!(
         apply_migrations_with(&mut old, &MIGRATIONS)

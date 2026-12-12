@@ -381,7 +381,7 @@ async fn admin_cannot_approve_for_person() {
     .await;
     assert!(matches!(refused, Err(ReviewError::Forbidden)));
     let refused = db(&app, move |c| {
-        let org = org::org(c)?;
+        let org = org::org(c, ORG_ID)?;
         Ok(review::approve_week(
             c,
             now(),
@@ -604,7 +604,7 @@ async fn org_timezone_change_validated() {
         .post("/settings/org", &[("timezone", "America/New_York")])
         .await;
     assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
-    let tz = db(&app, |c| org::org(c)).await.timezone;
+    let tz = db(&app, |c| org::org(c, ORG_ID)).await.timezone;
     assert_eq!(tz, "America/New_York");
     let res = admin
         .post("/settings/org", &[("timezone", "Europe/Oslo")])
@@ -661,7 +661,7 @@ async fn org_settings_are_admin_only_and_checked() {
         )
         .await;
     assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
-    let o = db(&app, |c| org::org(c)).await;
+    let o = db(&app, |c| org::org(c, ORG_ID)).await;
     assert_eq!(o.name, "Lunde");
     assert_eq!(o.holiday_calendar, HolidayCalendar::None);
     assert!(!o.admin_sees_all);
@@ -673,7 +673,7 @@ async fn org_settings_are_admin_only_and_checked() {
             &[("admin_sees_all", "false"), ("admin_sees_all", "true")],
         )
         .await;
-    assert!(db(&app, |c| org::org(c)).await.admin_sees_all);
+    assert!(db(&app, |c| org::org(c, ORG_ID)).await.admin_sees_all);
     for (field, value) in [
         ("max_timer_hours", "0"),
         ("max_timer_hours", "25"),
@@ -743,7 +743,7 @@ async fn admin_sets_target_and_vacation_days() {
     // A full day later on needs the target: clearing it is refused.
     let member = db(&app, move |c| org::ensure_member(c, b)).await;
     db(&app, move |c| {
-        let org = org::org(c)?;
+        let org = org::org(c, ORG_ID)?;
         Ok(absences::insert(
             c,
             now(),
@@ -1441,7 +1441,7 @@ async fn undo_is_refused_after_the_persons_own_edit() {
         at("2026-12-11T10:00:00Z")
     );
     let refused = db(&app, move |c| {
-        let org = org::org(c)?;
+        let org = org::org(c, ORG_ID)?;
         Ok(review::revert(
             c,
             now(),
@@ -1475,7 +1475,7 @@ async fn undo_is_refused_after_the_persons_own_edit() {
     )
     .await;
     let refused = db(&app, move |c| {
-        let org = org::org(c)?;
+        let org = org::org(c, ORG_ID)?;
         Ok(review::revert(
             c,
             now(),
@@ -1542,7 +1542,10 @@ async fn the_time_zone_is_the_kits_setting() {
         vole_kit::db::settings::set(c, vole_kit::db::settings::TIMEZONE, "America/New_York")
     })
     .await;
-    assert_eq!(db(&app, |c| org::org(c)).await.timezone, "America/New_York");
+    assert_eq!(
+        db(&app, |c| org::org(c, ORG_ID)).await.timezone,
+        "America/New_York"
+    );
     let page = admin.get("/settings/org").await;
     assert!(
         page.body
@@ -1565,7 +1568,10 @@ async fn the_time_zone_is_the_kits_setting() {
         vole_kit::db::settings::set(c, vole_kit::db::settings::TIMEZONE, "Mars/Olympus")
     })
     .await;
-    assert_eq!(db(&app, |c| org::org(c)).await.timezone, "Europe/Oslo");
+    assert_eq!(
+        db(&app, |c| org::org(c, ORG_ID)).await.timezone,
+        "Europe/Oslo"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1789,7 +1795,7 @@ async fn every_model_path_marks_a_change_by_another() {
     assert_eq!(entry(&app, own).await.unwrap().status, Status::Ok);
     // An absence the administrator adds.
     let absence = db(&app, move |c| {
-        let org = org::org(c)?;
+        let org = org::org(c, ORG_ID)?;
         let member = org::ensure_member(c, b)?;
         Ok(absences::insert(
             c,
@@ -1920,7 +1926,7 @@ async fn undo_is_refused_after_the_app_changed_it() {
     assert_eq!(closed, vec![id]);
     assert!(!pending(&app, b).await[0].revertible);
     let refused = db(&app, move |c| {
-        let org = org::org(c)?;
+        let org = org::org(c, ORG_ID)?;
         Ok(review::revert(
             c,
             later,

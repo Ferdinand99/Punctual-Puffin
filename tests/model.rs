@@ -447,7 +447,7 @@ async fn member_settings_and_listing() {
 #[tokio::test]
 async fn org_defaults() {
     let app = App::new().await;
-    let o = db(&app, |c| org::org(c)).await;
+    let o = db(&app, |c| org::org(c, ORG_ID)).await;
     assert_eq!(o.id, 1);
     assert_eq!(o.timezone, "Europe/Oslo");
     assert!(o.admin_sees_all);
@@ -458,13 +458,13 @@ async fn org_defaults() {
 async fn update_org_syncs_kit_timezone() {
     let app = App::new().await;
     let (o, tz) = db(&app, |c| {
-        let mut o = org::org(c)?;
+        let mut o = org::org(c, ORG_ID)?;
         o.timezone = "Europe/Berlin".into();
         o.name = "Berlin office".into();
         o.admin_sees_all = false;
         o.max_timer_hours = 10;
         org::update_org(c, &o)?;
-        Ok((org::org(c)?, settings::get(c, settings::TIMEZONE)?))
+        Ok((org::org(c, ORG_ID)?, settings::get(c, settings::TIMEZONE)?))
     })
     .await;
     assert_eq!(tz.as_deref(), Some("Europe/Berlin"));
@@ -617,7 +617,7 @@ async fn update_org_works_inside_a_transaction_with_an_audit_row() {
     let alice = add_user(&app, "alice", "admin").await;
     db(&app, move |c| {
         let tx = c.transaction()?;
-        let mut o = org::org(&tx)?;
+        let mut o = org::org(&tx, ORG_ID)?;
         let before = json!({"timezone": o.timezone});
         o.timezone = "Europe/Berlin".into();
         org::update_org(&tx, &o)?;
@@ -632,7 +632,7 @@ async fn update_org_works_inside_a_transaction_with_an_audit_row() {
             Some(&json!({"timezone": o.timezone})),
         )?;
         tx.commit()?;
-        assert_eq!(org::org(c)?.timezone, "Europe/Berlin");
+        assert_eq!(org::org(c, ORG_ID)?.timezone, "Europe/Berlin");
         assert_eq!(for_subject(c, Subject::Org)?.len(), 1);
         assert_eq!(
             settings::get(c, settings::TIMEZONE)?.as_deref(),
@@ -649,11 +649,11 @@ async fn update_org_rolled_back_with_the_caller_leaves_nothing() {
     db(&app, |c| {
         let kit_before = settings::get(c, settings::TIMEZONE)?;
         let tx = c.transaction()?;
-        let mut o = org::org(&tx)?;
+        let mut o = org::org(&tx, ORG_ID)?;
         o.timezone = "Europe/Berlin".into();
         org::update_org(&tx, &o)?;
         tx.rollback()?;
-        assert_eq!(org::org(c)?.timezone, "Europe/Oslo");
+        assert_eq!(org::org(c, ORG_ID)?.timezone, "Europe/Oslo");
         assert_eq!(settings::get(c, settings::TIMEZONE)?, kit_before);
         Ok(())
     })
@@ -664,7 +664,7 @@ async fn update_org_rolled_back_with_the_caller_leaves_nothing() {
 async fn update_org_failures_change_nothing() {
     let app = App::new().await;
     db(&app, |c| {
-        let mut o = org::org(c)?;
+        let mut o = org::org(c, ORG_ID)?;
         let kit_before = settings::get(c, settings::TIMEZONE)?;
         // No such organisation: an error, and the kit setting is not written.
         let mut missing = o.clone();
@@ -680,7 +680,7 @@ async fn update_org_failures_change_nothing() {
         o.max_timer_hours = 99;
         o.timezone = "Europe/Berlin".into();
         assert!(org::update_org(c, &o).is_err());
-        assert_eq!(org::org(c)?.timezone, "Europe/Oslo");
+        assert_eq!(org::org(c, ORG_ID)?.timezone, "Europe/Oslo");
         assert_eq!(settings::get(c, settings::TIMEZONE)?, kit_before);
         assert!(c.is_autocommit());
         Ok(())
@@ -768,4 +768,126 @@ fn parse_ts_errors_name_the_column() {
         err,
         rusqlite::Error::FromSqlConversionFailure(4, _, _)
     ));
+}
+
+#[tokio::test]
+async fn org_reads_the_row_it_is_given() {
+    let app = App::new().await;
+    app.exec("INSERT INTO organisations (id, name) VALUES (2, 'Andre')".into())
+        .await;
+    let (first, second, missing) = db(&app, |c| {
+        Ok((org::org(c, 1)?, org::org(c, 2)?, org::get(c, 99)?))
+    })
+    .await;
+    assert_eq!(first.name, "Punctual Puffin");
+    assert_eq!(second.id, 2);
+    assert_eq!(second.name, "Andre");
+    assert!(missing.is_none());
+    assert!(
+        db(&app, |c| Ok(matches!(
+            org::org(c, 99),
+            Err(rusqlite::Error::QueryReturnedNoRows)
+        )))
+        .await
+    );
+}
+
+#[tokio::test]
+async fn all_lists_the_organisations_by_id() {
+    let app = App::new().await;
+    app.exec("INSERT INTO organisations (id, name) VALUES (3, 'Tredje')".into())
+        .await;
+    app.exec("INSERT INTO organisations (id, name) VALUES (2, 'Andre')".into())
+        .await;
+    let names: Vec<(i64, String)> = db(&app, |c| {
+        Ok(org::all(c)?.into_iter().map(|o| (o.id, o.name)).collect())
+    })
+    .await;
+    assert_eq!(
+        names,
+        vec![
+            (1, "Punctual Puffin".to_string()),
+            (2, "Andre".to_string()),
+            (3, "Tredje".to_string())
+        ]
+    );
+}
+
+#[tokio::test]
+async fn create_copies_the_settings_of_the_model() {
+    use punctual_puffin::period::HolidayCalendar;
+    let app = App::new().await;
+    let like = org::Org {
+        id: 1,
+        name: "Model".into(),
+        timezone: "Europe/Oslo".into(),
+        admin_sees_all: false,
+        max_timer_hours: 9,
+        holiday_calendar: HolidayCalendar::None,
+    };
+    let (id, o) = db(&app, move |c| {
+        let id = org::create(c, "Ny", &like)?;
+        Ok((id, org::org(c, id)?))
+    })
+    .await;
+    assert_ne!(id, 1);
+    assert_eq!(o.id, id);
+    assert_eq!(
+        (
+            o.name.as_str(),
+            o.admin_sees_all,
+            o.max_timer_hours,
+            o.holiday_calendar
+        ),
+        ("Ny", false, 9, HolidayCalendar::None)
+    );
+    // The model is untouched, and the zone is the instance's.
+    assert_eq!(app.count("SELECT COUNT(*) FROM organisations").await, 2);
+    assert_eq!(db(&app, |c| org::org(c, 1)).await.name, "Punctual Puffin");
+}
+
+#[tokio::test]
+async fn an_editor_with_org_admin_is_an_administrator_of_the_org() {
+    let app = App::new().await;
+    let alice = add_user(&app, "alice", "admin").await;
+    let bob = add_user(&app, "bob", "editor").await;
+    let carol = add_user(&app, "carol", "editor").await;
+    db(&app, move |c| {
+        for u in [alice, bob, carol] {
+            org::ensure_member(c, u)?;
+        }
+        Ok(())
+    })
+    .await;
+    let flags = || {
+        db(&app, move |c| {
+            Ok([alice, bob, carol].map(|u| org::member(c, u).unwrap().unwrap().is_admin))
+        })
+    };
+    // Nobody is flagged: only the instance admin is an administrator.
+    assert_eq!(flags().await, [true, false, false]);
+    db(&app, move |c| org::set_org_admin(c, bob, true)).await;
+    assert_eq!(flags().await, [true, true, false]);
+    let stored: i64 = db(&app, move |c| {
+        c.query_row(
+            "SELECT org_admin FROM members WHERE user_id = ?1",
+            [bob],
+            |r| r.get(0),
+        )
+    })
+    .await;
+    assert_eq!(stored, 1);
+    db(&app, move |c| org::set_org_admin(c, bob, false)).await;
+    assert_eq!(flags().await, [true, false, false]);
+}
+
+#[tokio::test]
+async fn new_members_go_to_the_default_org() {
+    let app = App::new().await;
+    app.exec("INSERT INTO organisations (id, name) VALUES (2, 'Andre')".into())
+        .await;
+    let bob = add_user(&app, "bob", "editor").await;
+    let m = db(&app, move |c| org::ensure_member(c, bob)).await;
+    assert_eq!(m.org_id, org::DEFAULT_ORG_ID);
+    assert_eq!(org::DEFAULT_ORG_ID, 1);
 }

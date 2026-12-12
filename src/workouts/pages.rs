@@ -176,7 +176,7 @@ async fn quick_page(
     jar: SignedCookieJar,
 ) -> ApiResult<impl IntoResponse> {
     access::require_write(&user)?;
-    let org = core.with_conn(|c| org::org(c)).await?;
+    let org = core.with_conn(|c| org::org(c, org::ORG_ID)).await?;
     let today = period::local_date(puffin.clock.now(), &period::tz_of(&org));
     let form = QuickForm {
         kind: "running".into(),
@@ -269,7 +269,7 @@ async fn quick_log(
 ) -> ApiResult<Response> {
     access::require_write(&user)?;
     let now = puffin.clock.now();
-    let org = core.with_conn(|c| org::org(c)).await?;
+    let org = core.with_conn(|c| org::org(c, org::ORG_ID)).await?;
     let tz = period::tz_of(&org);
     let today: civil::Date = period::local_date(now, &tz);
     let field = |key: &str| form_value(&body, key).unwrap_or_default();

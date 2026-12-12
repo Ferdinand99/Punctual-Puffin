@@ -151,7 +151,7 @@ pub async fn tick(p: &Puffin) -> Result<TickReport, ApiError> {
     report.timers_closed = p
         .core
         .with_conn(move |c| {
-            let org = org::org(c)?;
+            let org = org::org(c, org::ORG_ID)?;
             Ok(close_stale(c, now, org.id, org.max_timer_hours)?.len())
         })
         .await?;
@@ -191,7 +191,7 @@ async fn reconcile_each(p: &Puffin, now: Timestamp, ids: Vec<i64>) -> TickReport
 
 /// Reconciles zone `zone_id` at `now` with the organisation's time zone.
 pub fn reconcile_zone(conn: &Connection, zone_id: i64, now: Timestamp) -> rusqlite::Result<Report> {
-    let org = org::org(conn)?;
+    let org = org::org(conn, org::ORG_ID)?;
     let Some(zone) = super::get(conn, zone_id)? else {
         return Ok(Report::default());
     };
@@ -212,7 +212,7 @@ fn newest_event(conn: &Connection, after: i64) -> rusqlite::Result<i64> {
 /// window or an open entry; with `after`, only those of people with an
 /// event row after it.
 fn due_zones(conn: &Connection, now: Timestamp, after: Option<i64>) -> rusqlite::Result<Vec<i64>> {
-    let org = org::org(conn)?;
+    let org = org::org(conn, org::ORG_ID)?;
     let act_from = now.checked_sub(ACT_WINDOW).unwrap_or(Timestamp::MIN);
     let mut stmt = conn.prepare(
         "SELECT z.id FROM zones z
@@ -241,7 +241,10 @@ pub fn prune_due(last: Option<Date>, now: Timestamp, tz: &TimeZone) -> Option<Da
 
 async fn prune_if_due(p: &Puffin, last: Option<Date>) -> Result<Option<Date>, ApiError> {
     let now = p.clock.now();
-    let zone = p.core.with_conn(|c| Ok(org::org(c)?.timezone)).await?;
+    let zone = p
+        .core
+        .with_conn(|c| Ok(org::org(c, org::ORG_ID)?.timezone))
+        .await?;
     let Some(day) = prune_due(last, now, &period::tz_from_name(&zone)) else {
         return Ok(last);
     };

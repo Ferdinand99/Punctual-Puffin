@@ -1115,7 +1115,7 @@ async fn imported_entries_count_toward_targets_only_if_their_project_counts() {
     .await;
     import_export(&app, admin, &Export::standard()).await;
     let totals = db(&app, move |c| {
-        let o = org::org(c)?;
+        let o = org::org(c, ORG_ID)?;
         summary::load_range(
             c,
             &o,
@@ -1237,7 +1237,7 @@ async fn imported_lines_are_not_marked_as_changed_by_the_administrator() {
     export.entries().set(1, "description", "Endret i solidtime");
     assert_eq!(import_export(&app, admin, &export).await.updated.entries, 1);
     let sheet = db(&app, move |c| {
-        let o = org::org(c)?;
+        let o = org::org(c, ORG_ID)?;
         punctual_puffin::timesheet::build(
             c,
             &o,
@@ -1749,7 +1749,10 @@ fn a_database_from_before_the_import_upgrades_to_the_fresh_one() {
     )
     .unwrap();
     let applied = apply_migrations_with(&mut old, &MIGRATIONS).unwrap();
-    assert_eq!(applied, vec!["0006_import.sql".to_string()]);
+    assert_eq!(
+        applied,
+        vec!["0006_import.sql".to_string(), "0007_orgs.sql".to_string()]
+    );
     let mut fresh = open();
     apply_migrations_with(&mut fresh, &MIGRATIONS).unwrap();
     assert_eq!(schema(&old), schema(&fresh));

@@ -729,7 +729,7 @@ async fn render(
 
 /// The organisation and the local date now.
 async fn today_of(core: &Core, puffin: &Puffin) -> ApiResult<(Org, civil::Date)> {
-    let org = core.with_conn(|c| org::org(c)).await?;
+    let org = core.with_conn(|c| org::org(c, org::ORG_ID)).await?;
     let today = period::local_date(puffin.clock.now(), &period::tz_of(&org));
     Ok((org, today))
 }

@@ -621,7 +621,7 @@ fn slot_time(date: civil::Date, slot: u16) -> String {
 }
 
 async fn load_org(core: &Core) -> ApiResult<Org> {
-    core.with_conn(|c| org::org(c)).await
+    core.with_conn(|c| org::org(c, org::ORG_ID)).await
 }
 
 async fn shown_person(

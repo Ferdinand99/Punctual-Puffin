@@ -991,7 +991,7 @@ async fn page(
 ) -> ApiResult<impl IntoResponse> {
     let now = puffin.clock.now();
     let lang = i18n::current();
-    let org = core.with_conn(|c| org::org(c)).await?;
+    let org = core.with_conn(|c| org::org(c, org::ORG_ID)).await?;
     let today = period::local_date(now, &period::tz_of(&org));
     let (asked, error) = match asked(&uri, today) {
         Ok(a) => (a, String::new()),
@@ -1154,7 +1154,7 @@ async fn download(
     let format = Format::of_path(uri.path()).ok_or(ApiError::NotFound)?;
     let now = puffin.clock.now();
     let lang = i18n::current();
-    let org = core.with_conn(|c| org::org(c)).await?;
+    let org = core.with_conn(|c| org::org(c, org::ORG_ID)).await?;
     let today = period::local_date(now, &period::tz_of(&org));
     let a = asked(&uri, today).map_err(|key| {
         if key == "reports.err_person" {

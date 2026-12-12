@@ -383,7 +383,7 @@ async fn workout_project_counts_toward_target() {
         .await;
     let day = jiff::civil::date(2026, 11, 19);
     let totals = db(&app, move |c| {
-        let org = org::org(c)?;
+        let org = org::org(c, ORG_ID)?;
         punctual_puffin::summary::load_range(c, &org, uid, day, day)
     })
     .await;

@@ -612,7 +612,7 @@ fn fatal(e: EntryError) -> ApiError {
 // ---------------------------------------------------------------------------
 
 async fn load_org(core: &Core) -> ApiResult<Org> {
-    core.with_conn(|c| org::org(c)).await
+    core.with_conn(|c| org::org(c, org::ORG_ID)).await
 }
 
 /// The entry `id` and whose it is, if the user may do `want` with it; else
