@@ -16,7 +16,7 @@
 //! compares the two files text by text.
 //!
 //! The PDF is written with `pdf-writer` (a CID font with Identity-H encoding
-//! and a ToUnicode map, so text can be searched and copied); `ttf-parser`
+//! and a ToUnicode map, so text can be searched and copied); `skrifa`
 //! reads the fonts' character maps and advances, and `subsetter` cuts them
 //! down. Characters the fonts do not have (emoji, for example) are drawn as
 //! `?`.
@@ -27,8 +27,11 @@ use std::sync::OnceLock;
 
 use pdf_writer::types::{CidFontType, FontFlags, SystemInfo, UnicodeCmap};
 use pdf_writer::{Content, Filter, Finish as _, Name, Pdf, Rect, Ref, Str, TextStr};
+use skrifa::charmap::Charmap;
+use skrifa::instance::{LocationRef, Size};
+use skrifa::metrics::{GlyphMetrics, Metrics};
+use skrifa::{FontRef, GlyphId, MetadataProvider as _};
 use subsetter::GlyphRemapper;
-use ttf_parser::{Face, GlyphId};
 use vole_kit::i18n::{self, Lang};
 
 use super::{
@@ -572,7 +575,9 @@ static BOLD: &[u8] = include_bytes!("../../assets/fonts/NotoSans-Bold.ttf");
 
 struct Font {
     data: &'static [u8],
-    face: Face<'static>,
+    charmap: Charmap<'static>,
+    glyphs: GlyphMetrics<'static>,
+    metrics: Metrics,
     /// The PDF name of the font.
     base: &'static str,
 }
@@ -580,10 +585,15 @@ struct Font {
 fn fonts() -> &'static [Font; 2] {
     static FONTS: OnceLock<[Font; 2]> = OnceLock::new();
     FONTS.get_or_init(|| {
-        let load = |data: &'static [u8], base| Font {
-            data,
-            face: Face::parse(data, 0).expect("the embedded Noto Sans fonts parse"),
-            base,
+        let load = |data: &'static [u8], base| {
+            let font = FontRef::new(data).expect("the embedded Noto Sans fonts parse");
+            Font {
+                data,
+                charmap: font.charmap(),
+                glyphs: font.glyph_metrics(Size::unscaled(), LocationRef::default()),
+                metrics: font.metrics(Size::unscaled(), LocationRef::default()),
+                base,
+            }
         };
         [
             load(REGULAR, "NotoSans-Regular"),
@@ -593,18 +603,23 @@ fn fonts() -> &'static [Font; 2] {
 }
 
 /// The glyph of `c`, or of `?` when the font does not have it; and the
-/// character the glyph stands for.
-fn glyph(font: &Font, c: char) -> (GlyphId, char) {
-    match font.face.glyph_index(c) {
-        Some(g) => (g, c),
-        None => (font.face.glyph_index('?').unwrap_or(GlyphId(0)), '?'),
+/// character the glyph stands for. The fonts have fewer than 65 536 glyphs.
+fn glyph(font: &Font, c: char) -> (u16, char) {
+    let id = |g: GlyphId| u16::try_from(g.to_u32()).unwrap_or(0);
+    match font.charmap.map(c) {
+        Some(g) => (id(g), c),
+        None => (font.charmap.map('?').map_or(0, id), '?'),
     }
 }
 
 /// The advance of a glyph in thousandths of the font size.
-fn advance(font: &Font, g: GlyphId) -> f32 {
-    let units = f32::from(font.face.units_per_em());
-    f32::from(font.face.glyph_hor_advance(g).unwrap_or(0)) * 1000.0 / units
+fn advance(font: &Font, g: u16) -> f32 {
+    let units = f32::from(font.metrics.units_per_em);
+    font.glyphs
+        .advance_width(GlyphId::new(u32::from(g)))
+        .unwrap_or(0.0)
+        * 1000.0
+        / units
 }
 
 /// The width of `text` in points.
@@ -633,7 +648,7 @@ impl Glyphs {
         let mut out = Vec::with_capacity(text.len() * 2);
         for c in text.chars() {
             let (g, shown) = glyph(f, c);
-            let id = self.remap[font].remap(g.0);
+            let id = self.remap[font].remap(g);
             self.unicode[font].entry(id).or_insert(shown);
             out.extend_from_slice(&id.to_be_bytes());
         }
@@ -840,10 +855,10 @@ fn write_font(
         "PUFFRG"
     };
     let name = format!("{tag}+{}", font.base);
-    let scale = 1000.0 / f32::from(font.face.units_per_em());
+    let scale = 1000.0 / f32::from(font.metrics.units_per_em);
     let widths: Vec<f32> = remap
         .remapped_gids()
-        .map(|old| advance(font, GlyphId(old)))
+        .map(|old| advance(font, old))
         .collect();
 
     pdf.type0_font(type0)
@@ -861,19 +876,21 @@ fn write_font(
         .widths()
         .consecutive(0, widths);
 
-    let b = font.face.global_bounding_box();
-    let s = |v: i16| f32::from(v) * scale;
+    let m = &font.metrics;
+    let s = |v: f32| v * scale;
+    let bbox = m
+        .bounds
+        .map_or(Rect::new(0.0, s(m.descent), 1000.0, s(m.ascent)), |b| {
+            Rect::new(s(b.x_min), s(b.y_min), s(b.x_max), s(b.y_max))
+        });
     pdf.font_descriptor(descriptor)
         .name(Name(name.as_bytes()))
         .flags(FontFlags::NON_SYMBOLIC)
-        .bbox(Rect::new(s(b.x_min), s(b.y_min), s(b.x_max), s(b.y_max)))
+        .bbox(bbox)
         .italic_angle(0.0)
-        .ascent(s(font.face.ascender()))
-        .descent(s(font.face.descender()))
-        .cap_height(s(font
-            .face
-            .capital_height()
-            .unwrap_or(font.face.ascender())))
+        .ascent(s(m.ascent))
+        .descent(s(m.descent))
+        .cap_height(s(m.cap_height.unwrap_or(m.ascent)))
         .stem_v(if font.base.ends_with("Bold") {
             140.0
         } else {
