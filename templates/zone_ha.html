@@ -26,17 +26,14 @@
   </div>
 </form>
 
-{%- if !snippet.is_empty() %}
+{%- if let Some(rc) = recipe %}
 <section aria-labelledby="recipe-title">
   <h2 class="section-title" id="recipe-title">{{ tr("zones.recipe") }}</h2>
   {%- if guessed_url %}
   {{ m::callout("warning", tr("zones.guessed_url")) }}
   {%- endif %}
   {{ m::callout("info", tr("zones.privacy")) }}
-  <div class="card">
-    <pre class="code" id="recipe"><code>{{ snippet }}</code></pre>
-    <button type="button" class="btn btn-secondary btn-sm" data-copy="#recipe">{{ m::icon("copy") }}<span>{{ tr("common.copy") }}</span></button>
-  </div>
+  {% include "partials/recipe.html" %}
   <p class="help">{{ tr("zones.recipe_help") }}</p>
 </section>
 {%- endif %}

@@ -11,7 +11,8 @@
 //! for one) is ignored and never stored. Answers: `200 {"status":
 //! "recorded"}` or `{"status": "duplicate"}`; `401 unauthorized`; `404
 //! unknown_zone` (also for another person's zone, and a zone that is
-//! switched off); `400 bad_request`; `415 unsupported_media_type` (not
+//! switched off); `403 read_only` (the key's person is a viewer);
+//! `400 bad_request`; `415 unsupported_media_type` (not
 //! `Content-Type: application/json`); `409 conflict` (an event id sent before
 //! with another kind or time); `422 too_old` / `in_future`; `429` with
 //! `Retry-After`. A recorded event wakes the zone ticker, which makes or
@@ -57,7 +58,7 @@ struct Report {
 
 /// Whether the request says its body is JSON (`application/json`, with or
 /// without parameters such as a charset).
-fn is_json(headers: &HeaderMap) -> bool {
+pub(super) fn is_json(headers: &HeaderMap) -> bool {
     headers
         .get(axum::http::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -65,8 +66,17 @@ fn is_json(headers: &HeaderMap) -> bool {
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"))
 }
 
-fn error(status: StatusCode, code: &'static str, message: &str) -> Response {
+pub(super) fn error(status: StatusCode, code: &'static str, message: &str) -> Response {
     V1Error::new(status, code, message).into_response()
+}
+
+/// `403 read_only`: the key's person is a viewer.
+pub(super) fn read_only() -> Response {
+    error(
+        StatusCode::FORBIDDEN,
+        "read_only",
+        "This key belongs to a viewer, who may not change time.",
+    )
 }
 
 fn bad_request(message: &str) -> Response {
@@ -90,7 +100,14 @@ pub async fn receive(
     let found = if keys::is_well_formed(&key) {
         match p
             .core
-            .with_conn(move |c| keys::authenticate(c, now, &key, HookKind::Zone))
+            .with_conn(move |c| {
+                Ok(match keys::authenticate(c, now, &key, HookKind::Zone)? {
+                    Some((key_id, user_id)) => {
+                        Some((key_id, user_id, keys::can_write(c, user_id)?))
+                    }
+                    None => None,
+                })
+            })
             .await
         {
             Ok(found) => found,
@@ -99,7 +116,7 @@ pub async fn receive(
     } else {
         None
     };
-    let Some((key_id, user_id)) = found else {
+    let Some((key_id, user_id, writer)) = found else {
         if let Some(ip) = session::client_ip(&headers, peer, session::trust_proxy())
             && let Err(wait) = p.hook_fail_budgets.take(&ip, FAIL_RATE, Instant::now())
         {
@@ -113,6 +130,9 @@ pub async fn receive(
     };
     if let Err(wait) = p.hook_budgets.take(&key_id, KEY_RATE, Instant::now()) {
         return too_many_requests(wait);
+    }
+    if !writer {
+        return read_only();
     }
 
     if !is_json(&headers) {

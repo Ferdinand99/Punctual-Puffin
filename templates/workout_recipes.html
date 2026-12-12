@@ -1,0 +1,48 @@
+{% extends "kit/settings_layout.html" %}
+{% import "kit/macros.html" as m %}
+{% import "partials/pf.html" as pf %}
+
+{% block settings_content %}
+<link rel="stylesheet" href="/static/puffin.css">
+{{ pf::head("pulse", tr("workouts.recipes_title"), tr("workouts.recipes_sub")) }}
+
+{%- if project_name.is_empty() %}
+{{ m::callout("warning", tr("workouts.recipe_no_project")) }}
+{%- endif %}
+
+<ol>
+  <li>{% if project_name.is_empty() %}{{ tr("workouts.step_project") }}{% else %}{{ tr1("workouts.step_project_set", "project", project_name) }}{% endif %} <a href="/settings/me">{{ tr("me.title") }}</a></li>
+  <li>{{ tr1("workouts.step_key", "secret", secret) }} <a href="/settings/keys">{{ tr("keys.title") }}</a></li>
+  <li>{{ tr("workouts.step_sensor") }}</li>
+  <li>{{ tr("workouts.step_paste") }}</li>
+</ol>
+
+<form class="form form-narrow" method="get" action="/settings/me/workouts">
+  <div class="card">
+    {{ m::field_text("sensor", tr("workouts.sensor"), sensor, "text", "sensor.alice_garmin_last_activities", tr("workouts.sensor_help"), true, "off", sensor_error) }}
+    <input type="hidden" name="with_name" value="0">
+    <label class="check">
+      <input type="checkbox" name="with_name" value="1"{% if with_name %} checked{% endif %}>
+      <span class="check-text">
+        <span class="check-label">{{ tr("workouts.with_name") }}</span>
+        <span class="help">{{ tr("workouts.with_name_help") }}</span>
+      </span>
+    </label>
+  </div>
+  <div class="form-actions">
+    {{ m::button(tr("zones.make_recipe"), "primary", "code") }}
+  </div>
+</form>
+
+{%- if let Some(rc) = recipe %}
+<section aria-labelledby="recipe-title">
+  <h2 class="section-title" id="recipe-title">{{ tr("workouts.recipe") }}</h2>
+  {%- if guessed_url %}
+  {{ m::callout("warning", tr("zones.guessed_url")) }}
+  {%- endif %}
+  {{ m::callout("info", tr("workouts.privacy")) }}
+  {% include "partials/recipe.html" %}
+  <p class="help">{{ tr("workouts.recipe_help") }}</p>
+</section>
+{%- endif %}
+{% endblock %}
