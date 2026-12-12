@@ -1,9 +1,5 @@
 # Import from solidtime
 
-> **Not on `main` yet.** The import is in pull request
-> [#24](https://github.com/Ferdinand99/Punctual-Puffin/pull/24) and lands before the first release. This guide
-> describes it as it will ship.
-
 Puffin can take over your time from [solidtime](https://www.solidtime.io/): clients, projects, tasks, tags and time
 entries. The import can be repeated: the same export imported twice changes nothing, and a newer export adds what is
 new and updates what changed in solidtime. So you can keep using solidtime for a while and import again before you
@@ -76,10 +72,20 @@ Skipped entries are counted in the report, each kind on its own line:
 
 ## Limits
 
-An export of a household or a small team is far below them: at most 50 MB uploaded and unpacked per file, at most
-100 000 rows per CSV file. Large imports are written in short steps, so timers, zones and webhooks keep working while
-an import runs. If an import fails part-way, the entries it wrote are kept; importing the same file again completes
-it.
+An export of a household or a small team is far below them:
+
+- the upload: at most 50 MB, and at most 50 MB unpacked (per file and in all);
+- at most 100 000 rows per CSV file, and at most 64 columns per row;
+- at most 64 tags on one time entry.
+
+An export over a limit is refused with a message that names the file (and the line), and nothing is imported.
+
+Large imports are written in short steps, so timers, zones and webhooks keep working while an import runs.
+
+## If an import fails
+
+After a failed import, upload the same file again: it completes the import without making anything twice. Entries
+the failed run had written already are recognised by their solidtime id and left as they are.
 
 The import keeps a link between each solidtime member and the Puffin person (deleted with the person's data, see
 [Privacy](privacy.md)), and a record of each run with the file's SHA-256 checksum.

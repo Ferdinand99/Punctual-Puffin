@@ -15,7 +15,7 @@
 </p>
 
 > **Pre-release, not ready for general use.** Punctual Puffin is being built in the open and there is no release yet:
-> no published image and no version to install. Almost all of the first version is on `main`, and you can build it
+> no published image and no version to install. All of the first version is on `main`, and you can build it
 > from source and run it (see [Get started](#get-started)). Images for amd64 and arm64 come with the first release
 > (0.1.0). Progress and the full pitch are on the [website](https://hedgerow.tools/Punctual-Puffin/).
 
@@ -73,14 +73,14 @@ The screenshots show made-up data.
   listed until you approve it. Puffin never guesses in silence.
 - **Privacy built in.** A privacy page per person that says what is stored and for how long, deleting a person's data,
   and a nightly clean-up of old raw events. See [Privacy](#privacy).
+- **Import from solidtime.** An administrator uploads solidtime's export, links its members to people, sees what the
+  import will do, and imports clients, projects, tasks, tags and entries. It can be repeated without creating
+  duplicates, and changes made in Puffin are never overwritten. See [docs/import-solidtime.md](docs/import-solidtime.md).
 - **English and Norwegian Bokmål** in the interface, in the Hedgerow sidebar layout.
 
-### Coming before the first release
+### Coming with the first release
 
-- **Import from solidtime**, repeatable without creating duplicates. It is in review
-  ([#24](https://github.com/Ferdinand99/Punctual-Puffin/pull/24)); the guide is in
-  [docs/import-solidtime.md](docs/import-solidtime.md).
-- The first release (0.1.0) with published Docker images.
+- The first release (0.1.0) with published Docker images for amd64 and arm64.
 
 ### How location tracking works
 
