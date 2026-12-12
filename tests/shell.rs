@@ -27,9 +27,10 @@ fn side_link<'a>(nav: &'a str, href: &str) -> Option<&'a str> {
 }
 
 /// Everybody's entries, in order.
-const EVERYONE: [&str; 8] = [
+const EVERYONE: [&str; 9] = [
     "/",
     "/entries",
+    "/calendar",
     "/absences",
     "/timesheet",
     "/review",
@@ -140,6 +141,7 @@ async fn the_menu_speaks_norwegian() {
     for label in [
         "I dag",
         "Oppføringer",
+        "Kalender",
         "Fravær",
         "Timeliste",
         "Må sjekkes",
