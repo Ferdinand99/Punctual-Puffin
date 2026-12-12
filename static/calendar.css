@@ -148,9 +148,12 @@
   z-index: 1;
   inset-block-start: calc((var(--start) - var(--base)) * var(--slot-h));
   inset-inline-start: calc(var(--lane) / var(--lanes) * 100% + 2px);
+  /* One line per part (name, times, description), each a full row; a block
+     too short for two lines puts the name and the times side by side. */
   display: flex;
-  flex-direction: column;
-  gap: 1px;
+  flex-flow: row wrap;
+  align-content: flex-start;
+  gap: 1px var(--sp-1);
   box-sizing: border-box;
   width: calc(100% / var(--lanes) - 4px);
   height: calc((var(--end) - var(--start)) * var(--slot-h) - 1px);
@@ -164,6 +167,10 @@
   font-size: 0.75rem;
   line-height: 1.25;
   text-decoration: none;
+  container-type: size;
+}
+.cal-block > * {
+  flex: 1 0 100%;
 }
 .cal-block-none {
   --pf-dot: var(--pal-gray);
@@ -199,6 +206,39 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+/* 30 minutes or less: the name and the times share one line, so the name is
+   never clipped. The name takes what it needs up to 70 % (then it ends in an
+   ellipsis), the times the rest (cut with an ellipsis in a narrow column). */
+@container (max-height: 2.25rem) {
+  .cal-block-title {
+    display: block;
+    flex: 0 1 auto;
+    max-width: 70%;
+    align-self: baseline;
+  }
+  .cal-block-times {
+    align-self: baseline;
+    flex: 1 1 0;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .cal-block-desc {
+    display: none;
+  }
+}
+/* 15 minutes: only the name, a little smaller, on the whole height. */
+@container (max-height: 1.125rem) {
+  .cal-block-title {
+    max-width: 100%;
+    margin-block-start: -2px;
+    font-size: 0.6875rem;
+    line-height: 1.2;
+  }
+  .cal-block-times {
+    display: none;
+  }
 }
 .cal-block.is-review {
   box-shadow: inset 0 0 0 1px var(--accent);
