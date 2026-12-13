@@ -1757,6 +1757,18 @@ async fn every_route_answers_every_role_as_the_matrix_says() {
         bad.join("\n")
     );
     assert!(cells > 1300, "only {cells} cells ran");
+    // No cell, not even one that answered 200 or 303, left a reference from
+    // one organisation to another.
+    let crossing = app
+        .puffin
+        .core
+        .with_conn(|c: &mut Connection| org_split::mismatches(c))
+        .await
+        .unwrap();
+    assert!(
+        crossing.is_empty(),
+        "the matrix left references across organisations: {crossing:?}"
+    );
 }
 
 /// The message a page shows above its form, for the failure report.

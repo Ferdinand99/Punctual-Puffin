@@ -16,13 +16,17 @@ mod common;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use axum::http::StatusCode;
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
 use common::{App, PASSWORD, Web};
 use jiff::Timestamp;
+use punctual_puffin::audit::Actor;
 use punctual_puffin::clock::ManualClock;
 use punctual_puffin::db::MIGRATIONS;
+use punctual_puffin::hooks::keys::{self as pkeys, HookKind};
 use punctual_puffin::org_split;
 use punctual_puffin::product::DB_FILE;
+use punctual_puffin::zones::ticker;
 use rusqlite::Connection;
 use rusqlite::types::ValueRef;
 use vole_kit::db::migrate::{self, MigrationError, MigrationSet, apply_migrations_with};
@@ -660,5 +664,180 @@ async fn bob_can_be_moved_out_of_an_upgraded_instance_without_touching_alice() {
         )
         .await,
         ["2"]
+    );
+}
+
+async fn hook_key(app: &App, user: i64, kind: HookKind) -> String {
+    app.puffin
+        .core
+        .with_conn(move |c: &mut Connection| {
+            Ok(pkeys::create(c, now(), Actor::User(user), user, kind, "Home Assistant")?.key)
+        })
+        .await
+        .unwrap()
+}
+
+async fn zone_event(app: &App, key: &str, kind: &str, at: &str) -> (StatusCode, String) {
+    let body =
+        serde_json::json!({"zone": "pz_aaaaaaaaaaaaaaa2", "event": kind, "at": at}).to_string();
+    let res = app
+        .send(
+            Request::post("/api/hooks/ha")
+                .header(header::AUTHORIZATION, format!("Bearer {key}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await;
+    (res.status, res.body)
+}
+
+async fn split_bob_http(alice: &mut Web<'_>) -> (StatusCode, String) {
+    let url = format!("/settings/org/people/{BOB}/split");
+    let page = alice.get(&url).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    let digest = page
+        .body
+        .split("name=\"digest\" value=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("form")
+        .to_string();
+    let res = alice
+        .post(
+            &url,
+            &[
+                ("name", "Bobs organisation"),
+                ("password", PASSWORD),
+                ("digest", &digest),
+            ],
+        )
+        .await;
+    (res.status, res.body)
+}
+
+/// Zone events and a Garmin workout around the split, on the realistic 0.1.2
+/// fixture: real keys, a stay that the ticker has not turned into an entry yet.
+#[tokio::test]
+async fn zone_and_garmin_work_right_after_the_split_on_an_upgraded_instance() {
+    let (dir, _, _) = old_instance();
+    let clock = Arc::new(ManualClock::new(now()));
+    let app = App::on_dir(dir, clock.clone()).await;
+    let zone_key = hook_key(&app, BOB, HookKind::Zone).await;
+    let workout_key = hook_key(&app, BOB, HookKind::Workout).await;
+    let mut alice = signed_in(&app, "alice").await;
+
+    // Bob walks into his zone a moment before the split; the ticker has not
+    // run yet.
+    clock.set("2026-12-20T12:00:30Z".parse().unwrap());
+    let (st, body) = zone_event(&app, &zone_key, "enter", "2026-12-20T12:00:00Z").await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    // The split is allowed: the stay has no entry yet, so it becomes one in
+    // the new organisation once the ticker has run.
+    let (st, body) = split_bob_http(&mut alice).await;
+    assert_eq!(st, StatusCode::SEE_OTHER, "{body}");
+    let first_before = q(&app, "SELECT COUNT(*) FROM time_entries WHERE org_id = 1").await;
+    let praksis2 = q(
+        &app,
+        "SELECT id FROM projects WHERE name = 'Praksis' AND org_id = 2",
+    )
+    .await;
+    assert_eq!(praksis2.len(), 1);
+
+    // The ticker runs after the split: the stay becomes an entry in org 2.
+    clock.set("2026-12-20T12:45:00Z".parse().unwrap());
+    ticker::tick(&app.puffin).await.unwrap();
+    // A new stay after the split.
+    clock.set("2026-12-20T13:00:30Z".parse().unwrap());
+    let (st, body) = zone_event(&app, &zone_key, "enter", "2026-12-20T13:00:00Z").await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    clock.set("2026-12-20T13:05:00Z".parse().unwrap());
+    ticker::tick(&app.puffin).await.unwrap();
+    clock.set("2026-12-20T14:00:30Z".parse().unwrap());
+    let (st, body) = zone_event(&app, &zone_key, "leave", "2026-12-20T14:00:00Z").await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    clock.set("2026-12-20T14:10:00Z".parse().unwrap());
+    ticker::tick(&app.puffin).await.unwrap();
+
+    let zone_rows = q(
+        &app,
+        "SELECT t.org_id || '|' || p.name || '|' || p.org_id || '|' || t.start_at || '|' || IFNULL(t.end_at,'open')
+           FROM time_entries t JOIN projects p ON p.id = t.project_id
+          WHERE t.user_id = 2 AND t.source = 'zone' AND t.start_at >= '2026-12-20'",
+    )
+    .await;
+    assert!(!zone_rows.is_empty(), "no zone entry was made");
+    for r in &zone_rows {
+        assert!(
+            r.starts_with("2|Praksis|2|"),
+            "zone entry not in org 2 on the copy: {r}"
+        );
+    }
+    let tag_rows = q(
+        &app,
+        "SELECT g.name || '|' || g.org_id FROM entry_tags et JOIN tags g ON g.id = et.tag_id
+           JOIN time_entries t ON t.id = et.entry_id
+          WHERE t.user_id = 2 AND t.source = 'zone' AND t.start_at >= '2026-12-20'",
+    )
+    .await;
+    for r in &tag_rows {
+        assert!(r.ends_with("|2"), "tag of another org: {r}");
+    }
+
+    // A Garmin workout after the split.
+    clock.set("2026-12-20T16:00:00Z".parse().unwrap());
+    let body = serde_json::json!({
+        "source": "garmin",
+        "workouts": [{"external_id": "1000000077", "start": "2026-12-20T15:00:00+00:00",
+                      "duration_s": 1800, "type": "running", "name": "Testlop"}]
+    })
+    .to_string();
+    let res = app
+        .send(
+            Request::post("/api/hooks/workout")
+                .header(header::AUTHORIZATION, format!("Bearer {workout_key}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    assert_eq!(
+        q(
+            &app,
+            "SELECT t.org_id || '|' || p.name || '|' || p.org_id FROM time_entries t JOIN projects p ON p.id = t.project_id
+              WHERE t.source = 'workout' AND t.start_at = '2026-12-20T15:00:00Z'"
+        )
+        .await,
+        ["2|Praksis|2"]
+    );
+    // Nothing new in org 1 after the split; alice's timer still runs.
+    assert_eq!(
+        q(&app, "SELECT COUNT(*) FROM time_entries WHERE org_id = 1").await,
+        first_before
+    );
+    assert_eq!(
+        q(
+            &app,
+            "SELECT COUNT(*) FROM time_entries WHERE user_id = 1 AND end_at IS NULL"
+        )
+        .await,
+        ["1"]
+    );
+    let bad = app
+        .puffin
+        .core
+        .with_conn(|c: &mut Connection| org_split::mismatches(c))
+        .await
+        .unwrap();
+    assert!(bad.is_empty(), "{bad:?}");
+    // Bob's week in his own organisation, alice switched: same hours.
+    let mut bob = signed_in(&app, "bob").await;
+    assert_eq!(bob.get("/entries").await.status, StatusCode::OK);
+    assert_eq!(bob.get("/review").await.status, StatusCode::OK);
+    assert_eq!(bob.get("/settings/import").await.status, StatusCode::OK);
+    assert_eq!(
+        bob.get("/settings/import/run/1").await.status,
+        StatusCode::NOT_FOUND
     );
 }
