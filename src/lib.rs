@@ -157,6 +157,7 @@ pub fn router(puffin: Puffin) -> Router {
         .merge(timesheet::pages::router())
         .merge(reports::router())
         .merge(admin::router())
+        .merge(org_split::router())
         .merge(privacy::router())
         .merge(scope::router())
         .merge(zones::pages::router())

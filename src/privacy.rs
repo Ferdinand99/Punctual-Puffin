@@ -715,7 +715,7 @@ fn form_value(body: &[u8], key: &str) -> String {
 /// user with the kit's own confirmation counter, so a taken-over session
 /// cannot be used to guess the password. The attempt is counted before the
 /// slow check. `Err` holds the message for the form.
-async fn confirm_password(
+pub(crate) async fn confirm_password(
     core: &Core,
     user: &CurrentUser,
     password: String,

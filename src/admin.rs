@@ -424,6 +424,9 @@ struct PersonPage {
     can_edit: bool,
     /// May open the privacy page of a person: the instance administrator.
     can_delete_data: bool,
+    /// May open the page that moves the person to an organisation of their
+    /// own: the instance administrator.
+    can_split: bool,
 }
 
 /// The name of person `id` when they are a member of organisation `org_id`;
@@ -463,6 +466,7 @@ async fn render_person(
             year: today.year(),
             can_edit: user.can_edit(),
             can_delete_data: user.is_admin(),
+            can_split: user.is_admin(),
         }),
     ))
 }

@@ -32,15 +32,31 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::path::{Path as FsPath, PathBuf};
 
+use askama::Template;
+use axum::body::Bytes;
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Redirect, Response};
+use axum::routing::get as on_get;
+use axum::{Extension, Router};
+use axum_extra::extract::cookie::SignedCookieJar;
 use jiff::Timestamp;
 use rusqlite::types::Value;
-use rusqlite::{Connection, params, params_from_iter};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde_json::json;
+use vole_kit::auth::CurrentUser;
+use vole_kit::http::{ApiError, ApiResult, HtmlTemplate};
+use vole_kit::i18n::{self, Tr as _};
+use vole_kit::page::{PageCtx, flash};
+use vole_kit::state::Core;
 
+use crate::Puffin;
 use crate::audit::{Actor, Subject, record_at};
 use crate::db::write;
 use crate::org::{self, DEFAULT_ORG_ID};
+use crate::scope::OrgScope;
 
 /// The longest name of an organisation, in characters (as the organisation
 /// page has it).
@@ -428,20 +444,44 @@ fn compute(conn: &Connection, user_id: i64) -> rusqlite::Result<Option<SplitPlan
     }))
 }
 
+/// A read transaction that is always ended: rolled back when it is dropped,
+/// also while unwinding from a panic (as `db::write` undoes a write), so that
+/// the connection never stays inside it.
+struct ReadTx<'a>(&'a Connection);
+
+impl<'a> ReadTx<'a> {
+    fn begin(conn: &'a Connection) -> rusqlite::Result<Self> {
+        conn.execute_batch("BEGIN DEFERRED")?;
+        Ok(ReadTx(conn))
+    }
+}
+
+impl Drop for ReadTx<'_> {
+    fn drop(&mut self) {
+        // Best effort: a drop has nobody to report to, and the answer the
+        // caller needs came first.
+        if !self.0.is_autocommit() {
+            let _ = self.0.execute_batch("ROLLBACK");
+        }
+    }
+}
+
+/// Runs `f` in one read transaction (inside a caller's transaction it already
+/// is one), so that everything `f` reads is of the same moment even while
+/// others write. The transaction ends when `f` does, whichever way.
+fn in_read_tx<T>(conn: &Connection, f: impl FnOnce() -> T) -> rusqlite::Result<T> {
+    if !conn.is_autocommit() {
+        return Ok(f());
+    }
+    let _tx = ReadTx::begin(conn)?;
+    Ok(f())
+}
+
 /// What moving `user_id` to an organisation of their own would do: what
 /// moves, what is copied, what stays, and what stands in the way. Writes
 /// nothing. `None` when there is no such person.
 pub fn plan(conn: &Connection, user_id: i64) -> rusqlite::Result<Option<SplitPlan>> {
-    // One read transaction, so that the lists and the counts are of the same
-    // moment even while others write (inside a caller's transaction it
-    // already is).
-    if !conn.is_autocommit() {
-        return compute(conn, user_id);
-    }
-    conn.execute_batch("BEGIN DEFERRED")?;
-    let result = compute(conn, user_id);
-    conn.execute_batch("ROLLBACK")?;
-    result
+    in_read_tx(conn, || compute(conn, user_id))?
 }
 
 // ---------------------------------------------------------------------------
@@ -539,17 +579,92 @@ fn rows_by(conn: &Connection, sql: &str) -> rusqlite::Result<Vec<Row>> {
 fn hours(conn: &Connection) -> rusqlite::Result<(Vec<Row>, Vec<Row>)> {
     let entries = rows_by(
         conn,
-        "SELECT id, user_id, project_id, task_id, description, start_at, end_at, status,
-                review_reason, locked, source, external_source, external_id, zone_id,
-                zone_start_at, taken_over_by, billable, billable_rate_cents, created_by,
-                updated_by, created_at, updated_at
-           FROM time_entries ORDER BY id",
+        &format!(
+            "SELECT {} FROM time_entries ORDER BY id",
+            ENTRY_COLUMNS.join(", ")
+        ),
     )?;
     let breaks = rows_by(
         conn,
-        "SELECT id, entry_id, start_at, end_at, minutes FROM breaks ORDER BY id",
+        &format!(
+            "SELECT {} FROM breaks ORDER BY id",
+            BREAK_COLUMNS.join(", ")
+        ),
     )?;
     Ok((entries, breaks))
+}
+
+/// The columns of [`hours`]' entries, in order (the messages about a changed
+/// entry name them).
+const ENTRY_COLUMNS: &[&str] = &[
+    "id",
+    "user_id",
+    "project_id",
+    "task_id",
+    "description",
+    "start_at",
+    "end_at",
+    "status",
+    "review_reason",
+    "locked",
+    "source",
+    "external_source",
+    "external_id",
+    "zone_id",
+    "zone_start_at",
+    "taken_over_by",
+    "billable",
+    "billable_rate_cents",
+    "created_by",
+    "updated_by",
+    "created_at",
+    "updated_at",
+];
+
+/// The columns of [`hours`]' breaks, in order.
+const BREAK_COLUMNS: &[&str] = &["id", "entry_id", "start_at", "end_at", "minutes"];
+
+/// What differs between `want` and `got`, one line per row that differs:
+/// "<kind> <id>: differs in <column>, <column>". It names the row by its id
+/// and the columns that differ, never what they hold (that is the person's
+/// text). At most [`MAX_PER_CHECK`] lines, then one that says there are more.
+fn changed_rows(kind: &str, names: &[&str], want: &[Row], got: &[Row]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for (w, g) in want.iter().zip(got).filter(|(w, g)| w != g) {
+        if lines.len() == MAX_PER_CHECK {
+            lines.push("and more of the same kind".to_string());
+            break;
+        }
+        let id = match &w[0] {
+            Value::Integer(id) => id.to_string(),
+            _ => "?".to_string(),
+        };
+        let columns: Vec<&str> = names
+            .iter()
+            .zip(w.iter().zip(g))
+            .filter(|(_, (a, b))| a != b)
+            .map(|(name, _)| *name)
+            .collect();
+        lines.push(format!("{kind} {id}: differs in {}", columns.join(", ")));
+    }
+    lines
+}
+
+/// The entries and breaks that are not as they must be after the split (see
+/// [`hours_after`]), as short lines (see [`changed_rows`]).
+fn changed_hours(entries: (&[Row], &[Row]), breaks: (&[Row], &[Row])) -> Vec<String> {
+    let mut problems = Vec::new();
+    if entries.0.len() == entries.1.len() {
+        problems.extend(changed_rows("entry", ENTRY_COLUMNS, entries.0, entries.1));
+    } else {
+        problems.push("the number of entries changed".to_string());
+    }
+    if breaks.0.len() == breaks.1.len() {
+        problems.extend(changed_rows("break", BREAK_COLUMNS, breaks.0, breaks.1));
+    } else {
+        problems.push("the number of breaks changed".to_string());
+    }
+    problems
 }
 
 /// `hours` as they must be after the split: the same, except that the
@@ -586,10 +701,7 @@ pub fn apply(
     user_id: i64,
     name: &str,
 ) -> Result<SplitReport, SplitError> {
-    let name = name.trim();
-    if name.is_empty() || name.chars().count() > MAX_NAME_CHARS {
-        return Err(SplitError::Name);
-    }
+    let name = clean_name(name).ok_or(SplitError::Name)?;
     write(conn, || -> Result<SplitReport, SplitError> {
         if home_org(conn, user_id)?.is_none() {
             return Err(SplitError::NotFound);
@@ -786,18 +898,10 @@ pub fn apply(
         let mut problems = mismatches(conn)?;
         let (entries_after, breaks_after) = hours(conn)?;
         let expected = hours_after(hours_before.0, u, &projects, &tasks);
-        if entries_after.len() != expected.len() {
-            problems.push("the number of entries changed".to_string());
-        }
-        for (want, got) in expected.iter().zip(&entries_after).filter(|(w, g)| w != g) {
-            problems.push(format!(
-                "entry {:?} changed: {want:?} became {got:?}",
-                want[0]
-            ));
-        }
-        if breaks_after != hours_before.1 {
-            problems.push("a break changed".to_string());
-        }
+        problems.extend(changed_hours(
+            (&expected, &entries_after),
+            (&hours_before.1, &breaks_after),
+        ));
         if !problems.is_empty() {
             return Err(SplitError::Integrity(problems));
         }
@@ -927,8 +1031,10 @@ fn move_import_links(
 // The check
 // ---------------------------------------------------------------------------
 
-/// The most messages one check gives.
-const MAX_PER_CHECK: usize = 50;
+/// The most messages one check gives (one more line says there are more).
+/// The messages name rows by their ids and columns; none holds a person's
+/// text.
+pub const MAX_PER_CHECK: usize = 50;
 
 /// SQL for the organisation of the person whose id `user` (an expression)
 /// is: the member row's, or the first organisation for a person without a
@@ -1176,7 +1282,7 @@ pub fn mismatches(conn: &Connection) -> rusqlite::Result<Vec<String>> {
             .into(),
     );
     checks.push(format!(
-        "SELECT 'import_map ' || im.org_id || '/member/' || im.external_id
+        "SELECT 'import_map ' || im.org_id || '/member'
                 || ': person ' || im.local_id || ' is in org ' || {person}
            FROM import_map im
           WHERE im.kind = 'member' AND im.org_id <> {person}",
@@ -1186,7 +1292,7 @@ pub fn mismatches(conn: &Connection) -> rusqlite::Result<Vec<String>> {
     checks.push(import_map_check("client", "clients", "o.org_id"));
     checks.push(import_map_check("tag", "tags", "o.org_id"));
     checks.push(
-        "SELECT 'import_map ' || im.org_id || '/task/' || im.external_id || ': task ' || t.id
+        "SELECT 'import_map ' || im.org_id || '/task: task ' || t.id
                 || ' is of project ' || p.id || ' in org ' || p.org_id
            FROM import_map im JOIN tasks t ON t.id = im.local_id
                               JOIN projects p ON p.id = t.project_id
@@ -1212,9 +1318,510 @@ pub fn mismatches(conn: &Connection) -> rusqlite::Result<Vec<String>> {
 /// own table.
 fn import_map_check(kind: &str, table: &str, org: &str) -> String {
     format!(
-        "SELECT 'import_map ' || im.org_id || '/{kind}/' || im.external_id || ': {kind} '
+        "SELECT 'import_map ' || im.org_id || '/{kind}: {kind} '
                 || o.id || ' is in org ' || {org}
            FROM import_map im JOIN {table} o ON o.id = im.local_id
           WHERE im.kind = '{kind}' AND o.org_id <> im.org_id"
     )
+}
+
+// ---------------------------------------------------------------------------
+// The page
+// ---------------------------------------------------------------------------
+
+/// The most lines of a refused split's list the page shows (each check gives
+/// at most [`MAX_PER_CHECK`] of its own).
+const MAX_SHOWN: usize = 100;
+
+/// The name of the folder under the data directory that holds the copies,
+/// and the label the copy of a split carries in its file name.
+const BACKUP_DIR: &str = "backups";
+const BACKUP_LABEL: &str = "split";
+
+/// The routes of the split page.
+pub fn router() -> Router<Core> {
+    Router::new().route("/settings/org/people/{id}/split", on_get(page).post(submit))
+}
+
+/// The name as the new organisation gets it: trimmed, 1 to
+/// [`MAX_NAME_CHARS`] characters; `None` otherwise.
+fn clean_name(name: &str) -> Option<&str> {
+    let name = name.trim();
+    (!name.is_empty() && name.chars().count() <= MAX_NAME_CHARS).then_some(name)
+}
+
+/// The person the page is about.
+struct Who {
+    id: i64,
+    /// The display name, or the user name when there is none.
+    name: String,
+    /// An administrator of the whole instance.
+    instance_admin: bool,
+    active: bool,
+}
+
+/// What the page shows: the person, the plan and what stands in the way.
+struct Loaded {
+    who: Who,
+    plan: SplitPlan,
+    /// A timer is running (an entry without an end that no zone made).
+    open_timer: bool,
+    /// A stay in a zone is running (an entry a zone made, without an end).
+    open_zone: bool,
+}
+
+/// Person `id` with the plan for them, when they are a member of
+/// organisation `org_id` (a person without a member row counts as one of the
+/// first organisation); `None` for anyone else. Reads only.
+fn load(conn: &Connection, org_id: i64, id: i64) -> rusqlite::Result<Option<Loaded>> {
+    in_read_tx(conn, || -> rusqlite::Result<Option<Loaded>> {
+        let who = conn
+            .query_row(
+                "SELECT CASE WHEN TRIM(u.display_name) = '' THEN u.username ELSE u.display_name END,
+                        COALESCE(m.org_id, ?2), u.role = 'admin', u.active
+                   FROM users u LEFT JOIN members m ON m.user_id = u.id
+                  WHERE u.id = ?1",
+                params![id, DEFAULT_ORG_ID],
+                |r| {
+                    Ok((
+                        Who {
+                            id,
+                            name: r.get(0)?,
+                            instance_admin: r.get(2)?,
+                            active: r.get(3)?,
+                        },
+                        r.get::<_, i64>(1)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((who, home)) = who else {
+            return Ok(None);
+        };
+        if home != org_id {
+            return Ok(None);
+        }
+        let Some(plan) = compute(conn, id)? else {
+            return Ok(None);
+        };
+        let open = |zone: bool| {
+            conn.query_row(
+                &format!(
+                    "SELECT EXISTS (SELECT 1 FROM time_entries
+                      WHERE user_id = ?1 AND end_at IS NULL AND zone_id IS {} NULL)",
+                    if zone { "NOT" } else { "" }
+                ),
+                params![id],
+                |r| r.get::<_, bool>(0),
+            )
+        };
+        Ok(Some(Loaded {
+            plan,
+            open_timer: open(false)?,
+            open_zone: open(true)?,
+            who,
+        }))
+    })?
+}
+
+/// A group of rows as the page lists them: what moves, what is copied (by
+/// name) and how many stay.
+struct Group {
+    title: String,
+    moved: String,
+    copied: String,
+    left: String,
+}
+
+/// One figure of the plan.
+struct Count {
+    label: String,
+    n: i64,
+}
+
+/// What was typed, and what is wrong with it or with the split.
+#[derive(Default)]
+struct Typed {
+    name: String,
+    name_error: String,
+    password_error: String,
+    /// The copy of the database could not be made.
+    backup_error: String,
+    /// What the check after the move found (the move was undone).
+    integrity: Vec<String>,
+}
+
+#[derive(Template)]
+#[template(path = "org_split.html")]
+struct SplitPage {
+    ctx: PageCtx,
+    name: String,
+    lead: String,
+    back: String,
+    action: String,
+    counts: Vec<Count>,
+    groups: Vec<Group>,
+    warnings: Vec<String>,
+    blockers: Vec<String>,
+    /// The person is alone in their organisation: nothing to move.
+    no_change: bool,
+    alone: String,
+    typed_name: String,
+    name_error: String,
+    password_error: String,
+    backup_error: String,
+    integrity: Vec<String>,
+    more: String,
+}
+
+/// "a, b, c", or the word for none.
+fn list(rows: &[Named]) -> String {
+    if rows.is_empty() {
+        i18n::t("org.split_none").to_string()
+    } else {
+        rows.iter()
+            .map(|r| r.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+fn groups(plan: &SplitPlan) -> Vec<Group> {
+    let group = |title: &'static str, moved: &[Named], copied: &[Named], left: i64| Group {
+        title: i18n::t(title).to_string(),
+        moved: list(moved),
+        copied: list(copied),
+        left: left.to_string(),
+    };
+    vec![
+        group(
+            "org.split_projects",
+            &plan.projects_moved,
+            &plan.projects_copied,
+            plan.projects_left,
+        ),
+        group(
+            "org.split_clients",
+            &plan.clients_moved,
+            &plan.clients_copied,
+            plan.clients_left,
+        ),
+        group(
+            "org.split_tags",
+            &plan.tags_moved,
+            &plan.tags_copied,
+            plan.tags_left,
+        ),
+    ]
+}
+
+/// What stands in the way, in words (a person who is alone is not one: the
+/// page says "no change" for that).
+fn blockers(l: &Loaded) -> Vec<String> {
+    let name = [("name", l.who.name.as_str())];
+    let mut out = Vec::new();
+    if l.plan.blockers.contains(&Blocker::OpenEntry) {
+        if l.open_timer {
+            out.push(i18n::tf("org.split_open_timer", &name));
+        }
+        if l.open_zone {
+            out.push(i18n::tf("org.split_open_zone", &name));
+        }
+        if out.is_empty() {
+            out.push(i18n::tf("org.split_open_entry", &name));
+        }
+    }
+    out
+}
+
+fn alone(l: &Loaded) -> bool {
+    l.plan.blockers.contains(&Blocker::AloneInOrg)
+}
+
+/// What to think about before the split; none of it stops it.
+fn warnings(l: &Loaded) -> Vec<String> {
+    let name = [("name", l.who.name.as_str())];
+    let mut out = Vec::new();
+    if l.who.instance_admin {
+        out.push(i18n::tf("org.split_warn_admin", &name));
+    }
+    if !l.who.active {
+        out.push(i18n::tf("org.split_warn_inactive", &name));
+    }
+    out
+}
+
+async fn render(
+    core: &Core,
+    user: &CurrentUser,
+    jar: &SignedCookieJar,
+    status: StatusCode,
+    l: Loaded,
+    mut typed: Typed,
+) -> ApiResult<Response> {
+    let (ctx, jar) = PageCtx::build(
+        core,
+        Some(user),
+        jar,
+        i18n::t("org.split_title"),
+        "settings",
+        "org",
+    )
+    .await;
+    let p = &l.plan;
+    let counts = [
+        ("org.split_n_entries", p.entries),
+        ("org.split_n_absences", p.absences),
+        ("org.split_n_zones", p.zones),
+        ("org.split_n_exports", p.exports),
+    ]
+    .into_iter()
+    .map(|(key, n)| Count {
+        label: i18n::t(key).to_string(),
+        n,
+    })
+    .collect();
+    let more = if typed.integrity.len() > MAX_SHOWN {
+        let n = typed.integrity.len() - MAX_SHOWN;
+        typed.integrity.truncate(MAX_SHOWN);
+        i18n::tf("org.split_more", &[("n", &n.to_string())])
+    } else {
+        String::new()
+    };
+    let no_change = alone(&l);
+    let page = SplitPage {
+        ctx,
+        lead: i18n::tf("org.split_lead", &[("name", &l.who.name)]),
+        back: format!("/settings/org/people/{}", l.who.id),
+        action: format!("/settings/org/people/{}/split", l.who.id),
+        counts,
+        groups: groups(p),
+        warnings: if no_change { Vec::new() } else { warnings(&l) },
+        blockers: if no_change { Vec::new() } else { blockers(&l) },
+        no_change,
+        alone: i18n::tf("org.split_alone", &[("name", &l.who.name)]),
+        typed_name: typed.name,
+        name_error: typed.name_error,
+        password_error: typed.password_error,
+        backup_error: typed.backup_error,
+        integrity: typed.integrity,
+        more,
+        name: l.who.name,
+    };
+    Ok((status, (jar, HtmlTemplate(page))).into_response())
+}
+
+/// The person `id` of the organisation the request works in, for an
+/// instance administrator. Anyone else is refused, and a person of another
+/// organisation (or nobody) is "not found".
+async fn loaded(core: &Core, user: &CurrentUser, scope: &OrgScope, id: i64) -> ApiResult<Loaded> {
+    user.require_admin()?;
+    let org_id = scope.id();
+    core.with_conn(move |c| load(c, org_id, id))
+        .await?
+        .ok_or(ApiError::NotFound)
+}
+
+async fn page(
+    State(core): State<Core>,
+    user: CurrentUser,
+    scope: OrgScope,
+    jar: SignedCookieJar,
+    Path(id): Path<i64>,
+) -> ApiResult<Response> {
+    let l = loaded(&core, &user, &scope, id).await?;
+    let typed = Typed {
+        name: l.who.name.clone(),
+        ..Typed::default()
+    };
+    render(&core, &user, &jar, StatusCode::OK, l, typed).await
+}
+
+/// Why the split did not happen.
+enum Failed {
+    /// The copy of the database could not be made; nothing was moved.
+    Backup(String),
+    Split(SplitError),
+}
+
+impl From<SplitError> for Failed {
+    fn from(e: SplitError) -> Self {
+        Failed::Split(e)
+    }
+}
+
+impl From<rusqlite::Error> for Failed {
+    fn from(e: rusqlite::Error) -> Self {
+        Failed::Split(SplitError::Db(e))
+    }
+}
+
+/// Makes the copy of the database in `dir`, then moves the person: the copy
+/// is done before the first row moves. A split that would be refused anyway
+/// (no such person, blockers) is refused before the copy is made, so a
+/// refusal leaves no file.
+fn split_after_backup(
+    conn: &Connection,
+    now: Timestamp,
+    actor: Actor,
+    user_id: i64,
+    name: &str,
+    dir: &FsPath,
+) -> Result<(SplitReport, PathBuf), Failed> {
+    match plan(conn, user_id)? {
+        None => return Err(SplitError::NotFound.into()),
+        Some(p) => {
+            if let Some(blocker) = p.blockers.first() {
+                return Err(SplitError::Blocked(*blocker).into());
+            }
+        }
+    }
+    let copy = vole_kit::db::migrate::backup_before_migration(conn, dir, BACKUP_LABEL)
+        .map_err(|e| Failed::Backup(e.to_string()))?;
+    let report = apply(conn, now, actor, user_id, name)?;
+    Ok((report, copy))
+}
+
+fn form_value(body: &[u8], key: &str) -> String {
+    url::form_urlencoded::parse(body)
+        .filter(|(k, _)| k == key)
+        .map(|(_, v)| v.into_owned())
+        .last()
+        .unwrap_or_default()
+}
+
+/// The split: the name, then the password of whoever asks (throttled like
+/// the other dangerous actions), then a copy of the database, then the move.
+/// Every refusal shows the page again with what was typed and changes
+/// nothing.
+async fn submit(
+    State(core): State<Core>,
+    Extension(puffin): Extension<Puffin>,
+    user: CurrentUser,
+    scope: OrgScope,
+    jar: SignedCookieJar,
+    Path(id): Path<i64>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let l = loaded(&core, &user, &scope, id).await?;
+    let typed_name = form_value(&body, "name");
+    let mut typed = Typed {
+        name: typed_name.clone(),
+        ..Typed::default()
+    };
+    let refuse = |l, typed| {
+        render(
+            &core,
+            &user,
+            &jar,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            l,
+            typed,
+        )
+    };
+    if !l.plan.blockers.is_empty() {
+        return refuse(l, typed).await;
+    }
+    let Some(name) = clean_name(&typed_name).map(str::to_string) else {
+        typed.name_error = i18n::t("org.err_name").to_string();
+        return refuse(l, typed).await;
+    };
+    let password = form_value(&body, "password");
+    if let Err(message) = crate::privacy::confirm_password(&core, &user, password).await? {
+        typed.password_error = message;
+        return refuse(l, typed).await;
+    }
+
+    let now = puffin.clock.now();
+    let actor = Actor::User(user.id);
+    let dir = puffin.data_dir.join(BACKUP_DIR);
+    let new_name = name.clone();
+    let result = core
+        .with_conn(move |c| Ok(split_after_backup(c, now, actor, id, &new_name, &dir)))
+        .await?;
+    match result {
+        Ok((report, copy)) => {
+            // A solidtime upload waiting for its import: the person's own,
+            // or one that would import their time again.
+            puffin.imports.forget_user(id);
+            tracing::info!(
+                actor = user.id,
+                person = id,
+                to_org = report.new_org_id,
+                entries = report.plan.entries,
+                "a person was moved to an organisation of their own"
+            );
+            let message = i18n::tf(
+                "org.split_done",
+                &[
+                    ("name", &l.who.name),
+                    ("org", &name),
+                    ("path", &copy.display().to_string()),
+                ],
+            );
+            let jar = flash(jar, "success", message);
+            Ok((jar, Redirect::to("/settings/org")).into_response())
+        }
+        Err(Failed::Backup(err)) => {
+            tracing::error!(%err, "the copy of the database before a split could not be made");
+            typed.backup_error = i18n::t("org.split_err_backup").to_string();
+            render(
+                &core,
+                &user,
+                &jar,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                l,
+                typed,
+            )
+            .await
+        }
+        Err(Failed::Split(SplitError::Integrity(lines))) => {
+            tracing::error!(
+                lines = lines.len(),
+                "a split was undone: the data was not in order"
+            );
+            typed.integrity = lines;
+            refuse(l, typed).await
+        }
+        // The state changed between the page and the move (a timer was
+        // started, the person was moved by someone else): show it as it is.
+        Err(Failed::Split(SplitError::Blocked(_) | SplitError::NotFound | SplitError::Name)) => {
+            let fresh = loaded(&core, &user, &scope, id).await?;
+            refuse(fresh, typed).await
+        }
+        Err(Failed::Split(SplitError::Db(e))) => Err(ApiError::internal(e)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_read_transaction_ends_when_the_work_panics() {
+        let conn = Connection::open_in_memory().unwrap();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            in_read_tx(&conn, || {
+                assert!(
+                    !conn.is_autocommit(),
+                    "the work runs inside the transaction"
+                );
+                panic!("the work fails");
+            })
+        }));
+        assert!(result.is_err());
+        assert!(conn.is_autocommit(), "the transaction was rolled back");
+    }
+
+    #[test]
+    fn the_read_transaction_ends_after_the_work_and_leaves_a_callers_alone() {
+        let conn = Connection::open_in_memory().unwrap();
+        assert_eq!(in_read_tx(&conn, || 7).unwrap(), 7);
+        assert!(conn.is_autocommit());
+        // Inside the caller's own transaction: no new one, and it stays.
+        conn.execute_batch("BEGIN").unwrap();
+        assert_eq!(in_read_tx(&conn, || 8).unwrap(), 8);
+        assert!(!conn.is_autocommit());
+        conn.execute_batch("ROLLBACK").unwrap();
+    }
 }

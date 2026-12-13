@@ -1604,7 +1604,10 @@ async fn a_changed_hour_is_found_even_when_the_totals_are_the_same() {
     let before = fingerprint(&app).await;
     match split(&app, ids.alice, ids.bob, "Bobs org").await {
         Err(SplitError::Integrity(list)) => {
-            assert!(list.iter().any(|m| m.contains("changed")), "{list:?}");
+            assert!(
+                list.iter().any(|m| m.contains("differs in description")),
+                "{list:?}"
+            );
         }
         other => panic!("{other:?}"),
     }
@@ -2150,4 +2153,637 @@ fn every_org_column_is_decided_on() {
             ("time_entries".to_string(), "taken_over_by".to_string()),
         ])
     );
+}
+
+// ---------------------------------------------------------------------------
+// The split page: preview, password, backup first
+// ---------------------------------------------------------------------------
+
+/// The data of Puffin's tables as text (`fingerprint` without the kit's
+/// tables, which a sign-in or a page view writes to).
+async fn puffin_data(app: &App) -> Vec<String> {
+    fingerprint(app)
+        .await
+        .into_iter()
+        .filter(|line| {
+            org_split::TABLES
+                .iter()
+                .any(|(table, _)| line.starts_with(&format!("{table}: ")))
+        })
+        .collect()
+}
+
+/// A browser signed in as a fixture user.
+async fn signed_in<'a>(app: &'a App, name: &'static str) -> common::Web<'a> {
+    let mut web = common::Web::anonymous(app);
+    let res = web
+        .post(
+            "/login",
+            &[("username", name), ("password", common::PASSWORD)],
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    web
+}
+
+fn split_url(person: i64) -> String {
+    format!("/settings/org/people/{person}/split")
+}
+
+/// The files in the backup folder whose name says they were made by a split.
+fn split_backups(app: &App) -> Vec<std::path::PathBuf> {
+    std::fs::read_dir(app.dir.join("backups"))
+        .map(|dir| {
+            dir.filter_map(Result::ok)
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.contains("split") && n.ends_with(".db"))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn the_preview_shows_the_plan_and_changes_nothing() {
+    let (app, _) = app().await;
+    let ids = fixture(&app).await;
+    let before = puffin_data(&app).await;
+    let mut alice = signed_in(&app, "alice").await;
+    let res = alice.get(&split_url(ids.bob)).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    // What moves, what is copied and what stays, by name.
+    for name in ["Kurs", "Praksis", "Kunde A", "Kunde B", "kveld", "hjemme"] {
+        assert!(res.body.contains(name), "{name}: {}", res.body);
+    }
+    // The ones that stay are only counted, never named.
+    for name in ["Trening", "Annet", "Kunde C", "ubrukt"] {
+        assert!(!res.body.contains(name), "{name}: {}", res.body);
+    }
+    // The name field holds the person's name, the password field is empty,
+    // and the form posts back to the same address.
+    assert!(res.body.contains("name=\"name\""), "{}", res.body);
+    assert!(res.body.contains("name=\"password\""), "{}", res.body);
+    assert!(
+        res.body
+            .contains(&format!("action=\"{}\"", split_url(ids.bob))),
+        "{}",
+        res.body
+    );
+    // The counts of the plan: 5 entries, 1 absence, 1 zone, 1 export.
+    let plan = plan_of(&app, ids.bob).await.unwrap();
+    assert_eq!(
+        (plan.entries, plan.absences, plan.zones, plan.exports),
+        (5, 1, 1, 1)
+    );
+    assert!(res.body.contains("id=\"plan-counts\""), "{}", res.body);
+    assert_eq!(before, puffin_data(&app).await);
+    assert!(split_backups(&app).is_empty());
+}
+
+#[tokio::test]
+async fn the_preview_is_in_norwegian_too() {
+    let (app, _) = app().await;
+    let ids = fixture(&app).await;
+    let mut alice = signed_in(&app, "alice").await;
+    let res = alice
+        .send(
+            Request::get(split_url(ids.bob))
+                .header(header::ACCEPT_LANGUAGE, "nb")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK);
+    assert!(
+        res.body.contains("Flytt til egen organisasjon"),
+        "{}",
+        res.body
+    );
+}
+
+#[tokio::test]
+async fn only_an_instance_admin_may_split() {
+    let (app, _) = app().await;
+    let ids = fixture(&app).await;
+    // Bob is an editor and an administrator of the organisation, which is not
+    // enough: moving a person out is for the instance administrator.
+    common::put_in_org(&app, ids.bob, 1, true).await;
+    let before = puffin_data(&app).await;
+    let mut bob = signed_in(&app, "bob").await;
+    assert_eq!(
+        bob.get(&split_url(ids.alice)).await.status,
+        StatusCode::FORBIDDEN
+    );
+    let res = bob
+        .post(
+            &split_url(ids.alice),
+            &[("name", "Ny"), ("password", common::PASSWORD)],
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN);
+    assert_eq!(before, puffin_data(&app).await);
+    assert!(split_backups(&app).is_empty());
+}
+
+#[tokio::test]
+async fn a_person_of_another_organisation_or_nobody_is_not_found() {
+    let (app, _) = app().await;
+    let ids = fixture(&app).await;
+    let carol = add_user(&app, "carol", "editor").await;
+    let other = common::add_org(&app, "Andre").await;
+    common::put_in_org(&app, carol, other, false).await;
+    let before = puffin_data(&app).await;
+    let mut alice = signed_in(&app, "alice").await;
+    // Without switching, the other organisation does not exist for alice.
+    for person in [carol, 99_999] {
+        assert_eq!(
+            alice.get(&split_url(person)).await.status,
+            StatusCode::NOT_FOUND
+        );
+        let res = alice
+            .post(
+                &split_url(person),
+                &[("name", "Ny"), ("password", common::PASSWORD)],
+            )
+            .await;
+        assert_eq!(res.status, StatusCode::NOT_FOUND);
+    }
+    assert_eq!(before, puffin_data(&app).await);
+    assert!(split_backups(&app).is_empty());
+    let _ = ids;
+}
+
+#[tokio::test]
+async fn a_post_without_the_csrf_headers_is_refused() {
+    let (app, _) = app().await;
+    let ids = fixture(&app).await;
+    let before = puffin_data(&app).await;
+    let mut alice = signed_in(&app, "alice").await;
+    let body = format!("name=Ny&password={}", "Puffin-Test-Pass-2026%21");
+    let res = alice
+        .send(
+            Request::post(split_url(ids.bob))
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .header(header::ORIGIN, "http://evil.example")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN, "{}", res.body);
+    assert_eq!(before, puffin_data(&app).await);
+    assert!(split_backups(&app).is_empty());
+}
+
+#[tokio::test]
+async fn a_wrong_password_splits_nothing_and_makes_no_backup() {
+    let (app, _) = app().await;
+    let ids = fixture(&app).await;
+    let before = puffin_data(&app).await;
+    let mut alice = signed_in(&app, "alice").await;
+    for password in ["feil", ""] {
+        let res = alice
+            .post(
+                &split_url(ids.bob),
+                &[("name", "Bobs org"), ("password", password)],
+            )
+            .await;
+        assert_eq!(res.status, StatusCode::UNPROCESSABLE_ENTITY, "{password}");
+        // What was typed stays in the form, the password does not.
+        assert!(res.body.contains("Bobs org"));
+        assert!(!res.body.contains("value=\"feil\""));
+    }
+    assert_eq!(before, puffin_data(&app).await);
+    assert!(split_backups(&app).is_empty());
+}
+
+#[tokio::test]
+async fn the_password_check_is_throttled_like_the_other_dangerous_actions() {
+    let (app, _) = app().await;
+    let ids = fixture(&app).await;
+    let before = puffin_data(&app).await;
+    let mut alice = signed_in(&app, "alice").await;
+    for _ in 0..8 {
+        let res = alice
+            .post(
+                &split_url(ids.bob),
+                &[("name", "Bobs org"), ("password", "feil")],
+            )
+            .await;
+        assert_eq!(res.status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    // Even the right password waits now.
+    let res = alice
+        .post(
+            &split_url(ids.bob),
+            &[("name", "Bobs org"), ("password", common::PASSWORD)],
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", res.body);
+    assert!(res.body.contains("Too many attempts"), "{}", res.body);
+    assert_eq!(before, puffin_data(&app).await);
+    assert!(split_backups(&app).is_empty());
+}
+
+#[tokio::test]
+async fn a_bad_name_is_refused_before_anything_is_done() {
+    let (app, _) = app().await;
+    let ids = fixture(&app).await;
+    let before = puffin_data(&app).await;
+    let mut alice = signed_in(&app, "alice").await;
+    let long = "x".repeat(101);
+    for name in ["", "   ", long.as_str()] {
+        let res = alice
+            .post(
+                &split_url(ids.bob),
+                &[("name", name), ("password", common::PASSWORD)],
+            )
+            .await;
+        assert_eq!(res.status, StatusCode::UNPROCESSABLE_ENTITY, "{name:?}");
+    }
+    assert_eq!(before, puffin_data(&app).await);
+    assert!(split_backups(&app).is_empty());
+}
+
+#[tokio::test]
+async fn a_confirmed_split_backs_up_first_moves_and_redirects() {
+    let (app, _) = app().await;
+    let ids = fixture(&app).await;
+    let mut alice = signed_in(&app, "alice").await;
+    let res = alice
+        .post(
+            &split_url(ids.bob),
+            &[("name", "  Bobs org  "), ("password", common::PASSWORD)],
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    assert_eq!(res.header("location"), "/settings/org");
+
+    // The copy of the database was made before anything moved.
+    let backups = split_backups(&app);
+    assert_eq!(backups.len(), 1, "{backups:?}");
+    let copy = Connection::open(&backups[0]).unwrap();
+    let in_copy = |sql: &str| -> i64 { copy.query_row(sql, [], |r| r.get(0)).unwrap() };
+    assert_eq!(in_copy("SELECT COUNT(*) FROM organisations"), 1);
+    assert_eq!(
+        in_copy(&format!(
+            "SELECT org_id FROM members WHERE user_id = {}",
+            ids.bob
+        )),
+        1
+    );
+    assert_eq!(in_copy("SELECT COUNT(*) FROM projects"), 4);
+
+    // The move happened, and bob has the new organisation.
+    let new = one(
+        &app,
+        "SELECT id FROM organisations WHERE name = 'Bobs org'".into(),
+    )
+    .await;
+    assert_eq!(new, 2);
+    assert_eq!(
+        one(
+            &app,
+            format!("SELECT org_id FROM members WHERE user_id = {}", ids.bob)
+        )
+        .await,
+        new
+    );
+    assert!(mismatches_of(&app).await.is_empty());
+    // Alice stays in her own.
+    assert_eq!(
+        one(
+            &app,
+            format!("SELECT org_id FROM members WHERE user_id = {}", ids.alice)
+        )
+        .await,
+        1
+    );
+
+    // The next page says what was done and where the copy is.
+    let page = alice.get("/settings/org").await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(page.body.contains("Bobs org"), "{}", page.body);
+    let file = backups[0].file_name().unwrap().to_str().unwrap();
+    assert!(page.body.contains(file), "{}", page.body);
+}
+
+#[tokio::test]
+async fn a_split_forgets_the_waiting_upload_of_the_person() {
+    let (app, _) = app().await;
+    let ids = fixture(&app).await;
+    let id = app
+        .puffin
+        .imports
+        .put(
+            ids.bob,
+            1,
+            now(),
+            "export.json",
+            export_of("m-1", "bob@example.test"),
+        )
+        .unwrap();
+    assert!(app.puffin.imports.get(&id, ids.bob, now()).is_some());
+    let mut alice = signed_in(&app, "alice").await;
+    let res = alice
+        .post(
+            &split_url(ids.bob),
+            &[("name", "Bobs org"), ("password", common::PASSWORD)],
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    assert!(app.puffin.imports.get(&id, ids.bob, now()).is_none());
+}
+
+#[tokio::test]
+async fn a_failed_backup_stops_the_split() {
+    let (app, _) = app().await;
+    let ids = fixture(&app).await;
+    // The backup folder cannot be made: a file stands where it should be.
+    let dir = app.dir.join("backups");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::write(&dir, b"not a folder").unwrap();
+    let before = puffin_data(&app).await;
+    let mut alice = signed_in(&app, "alice").await;
+    let res = alice
+        .post(
+            &split_url(ids.bob),
+            &[("name", "Bobs org"), ("password", common::PASSWORD)],
+        )
+        .await;
+    assert_eq!(
+        res.status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "{}",
+        res.body
+    );
+    assert!(res.body.contains("backup"), "{}", res.body);
+    assert_eq!(before, puffin_data(&app).await);
+}
+
+#[tokio::test]
+async fn a_running_timer_or_zone_stay_is_shown_and_refuses_the_split() {
+    for (extra, hint) in [
+        (
+            "INSERT INTO time_entries (org_id, user_id, project_id, start_at, source)
+             VALUES (1, {bob}, 1, '2026-12-10T09:00:00Z', 'timer')",
+            "Stop the timer first",
+        ),
+        (
+            "INSERT INTO time_entries (org_id, user_id, project_id, start_at, source, zone_id)
+             VALUES (1, {bob}, 1, '2026-12-10T08:00:00Z', 'zone', 1)",
+            "Wait until the person has left the zone",
+        ),
+    ] {
+        let (app, _) = app().await;
+        let ids = fixture(&app).await;
+        app.exec(extra.replace("{bob}", &ids.bob.to_string())).await;
+        let before = puffin_data(&app).await;
+        let mut alice = signed_in(&app, "alice").await;
+        let page = alice.get(&split_url(ids.bob)).await;
+        assert_eq!(page.status, StatusCode::OK);
+        assert!(page.body.contains(hint), "{hint}: {}", page.body);
+        let res = alice
+            .post(
+                &split_url(ids.bob),
+                &[("name", "Bobs org"), ("password", common::PASSWORD)],
+            )
+            .await;
+        assert_eq!(res.status, StatusCode::UNPROCESSABLE_ENTITY, "{hint}");
+        assert!(res.body.contains(hint), "{hint}: {}", res.body);
+        assert_eq!(before, puffin_data(&app).await, "{hint}");
+        assert!(split_backups(&app).is_empty(), "{hint}");
+    }
+}
+
+#[tokio::test]
+async fn the_preview_warns_about_an_instance_admin_and_an_inactive_person() {
+    let (app, _) = app().await;
+    let ids = fixture(&app).await;
+    let carol = add_user(&app, "carol", "admin").await;
+    app.exec(format!(
+        "INSERT INTO members (user_id, org_id) VALUES ({carol}, 1);
+         UPDATE users SET active = 0 WHERE id = {};",
+        ids.bob
+    ))
+    .await;
+    let mut alice = signed_in(&app, "alice").await;
+    let admin = alice.get(&split_url(carol)).await;
+    assert_eq!(admin.status, StatusCode::OK);
+    assert!(
+        admin.body.contains("is an instance administrator"),
+        "{}",
+        admin.body
+    );
+    assert!(!admin.body.contains("is not active"));
+    let inactive = alice.get(&split_url(ids.bob)).await;
+    assert_eq!(inactive.status, StatusCode::OK);
+    assert!(inactive.body.contains("is not active"), "{}", inactive.body);
+    assert!(!inactive.body.contains("is an instance administrator"));
+    // Not forbidden: a warning is not a block.
+    assert!(inactive.body.contains("name=\"password\""));
+}
+
+#[tokio::test]
+async fn a_person_already_alone_has_nothing_to_do_and_a_second_run_changes_nothing() {
+    let (app, _) = app().await;
+    let ids = fixture(&app).await;
+    let mut alice = signed_in(&app, "alice").await;
+    let res = alice
+        .post(
+            &split_url(ids.bob),
+            &[("name", "Bobs org"), ("password", common::PASSWORD)],
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    assert_eq!(split_backups(&app).len(), 1);
+
+    // Bob is in an organisation of his own now; alice reaches it by
+    // switching, and sees that there is nothing to do.
+    let switch = alice.post("/org/switch", &[("org", "2")]).await;
+    assert_eq!(switch.status, StatusCode::SEE_OTHER);
+    let after = puffin_data(&app).await;
+    let page = alice.get(&split_url(ids.bob)).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(page.body.contains("No change"), "{}", page.body);
+    assert!(!page.body.contains("name=\"password\""), "{}", page.body);
+    let again = alice
+        .post(
+            &split_url(ids.bob),
+            &[("name", "Bobs org"), ("password", common::PASSWORD)],
+        )
+        .await;
+    assert_eq!(
+        again.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        again.body
+    );
+    assert!(again.body.contains("No change"), "{}", again.body);
+    assert_eq!(after, puffin_data(&app).await);
+    // No second copy and no second organisation.
+    assert_eq!(split_backups(&app).len(), 1);
+    assert_eq!(
+        one(&app, "SELECT COUNT(*) FROM organisations".into()).await,
+        2
+    );
+}
+
+#[tokio::test]
+async fn the_list_of_a_refused_split_is_capped_and_holds_no_personal_text() {
+    let (app, _) = app().await;
+    let ids = fixture(&app).await;
+    // More entries than one check may list, each with text of its own.
+    let mut sql = String::new();
+    for n in 0..70 {
+        sql.push_str(&format!(
+            "INSERT INTO time_entries (org_id, user_id, project_id, description, start_at, end_at,
+                                       source)
+             VALUES (1, {}, 1, 'Privat beskrivelse {n}', '2026-11-{:02}T07:00:00Z',
+                     '2026-11-{:02}T08:00:00Z', 'manual');",
+            ids.bob,
+            n % 28 + 1,
+            n % 28 + 1
+        ));
+    }
+    // A fault that rewrites every description while the entries move.
+    sql.push_str(
+        "CREATE TRIGGER split_probe AFTER UPDATE OF org_id ON time_entries
+         BEGIN UPDATE time_entries SET description = 'Hemmelig tekst' WHERE id = NEW.id; END;",
+    );
+    app.exec(sql).await;
+    let before = puffin_data(&app).await;
+    let mut alice = signed_in(&app, "alice").await;
+    let res = alice
+        .post(
+            &split_url(ids.bob),
+            &[("name", "Bobs org"), ("password", common::PASSWORD)],
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", res.body);
+    assert!(res.body.contains("id=\"integrity\""), "{}", res.body);
+    // Named by id and column, never by what was written.
+    assert!(res.body.contains("description"), "{}", res.body);
+    for secret in [
+        "Hemmelig tekst",
+        "Privat beskrivelse",
+        "Møte",
+        "Fra solidtime",
+    ] {
+        assert!(!res.body.contains(secret), "{secret}: {}", res.body);
+    }
+    let list = res.body.split("id=\"integrity\"").nth(1).unwrap();
+    let list = list.split("</ul>").next().unwrap();
+    let lines = list.matches("<li").count();
+    assert!(
+        (1..=org_split::MAX_PER_CHECK + 1).contains(&lines),
+        "{lines} lines"
+    );
+    assert_eq!(before, puffin_data(&app).await);
+}
+
+#[tokio::test]
+async fn the_list_of_a_refused_split_is_capped_in_the_model_too() {
+    let (app, _) = app().await;
+    let ids = fixture(&app).await;
+    let mut sql = String::new();
+    for n in 0..70 {
+        sql.push_str(&format!(
+            "INSERT INTO time_entries (org_id, user_id, project_id, description, start_at, end_at,
+                                       source)
+             VALUES (1, {}, 1, 'Privat beskrivelse {n}', '2026-11-{:02}T07:00:00Z',
+                     '2026-11-{:02}T08:00:00Z', 'manual');",
+            ids.bob,
+            n % 28 + 1,
+            n % 28 + 1
+        ));
+    }
+    sql.push_str(
+        "CREATE TRIGGER split_probe AFTER UPDATE OF org_id ON time_entries
+         BEGIN UPDATE time_entries SET description = 'Hemmelig tekst' WHERE id = NEW.id; END;",
+    );
+    app.exec(sql).await;
+    match split(&app, ids.alice, ids.bob, "Bobs org").await {
+        Err(SplitError::Integrity(list)) => {
+            assert!(!list.is_empty());
+            assert!(list.len() <= org_split::MAX_PER_CHECK + 1, "{}", list.len());
+            for line in list.iter().filter(|l| *l != "and more of the same kind") {
+                assert!(line.starts_with("entry "), "{line}");
+                assert!(line.contains("description"), "{line}");
+                assert!(
+                    !line.contains("Hemmelig") && !line.contains("Privat"),
+                    "{line}"
+                );
+            }
+        }
+        other => panic!("{other:?}"),
+    }
+    // The same for a check of references: at most MAX_PER_CHECK lines, and no
+    // text of the rows.
+    app.exec("DROP TRIGGER split_probe".into()).await;
+    let new = split_bob(&app, &ids).await;
+    app.exec(format!(
+        "UPDATE time_entries SET org_id = 1 WHERE user_id = {}",
+        ids.bob
+    ))
+    .await;
+    let found = mismatches_of(&app).await;
+    let of_org: Vec<_> = found
+        .iter()
+        .filter(|m| m.contains("(org_id)") && m.starts_with("time_entries"))
+        .collect();
+    assert!(of_org.len() > 1 && of_org.len() <= org_split::MAX_PER_CHECK + 1);
+    assert!(found.iter().all(|m| !m.contains("Privat")), "{found:?}");
+    let _ = new;
+}
+
+#[tokio::test]
+async fn a_changed_break_is_named_by_id_and_column() {
+    let (app, _) = app().await;
+    let ids = fixture(&app).await;
+    app.exec(
+        "CREATE TRIGGER split_probe AFTER UPDATE OF org_id ON time_entries WHEN NEW.id = 201
+         BEGIN UPDATE breaks SET minutes = 99 WHERE entry_id = 201; END;"
+            .into(),
+    )
+    .await;
+    match split(&app, ids.alice, ids.bob, "Bobs org").await {
+        Err(SplitError::Integrity(list)) => {
+            assert!(
+                list.iter()
+                    .any(|m| m.starts_with("break ") && m.contains("minutes")),
+                "{list:?}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn the_person_page_links_to_the_split_for_an_instance_admin_only() {
+    let (app, _) = app().await;
+    let ids = fixture(&app).await;
+    let carol = add_user(&app, "carol", "editor").await;
+    app.exec(format!(
+        "INSERT INTO members (user_id, org_id) VALUES ({carol}, 1)"
+    ))
+    .await;
+    common::put_in_org(&app, ids.bob, 1, true).await;
+    let mut alice = signed_in(&app, "alice").await;
+    let page = alice
+        .get(&format!("/settings/org/people/{}", ids.bob))
+        .await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(
+        page.body
+            .contains(&format!("href=\"{}\"", split_url(ids.bob))),
+        "{}",
+        page.body
+    );
+    let mut bob = signed_in(&app, "bob").await;
+    let page = bob.get(&format!("/settings/org/people/{carol}")).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(!page.body.contains("/split"), "{}", page.body);
 }

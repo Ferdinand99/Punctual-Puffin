@@ -1,0 +1,86 @@
+{% extends "kit/settings_layout.html" %}
+{% import "kit/macros.html" as m %}
+
+{% block settings_content %}
+<link rel="stylesheet" href="/static/puffin.css">
+{% call m::page_header(tr("org.split_title"), lead, back, name) %}{% endcall %}
+
+{%- if !backup_error.is_empty() %}
+{{ m::callout("danger", backup_error) }}
+{%- endif %}
+
+{%- if !integrity.is_empty() %}
+<section class="section" aria-labelledby="integrity-title">
+  {% call m::section_head(tr("org.split_integrity_title"), tr("org.split_integrity_sub"), "integrity-title") %}{% endcall %}
+  <ul class="list" role="list" id="integrity">
+    {%- for line in integrity %}
+    <li class="list-row"><span class="list-main"><span class="list-title">{{ line }}</span></span></li>
+    {%- endfor %}
+  </ul>
+  {%- if !more.is_empty() %}
+  <p class="help">{{ more }}</p>
+  {%- endif %}
+</section>
+{%- endif %}
+
+{%- if no_change %}
+{{ m::callout("info", alone, tr("org.split_nochange")) }}
+{%- else %}
+
+{%- for w in warnings %}
+{{ m::callout("warning", w) }}
+{%- endfor %}
+{%- for b in blockers %}
+{{ m::callout("danger", b) }}
+{%- endfor %}
+
+<section class="section" aria-labelledby="plan-title">
+  {% call m::section_head(tr("org.split_plan_title"), tr("org.split_plan_sub"), "plan-title") %}{% endcall %}
+  <ul class="list" role="list" id="plan-counts">
+    {%- for c in counts %}
+    <li class="list-row"><span class="list-main"><span class="list-title">{{ c.label }}</span></span><span class="num">{{ c.n }}</span></li>
+    {%- endfor %}
+  </ul>
+  <div class="pf-listcard">
+    <div class="table-wrap">
+      <table class="table table-stack" id="plan-lists">
+        <thead><tr>
+          <th>{{ tr("org.split_what") }}</th>
+          <th>{{ tr("org.split_moved") }}</th>
+          <th>{{ tr("org.split_copied") }}</th>
+          <th>{{ tr("org.split_left") }}</th>
+        </tr></thead>
+        <tbody>
+          {%- for g in groups %}
+          <tr>
+            <td class="td-primary">{{ g.title }}</td>
+            <td data-label="{{ tr("org.split_moved") }}">{{ g.moved }}</td>
+            <td data-label="{{ tr("org.split_copied") }}">{{ g.copied }}</td>
+            <td data-label="{{ tr("org.split_left") }}">{{ g.left }}</td>
+          </tr>
+          {%- endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+  <p class="help">{{ tr("org.split_plan_help") }}</p>
+</section>
+
+{%- if blockers.is_empty() %}
+<section class="section" aria-labelledby="confirm-title">
+  {% call m::section_head(tr("org.split_confirm_title"), tr("org.split_confirm_sub"), "confirm-title") %}{% endcall %}
+  <form class="form form-narrow" method="post" action="{{ action }}" id="split-form">
+    <div class="card">
+      {{ m::callout("info", tr("org.split_backup")) }}
+      {{ m::field_text("name", tr("org.split_name"), typed_name, "text", "", tr("org.split_name_help"), true, "off", name_error) }}
+      {{ m::field_text("password", tr("org.split_password"), "", "password", "", tr("org.split_password_help"), true, "current-password", password_error) }}
+    </div>
+    <div class="form-actions">
+      {{ m::link_button(back, tr("common.cancel"), "secondary") }}
+      {{ m::button(tr("org.split_button"), "danger-solid") }}
+    </div>
+  </form>
+</section>
+{%- endif %}
+{%- endif %}
+{% endblock %}
