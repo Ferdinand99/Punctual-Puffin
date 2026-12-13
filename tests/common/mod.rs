@@ -67,6 +67,29 @@ impl App {
         App::open(clock).await
     }
 
+    /// A data directory name that nothing uses yet (it is not created).
+    pub fn new_dir() -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "punctual-puffin-test-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        ))
+    }
+
+    /// A Puffin started on `dir` the way the program starts it, which may
+    /// already hold a database that an earlier version made (it is migrated).
+    /// The directory is removed when the `App` is dropped.
+    pub async fn on_dir(dir: PathBuf, clock: Arc<ManualClock>) -> App {
+        let puffin = punctual_puffin::start_with_clock(&dir, None, clock)
+            .await
+            .unwrap();
+        App {
+            router: punctual_puffin::router(puffin.clone()),
+            puffin,
+            dir,
+        }
+    }
+
     async fn open(clock: Arc<dyn Clock>) -> App {
         let dir = std::env::temp_dir().join(format!(
             "punctual-puffin-test-{}-{}",
