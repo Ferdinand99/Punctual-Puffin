@@ -462,20 +462,26 @@ async fn org_defaults() {
 }
 
 #[tokio::test]
-async fn update_org_syncs_kit_timezone() {
+async fn update_org_saves_the_settings_and_leaves_the_instance_time_zone_alone() {
     let app = App::new().await;
-    let (o, tz) = db(&app, |c| {
+    let (o, tz_before, tz_after) = db(&app, |c| {
+        let tz_before = settings::get(c, settings::TIMEZONE)?;
         let mut o = org::org(c, ORG_ID)?;
+        // A zone in the struct is not written: it is the instance's.
         o.timezone = "Europe/Berlin".into();
         o.name = "Berlin office".into();
         o.admin_sees_all = false;
         o.max_timer_hours = 10;
         org::update_org(c, &o)?;
-        Ok((org::org(c, ORG_ID)?, settings::get(c, settings::TIMEZONE)?))
+        Ok((
+            org::org(c, ORG_ID)?,
+            tz_before,
+            settings::get(c, settings::TIMEZONE)?,
+        ))
     })
     .await;
-    assert_eq!(tz.as_deref(), Some("Europe/Berlin"));
-    assert_eq!(o.timezone, "Europe/Berlin");
+    assert_eq!(tz_after, tz_before);
+    assert_eq!(o.timezone, "Europe/Oslo");
     assert_eq!(o.name, "Berlin office");
     assert!(!o.admin_sees_all);
     assert_eq!(o.max_timer_hours, 10);
@@ -630,8 +636,8 @@ async fn update_org_works_inside_a_transaction_with_an_audit_row() {
     db(&app, move |c| {
         let tx = c.transaction()?;
         let mut o = org::org(&tx, ORG_ID)?;
-        let before = json!({"timezone": o.timezone});
-        o.timezone = "Europe/Berlin".into();
+        let before = json!({"name": o.name});
+        o.name = "Berlin office".into();
         org::update_org(&tx, &o)?;
         record_at(
             &tx,
@@ -642,15 +648,11 @@ async fn update_org_works_inside_a_transaction_with_an_audit_row() {
             Subject::Org(1),
             "update",
             Some(&before),
-            Some(&json!({"timezone": o.timezone})),
+            Some(&json!({"name": o.name})),
         )?;
         tx.commit()?;
-        assert_eq!(org::org(c, ORG_ID)?.timezone, "Europe/Berlin");
+        assert_eq!(org::org(c, ORG_ID)?.name, "Berlin office");
         assert_eq!(for_subject(c, Subject::Org(1))?.len(), 1);
-        assert_eq!(
-            settings::get(c, settings::TIMEZONE)?.as_deref(),
-            Some("Europe/Berlin")
-        );
         Ok(())
     })
     .await;
@@ -660,14 +662,13 @@ async fn update_org_works_inside_a_transaction_with_an_audit_row() {
 async fn update_org_rolled_back_with_the_caller_leaves_nothing() {
     let app = App::new().await;
     db(&app, |c| {
-        let kit_before = settings::get(c, settings::TIMEZONE)?;
+        let first = org::org(c, ORG_ID)?;
         let tx = c.transaction()?;
-        let mut o = org::org(&tx, ORG_ID)?;
-        o.timezone = "Europe/Berlin".into();
+        let mut o = first.clone();
+        o.name = "Berlin office".into();
         org::update_org(&tx, &o)?;
         tx.rollback()?;
-        assert_eq!(org::org(c, ORG_ID)?.timezone, "Europe/Oslo");
-        assert_eq!(settings::get(c, settings::TIMEZONE)?, kit_before);
+        assert_eq!(org::org(c, ORG_ID)?, first);
         Ok(())
     })
     .await;
@@ -677,23 +678,23 @@ async fn update_org_rolled_back_with_the_caller_leaves_nothing() {
 async fn update_org_failures_change_nothing() {
     let app = App::new().await;
     db(&app, |c| {
-        let mut o = org::org(c, ORG_ID)?;
+        let first = org::org(c, ORG_ID)?;
         let kit_before = settings::get(c, settings::TIMEZONE)?;
-        // No such organisation: an error, and the kit setting is not written.
-        let mut missing = o.clone();
+        // No such organisation: an error, and nothing else is touched.
+        let mut missing = first.clone();
         missing.id = 99;
-        missing.timezone = "Europe/Berlin".into();
+        missing.name = "Nowhere".into();
         assert!(matches!(
             org::update_org(c, &missing),
             Err(rusqlite::Error::QueryReturnedNoRows)
         ));
-        assert_eq!(settings::get(c, settings::TIMEZONE)?, kit_before);
         // A value the schema rejects: nothing written, and the connection is
         // left outside any savepoint.
-        o.max_timer_hours = 99;
-        o.timezone = "Europe/Berlin".into();
-        assert!(org::update_org(c, &o).is_err());
-        assert_eq!(org::org(c, ORG_ID)?.timezone, "Europe/Oslo");
+        let mut bad = first.clone();
+        bad.max_timer_hours = 99;
+        bad.name = "Changed".into();
+        assert!(org::update_org(c, &bad).is_err());
+        assert_eq!(org::org(c, ORG_ID)?, first);
         assert_eq!(settings::get(c, settings::TIMEZONE)?, kit_before);
         assert!(c.is_autocommit());
         Ok(())

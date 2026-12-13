@@ -699,11 +699,12 @@ async fn list_page(
     } = list_query(uri.query());
     let user_id = user.id;
     let org_id = scope.id();
-    // Pins are the person's own, in their own organisation.
-    let pins_org = scope.home_org_id;
     let (rows, has_archived) = core
         .with_conn(move |c| {
             let projects = list(c, org_id, true)?;
+            // Pins are the person's own, in their own organisation (as the
+            // pin route has it).
+            let pins_org = org::member_org(c, user_id)?;
             let pinned: Vec<i64> = pinned(c, pins_org, user_id)?.iter().map(|p| p.id).collect();
             let mut names = c.prepare("SELECT id, name FROM clients WHERE org_id = ?1")?;
             let clients: std::collections::HashMap<i64, String> = names

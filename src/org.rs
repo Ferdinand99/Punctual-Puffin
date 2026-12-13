@@ -31,7 +31,7 @@ pub struct Org {
 }
 
 /// The organisation's time zone: the kit's `timezone` setting (which the
-/// General page and [`update_org`] write), or [`DEFAULT_TIMEZONE`] when it is
+/// General page writes), or [`DEFAULT_TIMEZONE`] when it is
 /// not set or not a zone. Every reader of the time zone goes through here.
 pub fn timezone(conn: &Connection) -> rusqlite::Result<String> {
     Ok(settings::get(conn, settings::TIMEZONE)?
@@ -101,15 +101,12 @@ pub fn create(conn: &Connection, name: &str, like: &Org) -> rusqlite::Result<i64
     Ok(conn.last_insert_rowid())
 }
 
-/// Saves the organisation. The time zone goes to the kit's `timezone`
-/// setting, where it is kept ([`timezone`]). Both writes are one unit
-/// (`db::write`), so it also works inside the caller's transaction. Fails
-/// with `QueryReturnedNoRows` when there is no organisation `org.id`.
+/// Saves the organisation's name and settings. The time zone is not the
+/// organisation's: it is the instance's (the kit's `timezone` setting, which
+/// the General page writes), so `org.timezone` is ignored here. Fails with
+/// `QueryReturnedNoRows` when there is no organisation `org.id`. A single
+/// statement, so it also works inside the caller's transaction.
 pub fn update_org(conn: &Connection, org: &Org) -> rusqlite::Result<()> {
-    crate::db::write(conn, || write_org(conn, org))
-}
-
-fn write_org(conn: &Connection, org: &Org) -> rusqlite::Result<()> {
     let rows = conn.execute(
         "UPDATE organisations
             SET name = ?2, admin_sees_all = ?3, max_timer_hours = ?4, holiday_calendar = ?5
@@ -125,7 +122,7 @@ fn write_org(conn: &Connection, org: &Org) -> rusqlite::Result<()> {
     if rows == 0 {
         return Err(rusqlite::Error::QueryReturnedNoRows);
     }
-    settings::set(conn, settings::TIMEZONE, &org.timezone)
+    Ok(())
 }
 
 /// A person who tracks time: the kit's user plus Puffin's per-person settings.

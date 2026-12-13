@@ -420,6 +420,10 @@ struct PersonPage {
     default_days: i64,
     week: i8,
     year: i16,
+    /// May save (not a viewer).
+    can_edit: bool,
+    /// May open the privacy page of a person: the instance administrator.
+    can_delete_data: bool,
 }
 
 /// The name of person `id` when they are a member of organisation `org_id`;
@@ -457,6 +461,8 @@ async fn render_person(
             default_days: DEFAULT_VACATION_DAYS,
             week: period::iso_week(today).week(),
             year: today.year(),
+            can_edit: user.can_edit(),
+            can_delete_data: user.is_admin(),
         }),
     ))
 }

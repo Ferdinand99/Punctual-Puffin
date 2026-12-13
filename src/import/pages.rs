@@ -58,6 +58,23 @@ pub fn router() -> Router<Core> {
         .route("/settings/import/run/{run}", on_get(run_page))
 }
 
+/// The person an import may link members to, when it is only the importer:
+/// an administrator of the organisation who is not the instance
+/// administrator may import time for the others only when the organisation
+/// lets administrators see everyone's time ("administrators see all").
+/// `None`: anyone in the organisation can be linked.
+fn own_only(
+    conn: &rusqlite::Connection,
+    is_admin: bool,
+    user_id: i64,
+    org_id: i64,
+) -> rusqlite::Result<Option<i64>> {
+    if is_admin {
+        return Ok(None);
+    }
+    Ok((!org::org(conn, org_id)?.admin_sees_all).then_some(user_id))
+}
+
 /// The text for an error, in the page's language.
 fn error_text(e: &ImportError) -> String {
     match e {
@@ -440,10 +457,14 @@ async fn render_map(
 ) -> ApiResult<(SignedCookieJar, HtmlTemplate<MapPage>)> {
     let tz = time_zone(core).await?;
     let sha = upload.bundle.file_sha256.clone();
+    let (is_admin, importer) = (user.is_admin(), user.id);
     let (people, before) = core
         .with_conn(move |c| {
             org::ensure_members(c)?;
-            let people = org::members(c, org_id)?;
+            let mut people = org::members(c, org_id)?;
+            if let Some(me) = own_only(c, is_admin, importer, org_id)? {
+                people.retain(|p| p.user_id == me);
+            }
             let before = super::imported_before(c, org_id, &sha)?;
             Ok((people, before))
         })
@@ -542,8 +563,20 @@ async fn map_page(
         Some(m) => m.clone(),
         None => {
             let bundle = upload.bundle.clone();
-            core.with_conn(move |c| super::default_mapping(c, org_id, &bundle))
-                .await?
+            let (is_admin, importer) = (user.is_admin(), user.id);
+            core.with_conn(move |c| {
+                let mut m = super::default_mapping(c, org_id, &bundle)?;
+                // Suggestions never name somebody the importer may not link.
+                if let Some(me) = own_only(c, is_admin, importer, org_id)? {
+                    for person in m.members.values_mut() {
+                        if *person != Some(me) {
+                            *person = None;
+                        }
+                    }
+                }
+                Ok(m)
+            })
+            .await?
         }
     };
     let page = render_map(
@@ -684,8 +717,31 @@ async fn posted_mapping(
     body: &[u8],
 ) -> ApiResult<Result<Mapping, Response>> {
     let people = people_ids(core, org_id).await?;
+    let (is_admin, importer) = (user.is_admin(), user.id);
+    let own = core
+        .with_conn(move |c| own_only(c, is_admin, importer, org_id))
+        .await?;
     match read_mapping(body, &upload.bundle, &people) {
-        Ok(m) => Ok(Ok(m)),
+        Ok(m) => match own {
+            // Only the importer may be linked: say so, and import nothing.
+            Some(me) if m.members.values().any(|p| p.is_some_and(|p| p != me)) => {
+                let text = i18n::t("import.err_only_you").to_string();
+                let page = render_map(
+                    core,
+                    user,
+                    org_id,
+                    jar,
+                    upload,
+                    &m,
+                    None,
+                    text,
+                    String::new(),
+                )
+                .await?;
+                Ok(Err((StatusCode::UNPROCESSABLE_ENTITY, page).into_response()))
+            }
+            _ => Ok(Ok(m)),
+        },
         Err(m) => {
             let text = i18n::t("import.err_unknown_person").to_string();
             let page = render_map(

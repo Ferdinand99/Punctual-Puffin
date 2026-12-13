@@ -9,8 +9,9 @@ mod common;
 
 use std::sync::Arc;
 
-use axum::http::{StatusCode, header};
-use common::{App, Web, add_org, add_user, put_in_org};
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use common::{App, HOST, Web, add_org, add_user, put_in_org};
 use jiff::Timestamp;
 use punctual_puffin::clock::ManualClock;
 use punctual_puffin::reports::{self, Format};
@@ -1269,4 +1270,323 @@ async fn the_privacy_page_of_another_person_follows_the_scope() {
         2,
         "the entries are all still there"
     );
+}
+
+#[tokio::test]
+async fn the_person_page_offers_only_what_the_viewer_may_do() {
+    let app = app().await;
+    let (fx, mut alice, mut bob, _carol) = fixture(&app).await;
+    let mut vera = Web::new(&app, "vera", "viewer").await;
+    let v = uid(&app, "vera").await;
+    put_in_org(&app, v, 2, true).await;
+    // The instance administrator: save and the privacy page.
+    let page = alice
+        .get(&format!("/settings/org/people/{}", fx.carol))
+        .await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    assert!(page.body.contains("delete-data"), "{}", page.body);
+    assert!(page.body.contains(">Save<"), "{}", page.body);
+    // An organisation administrator who is an editor: save, no privacy page
+    // (it answers 403).
+    let page = bob.get(&format!("/settings/org/people/{}", fx.bob)).await;
+    assert!(!page.body.contains("delete-data"), "{}", page.body);
+    assert!(page.body.contains(">Save<"), "{}", page.body);
+    // A viewer who administers: read only.
+    let page = vera.get(&format!("/settings/org/people/{v}")).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    assert!(!page.body.contains("delete-data"), "{}", page.body);
+    assert!(!page.body.contains(">Save<"), "{}", page.body);
+}
+
+async fn n(app: &App, sql: String) -> i64 {
+    db(app, move |c| c.query_row(&sql, [], |r| r.get::<_, i64>(0))).await
+}
+
+const BOUNDARY: &str = "puffin-test-boundary-5c2a";
+
+/// A multipart upload with a file that is no export (it never gets read when
+/// the request is refused).
+fn multipart() -> Request<Body> {
+    let mut body = format!(
+        "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"export.zip\"\r\nContent-Type: application/zip\r\n\r\n"
+    )
+    .into_bytes();
+    body.extend_from_slice(b"PK\x03\x04notreally");
+    body.extend_from_slice(format!("\r\n--{BOUNDARY}--\r\n").as_bytes());
+    Request::post("/settings/import")
+        .header(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={BOUNDARY}"),
+        )
+        .header(header::ORIGIN, format!("http://{HOST}"))
+        .body(Body::from(body))
+        .unwrap()
+}
+
+// ---------------------------------------------------------------------------
+// Review probes of task 4
+// ---------------------------------------------------------------------------
+
+/// P1: an editor without the flag gets 403 on every org-admin write.
+#[tokio::test]
+async fn review_p1_editor_without_flag_is_refused_on_every_write() {
+    let app = app().await;
+    let (fx, _alice, _bob, mut carol) = fixture(&app).await;
+    let person = format!("/settings/org/people/{}", fx.carol);
+    let res = carol.post(&person, &[("target", "30")]).await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN, "person POST");
+    let res = carol.send(multipart()).await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN, "upload: {}", res.body);
+    for path in [
+        "/settings/import/0123456789abcdef0123456789abcdef",
+        "/settings/import/0123456789abcdef0123456789abcdef/apply",
+    ] {
+        let res = carol.post(path, &[]).await;
+        assert_eq!(res.status, StatusCode::FORBIDDEN, "{path}");
+    }
+    for path in [
+        "/settings/import/0123456789abcdef0123456789abcdef",
+        "/settings/import/run/1",
+    ] {
+        assert_eq!(
+            carol.get(path).await.status,
+            StatusCode::FORBIDDEN,
+            "{path}"
+        );
+    }
+    assert_eq!(
+        n(&app, "SELECT COUNT(*) FROM member_targets".into()).await,
+        0
+    );
+}
+
+/// P2: an org admin with the viewer role cannot upload, check or apply.
+#[tokio::test]
+async fn review_p2_viewer_org_admin_cannot_import() {
+    let app = app().await;
+    let _fx = fixture(&app).await;
+    let mut vera = Web::new(&app, "vera", "viewer").await;
+    let v = uid(&app, "vera").await;
+    put_in_org(&app, v, 2, true).await;
+    assert_eq!(vera.get("/settings/import").await.status, StatusCode::OK);
+    let res = vera.send(multipart()).await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN, "upload: {}", res.body);
+    for path in [
+        "/settings/import/0123456789abcdef0123456789abcdef",
+        "/settings/import/0123456789abcdef0123456789abcdef/apply",
+    ] {
+        assert_eq!(
+            vera.post(path, &[]).await.status,
+            StatusCode::FORBIDDEN,
+            "{path}"
+        );
+    }
+    // Privacy page of another person: instance admins only.
+    let res = vera
+        .post(&format!("/settings/org/people/{v}/delete-data"), &[])
+        .await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN);
+}
+
+/// P3: the instance admin switched to org 2 edits org 2, not org 1.
+#[tokio::test]
+async fn review_p3_switched_admin_edits_org_two_only() {
+    let app = app().await;
+    let (fx, mut alice, _bob, _carol) = fixture(&app).await;
+    let before1 = n(
+        &app,
+        "SELECT COUNT(*) FROM audit_log WHERE org_id = 1".into(),
+    )
+    .await;
+    let name1: String = db(&app, |c| {
+        c.query_row("SELECT name FROM organisations WHERE id = 1", [], |r| {
+            r.get(0)
+        })
+    })
+    .await;
+    alice.post("/org/switch", &[("org", "2")]).await;
+    let res = alice
+        .post(
+            "/settings/org",
+            &[
+                ("name", "Kurs AS"),
+                ("max_timer_hours", "9"),
+                ("holiday_calendar", "none"),
+            ],
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    let (n1, n2, h2): (String, String, i64) = db(&app, |c| {
+        Ok((
+            c.query_row("SELECT name FROM organisations WHERE id = 1", [], |r| {
+                r.get(0)
+            })?,
+            c.query_row("SELECT name FROM organisations WHERE id = 2", [], |r| {
+                r.get(0)
+            })?,
+            c.query_row(
+                "SELECT max_timer_hours FROM organisations WHERE id = 2",
+                [],
+                |r| r.get(0),
+            )?,
+        ))
+    })
+    .await;
+    assert_eq!(n1, name1);
+    assert_eq!(n2, "Kurs AS");
+    assert_eq!(h2, 9);
+    assert_eq!(
+        n(
+            &app,
+            "SELECT COUNT(*) FROM audit_log WHERE org_id = 1".into()
+        )
+        .await,
+        before1,
+        "nothing audited in org 1"
+    );
+    assert_eq!(
+        n(
+            &app,
+            format!(
+                "SELECT COUNT(*) FROM audit_log WHERE org_id = 2 AND subject_kind = 'org' AND actor_user_id = {}",
+                fx.alice
+            )
+        )
+        .await,
+        1
+    );
+    // The org-1 person is not found while switched (read and write).
+    let carols = format!("/settings/org/people/{}", fx.carol);
+    assert_eq!(alice.get(&carols).await.status, StatusCode::NOT_FOUND);
+    let res = alice.post(&carols, &[("target", "10")]).await;
+    assert_eq!(res.status, StatusCode::NOT_FOUND);
+    // bob's settings in org 2 can be saved by the switched admin.
+    let bobs = format!("/settings/org/people/{}", fx.bob);
+    let res = alice.post(&bobs, &[("target", "20")]).await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    assert_eq!(
+        n(
+            &app,
+            format!(
+                "SELECT COUNT(*) FROM audit_log WHERE subject_user_id = {} AND org_id = 1",
+                fx.bob
+            )
+        )
+        .await,
+        0
+    );
+    // An unknown person id.
+    assert_eq!(
+        alice.get("/settings/org/people/9999").await.status,
+        StatusCode::NOT_FOUND
+    );
+}
+
+/// P4: an import run of org 1 is not found for the org-2 admin.
+#[tokio::test]
+async fn review_p4_foreign_run_is_not_found() {
+    let app = app().await;
+    let (fx, mut alice, mut bob, _carol) = fixture(&app).await;
+    app.exec(format!(
+        "INSERT INTO imports (org_id, kind, started_by, started_at, finished_at, file_sha256, status)
+         VALUES (1, 'solidtime', {}, '2026-12-01T10:00:00Z', '2026-12-01T10:00:00Z', 'abc', 'done')",
+        fx.alice
+    ))
+    .await;
+    let run = app.count("SELECT MAX(id) FROM imports").await;
+    assert_eq!(
+        bob.get(&format!("/settings/import/run/{run}")).await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        alice
+            .get(&format!("/settings/import/run/{run}"))
+            .await
+            .status,
+        StatusCode::OK
+    );
+    let page = bob.get("/settings/import").await;
+    assert!(!page.body.contains(&format!("/settings/import/run/{run}")));
+}
+
+/// P5: zones are the person's own; another person's zone is 404, also for the
+/// switched admin; a foreign project or tag is refused on a zone.
+#[tokio::test]
+async fn review_p5_zones_stay_personal() {
+    let app = app().await;
+    let (_fx, mut alice, mut bob, _carol) = fixture(&app).await;
+    let p1 = row_in(&app, "projects", 1, "Praksis").await;
+    let p2 = row_in(&app, "projects", 2, "Kurs").await;
+    let t2 = row_in(&app, "tags", 2, "kveld").await;
+    let res = alice.post("/zones/new", &[("name", "Alices sone")]).await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER);
+    let res = bob.post("/zones/new", &[("name", "Bobs sone")]).await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER);
+    let az = app
+        .count("SELECT id FROM zones WHERE name = 'Alices sone'")
+        .await;
+    let bz = app
+        .count("SELECT id FROM zones WHERE name = 'Bobs sone'")
+        .await;
+    for path in [format!("/zones/{az}"), format!("/zones/{az}/ha")] {
+        assert_eq!(bob.get(&path).await.status, StatusCode::NOT_FOUND, "{path}");
+    }
+    assert_eq!(
+        bob.post(&format!("/zones/{az}"), &[("name", "x")])
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        bob.post(&format!("/zones/{az}/delete"), &[]).await.status,
+        StatusCode::NOT_FOUND
+    );
+    alice.post("/org/switch", &[("org", "2")]).await;
+    for path in [format!("/zones/{bz}"), format!("/zones/{bz}/ha")] {
+        assert_eq!(
+            alice.get(&path).await.status,
+            StatusCode::NOT_FOUND,
+            "{path}"
+        );
+    }
+    assert_eq!(
+        alice.post(&format!("/zones/{bz}/delete"), &[]).await.status,
+        StatusCode::NOT_FOUND
+    );
+    // Switched, alice gives her own zone the other organisation's project
+    // and tag: refused, nothing stored.
+    let p2s = p2.to_string();
+    let t2s = t2.to_string();
+    let res = alice
+        .post(
+            &format!("/zones/{az}"),
+            &[
+                ("name", "Alices sone"),
+                ("project_id", &p2s),
+                ("tags", "1"),
+                ("tag_id", &t2s),
+            ],
+        )
+        .await;
+    assert_ne!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    assert_eq!(
+        app.count("SELECT COUNT(*) FROM zones WHERE project_id IS NOT NULL")
+            .await,
+        0
+    );
+    // Bob gives his zone an org-1 project: refused.
+    let p1s = p1.to_string();
+    let res = bob
+        .post(
+            &format!("/zones/{bz}"),
+            &[("name", "Bobs sone"), ("project_id", &p1s)],
+        )
+        .await;
+    assert_ne!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    assert_eq!(
+        app.count("SELECT COUNT(*) FROM zones WHERE project_id IS NOT NULL")
+            .await,
+        0
+    );
+    let _ = (p1, bz);
 }

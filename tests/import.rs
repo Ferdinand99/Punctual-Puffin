@@ -1973,3 +1973,87 @@ async fn an_org_admin_who_is_an_editor_imports_into_their_own_org() {
     // Nobody else's upload is bob's: the administrator cannot open it.
     assert_eq!(admin.get(&map_url).await.status, StatusCode::SEE_OTHER);
 }
+
+#[tokio::test]
+async fn an_org_admin_imports_for_colleagues_only_when_admins_see_all() {
+    let app = app().await;
+    let mut admin = Web::new(&app, "admin", "admin").await;
+    let mut bob = Web::new(&app, "bob", "editor").await;
+    let b = app
+        .count("SELECT id FROM users WHERE username = 'bob'")
+        .await;
+    let kim = add_user(&app, "kim", "editor").await;
+    let second = add_org(&app, "Andre").await;
+    put_in_org(&app, b, second, true).await;
+    put_in_org(&app, kim, second, false).await;
+    app.exec(format!(
+        "UPDATE organisations SET admin_sees_all = 0 WHERE id = {second}"
+    ))
+    .await;
+    let res = bob.send(multipart(&Export::standard().zip(), true)).await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    let map_url = res.header("location").to_string();
+    let (f1, f2) = (format!("m-{}", member(1)), format!("m-{}", member(2)));
+    // Only bob himself is on offer, and nobody else is suggested.
+    let page = bob.get(&map_url).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    assert!(
+        page.body.contains(&format!("<option value=\"{b}\"")),
+        "{}",
+        page.body
+    );
+    assert!(
+        !page.body.contains(&format!("<option value=\"{kim}\"")),
+        "{}",
+        page.body
+    );
+    // Linking a colleague is refused with a clear message, nothing imported.
+    let (kim_s, b_s) = (kim.to_string(), b.to_string());
+    let res = bob
+        .post(
+            &map_url,
+            &[(f1.as_str(), kim_s.as_str()), (f2.as_str(), "")],
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", res.body);
+    assert!(res.body.contains("Only you can be linked"), "{}", res.body);
+    let res = bob
+        .post(
+            &format!("{map_url}/apply"),
+            &[(f1.as_str(), kim_s.as_str()), (f2.as_str(), "")],
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", res.body);
+    assert_eq!(app.count("SELECT COUNT(*) FROM time_entries").await, 0);
+    // Himself is fine.
+    let res = bob
+        .post(&map_url, &[(f1.as_str(), b_s.as_str()), (f2.as_str(), "")])
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    // With "administrators see all" on, colleagues can be linked.
+    app.exec(format!(
+        "UPDATE organisations SET admin_sees_all = 1 WHERE id = {second}"
+    ))
+    .await;
+    let res = bob
+        .post(
+            &map_url,
+            &[(f1.as_str(), kim_s.as_str()), (f2.as_str(), "")],
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    // The instance administrator may always, also with it off.
+    app.exec(format!(
+        "UPDATE organisations SET admin_sees_all = 0 WHERE id = {second}"
+    ))
+    .await;
+    admin
+        .post("/org/switch", &[("org", &second.to_string())])
+        .await;
+    let res = admin.send(multipart(&Export::standard().zip(), true)).await;
+    let url = res.header("location").to_string();
+    let res = admin
+        .post(&url, &[(f1.as_str(), kim_s.as_str()), (f2.as_str(), "")])
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+}
