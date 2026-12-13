@@ -40,14 +40,16 @@ would move a keyboard user around without asking.
 
 While you work in another organisation:
 
-- A notice at the top of every page says whose organisation it is and has a button back to your own. Everything on
-  the pages, the number beside **Needs a look** included, then belongs to that organisation, not to yours.
+- A notice at the top of every page says whose organisation it is and has a button back to your own. The server
+  puts it in the page, so it is there without JavaScript too. The people, projects, clients, tags and time on the
+  pages, and the number beside **Needs a look**, then belong to that organisation, not to yours.
 - You are an administrator there: you see its people and projects and can correct their time.
 - What you change in someone else's time is marked, and they are asked to approve it, exactly as in your own
   organisation.
-- Your own things (your zones, keys and settings) stay yours.
+- Your own things stay yours: your zones, webhook keys, **Me**, **Security** and the Garmin settings.
 
-The choice lasts until you choose again or sign out. Signing in again always starts in your own organisation. Nobody
+The choice lasts until you choose again or sign out. After you sign out, the next sign-in starts in your own
+organisation. If a session simply expires, the choice is still there when the same person signs in again. Nobody
 but an instance administrator can switch, and a changed or old choice is ignored.
 
 ## Move to own organisation

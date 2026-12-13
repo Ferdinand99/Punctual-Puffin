@@ -17,9 +17,13 @@
         it): a select that switched on every arrow key would move a keyboard
         user around without asking.
       - Away from their own organisation, a notice at the top of the page
-        says whose organisation it is, and a button goes home.
+        says whose organisation it is, and a button goes home. The server
+        puts it in the page (src/scope.rs), so it is there without
+        JavaScript; this script only builds it when it is missing.
       The answer is kept for the tab (sessionStorage), so a new page draws
-      the menu and the notice at once; the fresh answer replaces it. */
+      the menu at once; the fresh answer replaces it. The kept answer is
+      dropped on a page without the menu (sign-in, setup), when signing out or
+      switching, and when the answer is a redirect to the sign-in page. */
 (function () {
   var d = document;
   var asking = false;
@@ -124,10 +128,19 @@
   }
 
   function banner(info) {
+    /* The server puts the notice in the page (no JavaScript needed), so there is
+       nothing to build when it is there; it goes when the answer says the
+       viewer is back home. */
     var old = d.querySelector("[data-pf-org-banner]");
-    if (old) old.remove();
     var main = d.getElementById("main");
-    if (!main || !info || !info.foreign || !info.banner) return;
+    if (!main) return;
+    /* No answer yet (or none at all): the page stays as the server made it. */
+    if (!info) return;
+    if (!info.foreign || !info.banner) {
+      if (old) old.remove();
+      return;
+    }
+    if (old) return;
     var box = el("div", "callout status-info pf-org-banner");
     box.setAttribute("data-pf-org-banner", "");
     var ns = "http://www.w3.org/2000/svg";
@@ -183,15 +196,23 @@
   }
 
   function askOrg() {
-    if (!d.getElementById("side")) return;
+    /* A page without the menu (sign-in, setup) is where the next person
+       comes in: nothing of the last answer is kept. */
+    if (!d.getElementById("side")) {
+      remember(null);
+      return;
+    }
     draw(remembered());
     if (askingOrg || !window.fetch) return;
     askingOrg = true;
     fetch("/org/current", { credentials: "same-origin", headers: { Accept: "application/json" } })
       .then(function (r) {
-        if (r.ok) return r.json();
-        /* Signed out: nothing of the last answer applies. */
-        if (r.status === 401 || r.status === 403) remember(null);
+        var json = (r.headers.get("content-type") || "").indexOf("json") >= 0;
+        if (r.ok && !r.redirected && json) return r.json();
+        /* Signed out (a redirect to the sign-in page, or a refusal): nothing of
+           the last answer applies, and nobody's menu is drawn. */
+        remember(null);
+        if (r.redirected || r.status === 401 || r.status === 403) draw(null);
         return undefined;
       })
       .then(function (info) {
@@ -218,9 +239,11 @@
     if (e.target === d.body || (e.detail && e.detail.boosted)) again();
   });
   d.addEventListener("submit", function (e) {
-    /* Signing out takes the organisations' names with it. */
+    /* Signing out takes the organisations' names with it, and a switch makes
+       the last answer wrong at once. */
     var f = e.target;
-    if (f && f.getAttribute && f.getAttribute("action") === "/logout") remember(null);
+    var action = f && f.getAttribute ? f.getAttribute("action") : "";
+    if (action === "/logout" || action === "/org/switch") remember(null);
   });
   window.addEventListener("pageshow", function (e) {
     if (e.persisted) again();

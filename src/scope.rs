@@ -185,7 +185,7 @@ pub fn router() -> Router<Core> {
 
 /// `GET /org/current`: what the side menu (`static/puffin-shell.js`) needs.
 ///
-/// `{"name", "foreign", "org_admin", "home_id", "label", "switch",
+/// `{"user_id", "name", "foreign", "org_admin", "home_id", "label", "switch",
 /// "choices": [{"id", "name", "selected"}]}`, and for an instance
 /// administrator in another organisation also `"banner"` and `"back"`, the
 /// texts of the notice at the top of the page and of its way home.
@@ -226,6 +226,7 @@ async fn current(
         Vec::new()
     };
     let mut answer = json!({
+        "user_id": user.id,
         "name": scope.org.name,
         "foreign": scope.foreign,
         "org_admin": scope.org_admin,
@@ -235,18 +236,122 @@ async fn current(
         "choices": choices,
     });
     if scope.foreign {
-        answer["banner"] = json!(i18n::tf(
-            "org.viewing",
-            &[
-                ("name", &scope.org.name),
-                ("review", i18n::t("review.title")),
-            ],
-        ));
+        answer["banner"] = json!(banner_text(&scope));
         if let Some(home) = home {
-            answer["back"] = json!(i18n::tf("org.back", &[("name", &home.name)]));
+            answer["back"] = json!(back_text(&home));
         }
     }
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(answer)).into_response())
+}
+
+/// The words of the notice in another organisation (`org.viewing`).
+fn banner_text(scope: &OrgScope) -> String {
+    i18n::tf(
+        "org.viewing",
+        &[
+            ("name", &scope.org.name),
+            ("review", i18n::t("review.title")),
+        ],
+    )
+}
+
+/// The words of the button back home (`org.back`).
+fn back_text(home: &Org) -> String {
+    i18n::tf("org.back", &[("name", &home.name)])
+}
+
+fn escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// The notice at the top of a page in another organisation, as markup. The
+/// same elements `static/puffin-shell.js` would build, so that script leaves
+/// it alone when it is there.
+fn banner_html(scope: &OrgScope, home: Option<&Org>) -> String {
+    let back = home.map_or_else(String::new, |home| {
+        format!(
+            "<form class=\"pf-org-back\" method=\"post\" action=\"/org/switch\" hx-boost=\"false\">\
+             <input type=\"hidden\" name=\"org\" value=\"{}\">\
+             <button class=\"btn btn-secondary btn-sm\" type=\"submit\">{}</button></form>",
+            scope.home_org_id,
+            escape(&back_text(home)),
+        )
+    });
+    format!(
+        "<div class=\"callout status-info pf-org-banner\" data-pf-org-banner>\
+         <svg class=\"icon\" aria-hidden=\"true\"><use href=\"/static/icons.svg#info\"></use></svg>\
+         <div class=\"callout-body\"><p class=\"pf-org-banner-text\">{}</p>{back}</div></div>",
+        escape(&banner_text(scope)),
+    )
+}
+
+/// The biggest page the banner is put into.
+const BANNER_PAGE_LIMIT: usize = 8 * 1024 * 1024;
+
+/// Puts the notice of [`banner_html`] at the top of every page of an instance
+/// administrator who works in another organisation, so it is there without
+/// JavaScript too. A request that does not carry the choice cookie, and an
+/// answer that is not a page with a main area, are passed on untouched.
+pub async fn banner(State(core): State<Core>, request: Request, next: Next) -> Response {
+    let has_choice = request
+        .headers()
+        .get_all(header::COOKIE)
+        .iter()
+        .any(|v| v.to_str().is_ok_and(|v| v.contains(ORG_COOKIE)));
+    if !has_choice {
+        return next.run(request).await;
+    }
+    let (mut parts, body) = request.into_parts();
+    let scope = OrgScope::from_request_parts(&mut parts, &core)
+        .await
+        .ok()
+        .filter(|scope| scope.foreign);
+    let response = next.run(Request::from_parts(parts, body)).await;
+    let Some(scope) = scope else {
+        return response;
+    };
+    let is_page = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("text/html"));
+    if !is_page {
+        return response;
+    }
+    let (mut head, body) = response.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, BANNER_PAGE_LIMIT).await else {
+        return (head.status, "page too large").into_response();
+    };
+    let home_id = scope.home_org_id;
+    let home = core
+        .with_conn(move |c| org::get(c, home_id))
+        .await
+        .ok()
+        .flatten();
+    let placed = std::str::from_utf8(&bytes).ok().and_then(|page| {
+        let main = page.find("<main id=\"main\"")?;
+        let at = main + page[main..].find('>')? + 1;
+        Some(format!(
+            "{}{}{}",
+            &page[..at],
+            banner_html(&scope, home.as_ref()),
+            &page[at..]
+        ))
+    });
+    let bytes = placed.map_or(bytes, |page| page.into_bytes().into());
+    head.headers.remove(header::CONTENT_LENGTH);
+    Response::from_parts(head, axum::body::Body::from(bytes))
 }
 
 /// `POST /org/switch` with `org=<id>`: an instance administrator chooses the

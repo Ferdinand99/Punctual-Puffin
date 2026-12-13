@@ -1674,3 +1674,92 @@ async fn the_org_page_has_a_plain_form_switch_for_the_admin() {
             .contains("/org/switch")
     );
 }
+
+#[tokio::test]
+async fn org_current_names_the_user_it_answers_for() {
+    let app = app().await;
+    let (fx, mut alice, mut bob, _carol) = fixture(&app).await;
+    assert_eq!(alice.get("/org/current").await.json()["user_id"], fx.alice);
+    assert_eq!(bob.get("/org/current").await.json()["user_id"], fx.bob);
+}
+
+#[tokio::test]
+async fn the_banner_is_in_the_page_without_javascript() {
+    let app = app().await;
+    let (_fx, mut alice, mut bob, _carol) = fixture(&app).await;
+    // At home: none.
+    let home = alice.get("/").await.body;
+    assert!(!home.contains("data-pf-org-banner"), "{home}");
+    alice.post("/org/switch", &[("org", "2")]).await;
+    for path in [
+        "/",
+        "/entries",
+        "/settings/projects",
+        "/settings/org",
+        "/settings/general",
+    ] {
+        let res = alice.get(path).await;
+        assert_eq!(res.status, StatusCode::OK, "{path}");
+        let body = res.body;
+        assert_eq!(
+            body.matches("data-pf-org-banner").count(),
+            1,
+            "{path}: one banner"
+        );
+        // Inside the page's main area, naming the organisation and the way
+        // home.
+        let main = body.find("<main id=\"main\"").expect(path);
+        let banner = body.find("data-pf-org-banner").unwrap();
+        assert!(main < banner, "{path}: the banner is inside main");
+        assert!(
+            body.contains("the organisation Andre, not your own"),
+            "{path}"
+        );
+        assert!(body.contains("Back to Punctual Puffin"), "{path}");
+        assert!(body.contains("action=\"/org/switch\""), "{path}");
+        // Told what is and is not this organisation's.
+        assert!(body.contains("your own zones, keys"), "{path}");
+    }
+    // Other people and a JSON answer get none.
+    assert!(!bob.get("/").await.body.contains("data-pf-org-banner"));
+    assert!(
+        !alice
+            .get("/org/current")
+            .await
+            .body
+            .contains("data-pf-org-banner")
+    );
+    // In Norwegian, and the name is escaped.
+    let res = alice
+        .send(
+            Request::get("/")
+                .header(header::ACCEPT_LANGUAGE, "nb")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert!(
+        res.body.contains("Du ser på organisasjonen Andre"),
+        "{}",
+        res.body
+    );
+    assert!(res.body.contains("Tilbake til Punctual Puffin"));
+    assert!(res.body.contains("Dine egne soner, nøkler"));
+    // Back home removes it.
+    alice.post("/org/switch", &[("org", "1")]).await;
+    assert!(!alice.get("/").await.body.contains("data-pf-org-banner"));
+}
+
+#[tokio::test]
+async fn an_organisation_name_is_escaped_in_the_banner() {
+    let app = app().await;
+    let (_fx, mut alice, _bob, _carol) = fixture(&app).await;
+    app.exec("UPDATE organisations SET name = 'A <b>&\"x\"' WHERE id = 2".to_string())
+        .await;
+    alice.post("/org/switch", &[("org", "2")]).await;
+    let body = alice.get("/").await.body;
+    let at = body.find("data-pf-org-banner").unwrap();
+    let banner = &body[at..at + 900];
+    assert!(banner.contains("A &lt;b&gt;&amp;&quot;x&quot;"), "{banner}");
+    assert!(!banner.contains("<b>"), "{banner}");
+}

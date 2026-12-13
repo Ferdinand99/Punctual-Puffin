@@ -165,6 +165,8 @@ pub fn router(puffin: Puffin) -> Router {
         .merge(workouts::pages::router())
         .merge(import::pages::router())
         .merge(kit_pages::router())
+        // Inside the sign-in check, so the notice can see who is signed in.
+        .route_layer(from_fn_with_state(core.clone(), scope::banner))
         .route_layer(from_fn_with_state(core.clone(), guard::require_auth));
     // Programs, not browsers: the machine headers on every answer.
     let machines = machine(hook_routes());
