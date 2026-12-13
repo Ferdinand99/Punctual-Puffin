@@ -21,7 +21,9 @@ use punctual_puffin::db::MIGRATIONS;
 use punctual_puffin::hooks::keys::{self, HookKind};
 use punctual_puffin::import::solidtime::{SClient, SEntry, SMember, SProject, STag};
 use punctual_puffin::import::{self, Bundle, ImportError, Mapping};
+use punctual_puffin::org;
 use punctual_puffin::org_split::{self, Blocker, Named, SplitError, SplitPlan, SplitReport};
+use punctual_puffin::workouts::{self, Origin, WorkoutIn};
 use punctual_puffin::zones::ticker;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, params};
@@ -1480,63 +1482,63 @@ async fn mismatches_finds_every_kind_of_reference_across_organisations() {
     let cases: Vec<(String, &str)> = vec![
         (
             format!("UPDATE time_entries SET org_id = 1 WHERE id = {E_BOB_MEETING}"),
-            "entry 201",
+            "time_entries 201 (org_id)",
         ),
         (
             format!("UPDATE time_entries SET project_id = {PRAKSIS} WHERE id = {E_BOB_MEETING}"),
-            "entry 201",
+            "time_entries 201 (project_id)",
         ),
         (
             format!("UPDATE time_entries SET task_id = 2 WHERE id = {E_BOB_MEETING}"),
-            "entry 201",
+            "time_entries 201 (task_id)",
         ),
         (
             format!("INSERT INTO entry_tags (entry_id, tag_id) VALUES ({E_BOB_MEETING}, {UBRUKT})"),
-            "entry 201",
+            "entry_tags",
         ),
         (
             format!("UPDATE time_entries SET zone_id = {ALICE_ZONE} WHERE id = {E_BOB_ZONE}"),
-            "entry 203",
+            "time_entries 203 (zone_id)",
         ),
         (
             format!("UPDATE time_entries SET taken_over_by = {E_ALICE} WHERE id = {E_BOB_MEETING}"),
-            "entry 201",
+            "time_entries 201 (taken_over_by)",
         ),
         (
             format!("UPDATE zones SET org_id = 1 WHERE id = {BOB_ZONE}"),
-            "zone 1",
+            "zones 1 (org_id)",
         ),
         (
             format!("UPDATE zones SET project_id = {TRENING} WHERE id = {BOB_ZONE}"),
-            "zone 1",
+            "zones 1 (project_id)",
         ),
         (
             format!("INSERT INTO zone_tags (zone_id, tag_id) VALUES ({BOB_ZONE}, {UBRUKT})"),
-            "zone 1",
+            "zone_tags",
         ),
         (
             format!("UPDATE projects SET client_id = {KUNDE_C} WHERE id = {praksis}"),
-            "project",
+            "projects",
         ),
         (
             format!("UPDATE members SET workout_project_id = {TRENING} WHERE user_id = {bob}"),
-            "member",
+            "members",
         ),
         (
             format!("INSERT INTO pinned_projects (user_id, project_id) VALUES ({bob}, {TRENING})"),
-            "pin",
+            "pinned_projects",
         ),
         (
             format!("UPDATE absences SET org_id = 1 WHERE user_id = {bob}"),
-            "absence",
+            "absences",
         ),
         (
             format!("UPDATE exports SET org_id = 1 WHERE subject_user_id = {bob}"),
-            "export",
+            "exports",
         ),
         (
             format!("UPDATE workouts SET entry_id = {E_ALICE} WHERE user_id = {bob}"),
-            "workout",
+            "workouts",
         ),
         (
             format!(
@@ -1584,6 +1586,164 @@ async fn mismatches_finds_every_kind_of_reference_across_organisations() {
         assert!(!found.is_empty(), "{sql}");
     }
     assert_eq!(mismatches_of(&app).await, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_changed_hour_is_found_even_when_the_totals_are_the_same() {
+    // A trigger that rewrites a description while the split moves the
+    // person's entries: no start, end or count changes, so only a check per
+    // row sees it.
+    let (app, _) = app().await;
+    let ids = fixture(&app).await;
+    app.exec(
+        "CREATE TRIGGER split_probe AFTER UPDATE OF org_id ON time_entries
+         BEGIN UPDATE time_entries SET description = description || '!' WHERE id = NEW.id; END;"
+            .into(),
+    )
+    .await;
+    let before = fingerprint(&app).await;
+    match split(&app, ids.alice, ids.bob, "Bobs org").await {
+        Err(SplitError::Integrity(list)) => {
+            assert!(list.iter().any(|m| m.contains("changed")), "{list:?}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(before, fingerprint(&app).await);
+    // Two entries that trade their times are found too.
+    app.exec("DROP TRIGGER split_probe".into()).await;
+    assert_eq!(
+        app.count(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name = 'split_probe'"
+        )
+        .await,
+        0
+    );
+    app.exec(format!(
+        "CREATE TRIGGER split_probe_swap AFTER UPDATE OF org_id ON time_entries WHEN NEW.id = {E_BOB_MEETING}
+         BEGIN
+            UPDATE time_entries SET start_at = '2026-12-08T07:00:00Z', end_at = '2026-12-08T15:30:00Z'
+             WHERE id = {E_BOB_MEETING};
+            UPDATE time_entries SET start_at = '2026-12-07T07:00:00Z', end_at = '2026-12-07T11:00:00Z'
+             WHERE id = {E_BOB_COURSE};
+         END;"
+    ))
+    .await;
+    assert!(matches!(
+        split(&app, ids.alice, ids.bob, "Bobs org").await,
+        Err(SplitError::Integrity(_))
+    ));
+    assert_eq!(before, fingerprint(&app).await);
+}
+
+#[tokio::test]
+async fn the_split_row_records_which_copy_belongs_to_which_original() {
+    let (app, _) = app().await;
+    let ids = fixture(&app).await;
+    let new = split_bob(&app, &ids).await;
+    let praksis = project_in(&app, "Praksis", new).await;
+    let hjemme = tag_in(&app, "hjemme", new).await;
+    let kunde_a = one(
+        &app,
+        format!("SELECT id FROM clients WHERE name = 'Kunde A' AND org_id = {new}"),
+    )
+    .await;
+    let task_1 = one(
+        &app,
+        format!("SELECT id FROM tasks WHERE project_id = {praksis} AND name = 'Oppgave 1'"),
+    )
+    .await;
+    let task_2 = one(
+        &app,
+        format!("SELECT id FROM tasks WHERE project_id = {praksis} AND name = 'Oppgave 2'"),
+    )
+    .await;
+    let rows = strings(
+        &app,
+        "SELECT after_json FROM audit_log WHERE action IN ('split_in', 'split_out') ORDER BY action"
+            .into(),
+    )
+    .await;
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        let after: serde_json::Value = serde_json::from_str(&row).unwrap();
+        assert_eq!(
+            after["copied"],
+            serde_json::json!({
+                "clients": { "1": kunde_a },
+                "projects": { "1": praksis },
+                "tasks": { "1": task_1, "2": task_2 },
+                "tags": { "1": hjemme },
+            })
+        );
+        assert_eq!(
+            after["moved"],
+            serde_json::json!({ "clients": [2], "projects": [2], "tags": [2] })
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_preview_is_one_read_and_leaves_the_connection_as_it_was() {
+    let (app, _) = app().await;
+    let ids = fixture(&app).await;
+    let bob = ids.bob;
+    let (outside, inside) = db(&app, move |c| {
+        let outside = (org_split::plan(c, bob)?, c.is_autocommit());
+        // Inside a caller's own transaction it joins it and leaves it open.
+        c.execute_batch("BEGIN")?;
+        let inside = (org_split::plan(c, bob)?, c.is_autocommit());
+        c.execute_batch("ROLLBACK")?;
+        Ok((outside, inside))
+    })
+    .await;
+    assert!(outside.1);
+    assert!(!inside.1);
+    assert_eq!(outside.0, inside.0);
+}
+
+#[tokio::test]
+async fn a_workout_taken_in_with_a_member_read_before_the_split_lands_in_the_new_org() {
+    // The workout hook reads the member, then writes. A split that commits
+    // in between must not make the workout fail: the write reads the person
+    // again.
+    let (app, _) = app().await;
+    let ids = fixture(&app).await;
+    let bob = ids.bob;
+    let stale = db(&app, move |c| org::member(c, bob)).await.unwrap();
+    assert_eq!(stale.org_id, 1);
+    let new = split_bob(&app, &ids).await;
+    let praksis = project_in(&app, "Praksis", new).await;
+    let w = WorkoutIn {
+        external_id: Some("1000000042".into()),
+        start: utc("2026-12-10T05:00:00Z"),
+        duration_s: 1800,
+        activity_type: "running".into(),
+        name: "Testløp".into(),
+    };
+    let result = db(&app, move |c| {
+        Ok(workouts::intake(c, bob, &stale, Origin::Garmin, &w, now()).unwrap())
+    })
+    .await;
+    assert_eq!(result.0, workouts::IntakeStatus::Created);
+    assert_eq!(
+        strings(
+            &app,
+            format!(
+                "SELECT org_id || '|' || project_id FROM time_entries WHERE id = {}",
+                result.1.unwrap()
+            )
+        )
+        .await,
+        [format!("{new}|{praksis}")]
+    );
+    assert_eq!(
+        one(
+            &app,
+            "SELECT COUNT(*) FROM time_entries WHERE source = 'workout' AND org_id = 1".into()
+        )
+        .await,
+        0
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1904,4 +2064,90 @@ fn every_table_is_decided_on() {
             .unwrap();
         assert!(!cols.iter().any(|c| c.contains("org")), "{table}: {cols:?}");
     }
+}
+
+/// Every column that holds an organisation, or points at a row that belongs
+/// to one, is decided on in `org_split::ORG_COLUMNS` (and so checked by
+/// `mismatches`, or recorded as needing no check), so a column added to a
+/// table later cannot slip past the split unnoticed.
+#[test]
+fn every_org_column_is_decided_on() {
+    let mut kit = Connection::open_in_memory().unwrap();
+    apply_migrations_with(&mut kit, &KIT_ONLY).unwrap();
+    let kit_tables = table_names(&kit);
+    let mut full = Connection::open_in_memory().unwrap();
+    apply_migrations_with(&mut full, &MIGRATIONS).unwrap();
+
+    // What belongs to an organisation (or is one).
+    let scoped = [
+        "organisations",
+        "clients",
+        "projects",
+        "tasks",
+        "tags",
+        "zones",
+        "time_entries",
+    ];
+    let mut found = BTreeSet::new();
+    for table in table_names(&full).difference(&kit_tables) {
+        let columns: Vec<String> = full
+            .prepare(&format!("PRAGMA table_info(\"{table}\")"))
+            .unwrap()
+            .query_map([], |r| r.get(1))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        for column in &columns {
+            if column == "org_id" {
+                found.insert((table.clone(), column.clone()));
+            }
+        }
+        let fks: Vec<(String, String)> = full
+            .prepare(&format!("PRAGMA foreign_key_list(\"{table}\")"))
+            .unwrap()
+            .query_map([], |r| Ok((r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        for (target, from) in fks {
+            if scoped.contains(&target.as_str()) {
+                found.insert((table.clone(), from));
+            }
+        }
+    }
+    let listed: BTreeSet<(String, String)> = org_split::ORG_COLUMNS
+        .iter()
+        .map(|(t, c, _)| ((*t).to_string(), (*c).to_string()))
+        .collect();
+    assert_eq!(
+        listed.len(),
+        org_split::ORG_COLUMNS.len(),
+        "a column is listed twice"
+    );
+    let missing: Vec<_> = found.difference(&listed).collect();
+    assert!(
+        missing.is_empty(),
+        "decide on these in org_split::ORG_COLUMNS: {missing:?}"
+    );
+    // Everything listed is a real column; what the schema does not tell
+    // (no foreign key) is exactly these.
+    for (table, column) in &listed {
+        let has: bool = full
+            .query_row(
+                "SELECT COUNT(*) > 0 FROM pragma_table_info(?1) WHERE name = ?2",
+                [table, column],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(has, "{table}.{column} is not a column");
+    }
+    let beyond: BTreeSet<_> = listed.difference(&found).cloned().collect();
+    assert_eq!(
+        beyond,
+        BTreeSet::from([
+            ("audit_log".to_string(), "subject_id".to_string()),
+            ("import_map".to_string(), "local_id".to_string()),
+            ("time_entries".to_string(), "taken_over_by".to_string()),
+        ])
+    );
 }

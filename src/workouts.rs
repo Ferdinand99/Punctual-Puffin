@@ -25,7 +25,7 @@ use vole_kit::i18n::Lang;
 use crate::audit::Actor;
 use crate::db::{ReviewReason, Source, Status, parse_ts_at, ts, whole_seconds, write};
 use crate::entries::{self, Entry, EntryError, EntryInput};
-use crate::org::Member;
+use crate::org::{self, Member};
 
 /// The oldest start taken: 31 days before now.
 pub const MAX_AGE: SignedDuration = SignedDuration::from_hours(31 * 24);
@@ -402,6 +402,12 @@ pub fn intake(
     let name = w.name.trim().to_string();
     let key = dedupe_key(origin, w);
     write(conn, || {
+        // The person's organisation and workout project, read again here:
+        // the caller read `member` before this write, and a person moved to
+        // an organisation of their own in between (or a changed workout
+        // project) must send this workout to where they are now.
+        let current = org::member(conn, user_id)?;
+        let member = current.as_ref().unwrap_or(member);
         let lang = language_of(conn, user_id)?;
         let Some(old) = stored(conn, user_id, &key)? else {
             let project = project_for(conn, member)?

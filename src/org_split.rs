@@ -432,7 +432,16 @@ fn compute(conn: &Connection, user_id: i64) -> rusqlite::Result<Option<SplitPlan
 /// moves, what is copied, what stays, and what stands in the way. Writes
 /// nothing. `None` when there is no such person.
 pub fn plan(conn: &Connection, user_id: i64) -> rusqlite::Result<Option<SplitPlan>> {
-    compute(conn, user_id)
+    // One read transaction, so that the lists and the counts are of the same
+    // moment even while others write (inside a caller's transaction it
+    // already is).
+    if !conn.is_autocommit() {
+        return compute(conn, user_id);
+    }
+    conn.execute_batch("BEGIN DEFERRED")?;
+    let result = compute(conn, user_id);
+    conn.execute_batch("ROLLBACK")?;
+    result
 }
 
 // ---------------------------------------------------------------------------
@@ -499,30 +508,65 @@ fn move_row(conn: &Connection, table: &str, id: i64, from: i64, to: i64) -> Resu
 /// Where each row went: the id of the row in the new organisation.
 type Map = BTreeMap<i64, i64>;
 
+/// The copies in `map` (the rows that got a new id) as `{"old": new}`.
+fn id_map(map: &Map) -> serde_json::Value {
+    map.iter()
+        .filter(|(old, new)| old != new)
+        .map(|(old, new)| (old.to_string(), json!(new)))
+        .collect::<serde_json::Map<_, _>>()
+        .into()
+}
+
 /// Follows `map` for `id`: the row itself when it is not in the map.
 fn mapped(map: &Map, id: i64) -> i64 {
     map.get(&id).copied().unwrap_or(id)
 }
 
-/// The sums that the hours must keep: how many entries and breaks, and the
-/// total of their start and end times.
-fn time_sums(conn: &Connection) -> rusqlite::Result<(i64, f64, f64, i64, f64, f64)> {
-    let entries: (i64, f64, f64) = conn.query_row(
-        "SELECT COUNT(*), TOTAL(strftime('%s', start_at)), TOTAL(IFNULL(strftime('%s', end_at), 0))
-           FROM time_entries",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+/// One row of a table as values.
+type Row = Vec<Value>;
+
+fn rows_by(conn: &Connection, sql: &str) -> rusqlite::Result<Vec<Row>> {
+    let mut stmt = conn.prepare(sql)?;
+    let n = stmt.column_count();
+    stmt.query_map([], |r| (0..n).map(|i| r.get::<_, Value>(i)).collect())?
+        .collect()
+}
+
+/// Every entry and every break with all they hold that a split must keep:
+/// who, which project and task, the times, the text, the status, the lock,
+/// the source and the external ids, the zone, and who made and changed it
+/// when. The organisation is not in it (it is what moves).
+fn hours(conn: &Connection) -> rusqlite::Result<(Vec<Row>, Vec<Row>)> {
+    let entries = rows_by(
+        conn,
+        "SELECT id, user_id, project_id, task_id, description, start_at, end_at, status,
+                review_reason, locked, source, external_source, external_id, zone_id,
+                zone_start_at, taken_over_by, billable, billable_rate_cents, created_by,
+                updated_by, created_at, updated_at
+           FROM time_entries ORDER BY id",
     )?;
-    let breaks: (i64, f64, f64) = conn.query_row(
-        "SELECT COUNT(*), TOTAL(IFNULL(strftime('%s', start_at), 0)) + TOTAL(IFNULL(minutes, 0)),
-                TOTAL(IFNULL(strftime('%s', end_at), 0))
-           FROM breaks",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    let breaks = rows_by(
+        conn,
+        "SELECT id, entry_id, start_at, end_at, minutes FROM breaks ORDER BY id",
     )?;
-    Ok((
-        entries.0, entries.1, entries.2, breaks.0, breaks.1, breaks.2,
-    ))
+    Ok((entries, breaks))
+}
+
+/// `hours` as they must be after the split: the same, except that the
+/// project and task of the person's own entries are the copies where the
+/// project or task was copied.
+fn hours_after(mut entries: Vec<Row>, user_id: i64, projects: &Map, tasks: &Map) -> Vec<Row> {
+    let follow = |v: &Value, map: &Map| match v {
+        Value::Integer(id) => Value::Integer(mapped(map, *id)),
+        other => other.clone(),
+    };
+    for row in &mut entries {
+        if row[1] == Value::Integer(user_id) {
+            row[2] = follow(&row[2], projects);
+            row[3] = follow(&row[3], tasks);
+        }
+    }
+    entries
 }
 
 /// Moves person `user_id` to an organisation of their own called `name`
@@ -555,7 +599,7 @@ pub fn apply(
         if let Some(blocker) = plan.blockers.first() {
             return Err(SplitError::Blocked(*blocker));
         }
-        let times_before = time_sums(conn)?;
+        let hours_before = hours(conn)?;
         let from = plan.from_org;
         let new = org::create(conn, name, &org::org(conn, from)?)?;
 
@@ -709,6 +753,20 @@ pub fn apply(
             "tags_moved": plan.tags_moved.len(),
             "tags_copied": plan.tags_copied.len(),
             "tags_left": plan.tags_left,
+            // Which row of the new organisation is the copy of which row of
+            // the old one (old id: new id), and the ids of the rows that
+            // moved: the only record of it.
+            "copied": {
+                "clients": id_map(&clients),
+                "projects": id_map(&projects),
+                "tasks": id_map(&tasks),
+                "tags": id_map(&tags),
+            },
+            "moved": {
+                "clients": plan.clients_moved.iter().map(|c| c.id).collect::<Vec<_>>(),
+                "projects": plan.projects_moved.iter().map(|p| p.id).collect::<Vec<_>>(),
+                "tags": plan.tags_moved.iter().map(|t| t.id).collect::<Vec<_>>(),
+            },
         });
         for (org_id, action) in [(new, "split_in"), (from, "split_out")] {
             record_at(
@@ -726,8 +784,19 @@ pub fn apply(
 
         // Nothing may refer across organisations, and no time may differ.
         let mut problems = mismatches(conn)?;
-        if time_sums(conn)? != times_before {
-            problems.push("the hours changed".to_string());
+        let (entries_after, breaks_after) = hours(conn)?;
+        let expected = hours_after(hours_before.0, u, &projects, &tasks);
+        if entries_after.len() != expected.len() {
+            problems.push("the number of entries changed".to_string());
+        }
+        for (want, got) in expected.iter().zip(&entries_after).filter(|(w, g)| w != g) {
+            problems.push(format!(
+                "entry {:?} changed: {want:?} became {got:?}",
+                want[0]
+            ));
+        }
+        if breaks_after != hours_before.1 {
+            problems.push("a break changed".to_string());
         }
         if !problems.is_empty() {
             return Err(SplitError::Integrity(problems));
@@ -861,114 +930,269 @@ fn move_import_links(
 /// The most messages one check gives.
 const MAX_PER_CHECK: usize = 50;
 
-/// The organisation a person is in: the member row's, or the first one.
-const PERSON_ORG: &str = "COALESCE(m.org_id, 1)";
+/// SQL for the organisation of the person whose id `user` (an expression)
+/// is: the member row's, or the first organisation for a person without a
+/// row.
+fn person_org(user: &str) -> String {
+    format!("COALESCE((SELECT org_id FROM members WHERE user_id = {user}), {DEFAULT_ORG_ID})")
+}
+
+/// Whose organisation a row is in, for the references it holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Owner {
+    /// The row's own `org_id`.
+    Own,
+    /// The organisation of the row it belongs to: `(parent table, the
+    /// column that holds the parent's id)`.
+    Via(&'static str, &'static str),
+    /// The organisation of the person in this column.
+    Person(&'static str),
+}
+
+/// How a column that holds an organisation, or points at a row that belongs
+/// to one, is kept in order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Check {
+    /// The row's `org_id` is the organisation of the person in this column.
+    OrgOfPerson(&'static str),
+    /// The row it points at (in this table) is in the owner's organisation.
+    SameOrg(&'static str, Owner),
+    /// Checked by its own query in [`mismatches`].
+    Custom(&'static str),
+    /// Nothing to check, for this reason.
+    Intrinsic(&'static str),
+}
+
+/// Every column of Puffin's tables that holds an organisation, or points at
+/// a row that belongs to one (an organisation, a client, a project, a task,
+/// a tag, a zone or an entry), and how [`mismatches`] keeps it in order. A
+/// test compares this list with the schema (`org_id` columns and foreign keys
+/// to those tables), so a column added later has to be decided on here;
+/// [`mismatches`] builds its queries from it. `taken_over_by` and the
+/// import's `local_id` have no foreign key but point at rows all the same.
+pub const ORG_COLUMNS: &[(&str, &str, Check)] = &[
+    (
+        "clients",
+        "org_id",
+        Check::Intrinsic("its own organisation (moved or copied)"),
+    ),
+    (
+        "projects",
+        "org_id",
+        Check::Intrinsic("its own organisation (moved or copied)"),
+    ),
+    (
+        "projects",
+        "client_id",
+        Check::SameOrg("clients", Owner::Own),
+    ),
+    (
+        "tasks",
+        "project_id",
+        Check::Intrinsic("a task is in its project's organisation"),
+    ),
+    (
+        "tags",
+        "org_id",
+        Check::Intrinsic("its own organisation (moved or copied)"),
+    ),
+    (
+        "members",
+        "org_id",
+        Check::Intrinsic("the person's organisation: what the others are compared with"),
+    ),
+    (
+        "members",
+        "workout_project_id",
+        Check::SameOrg("projects", Owner::Own),
+    ),
+    (
+        "pinned_projects",
+        "project_id",
+        Check::SameOrg("projects", Owner::Person("user_id")),
+    ),
+    ("zones", "org_id", Check::OrgOfPerson("user_id")),
+    (
+        "zones",
+        "project_id",
+        Check::SameOrg("projects", Owner::Own),
+    ),
+    (
+        "zone_tags",
+        "zone_id",
+        Check::Intrinsic("belongs to its zone"),
+    ),
+    (
+        "zone_tags",
+        "tag_id",
+        Check::SameOrg("tags", Owner::Via("zones", "zone_id")),
+    ),
+    ("time_entries", "org_id", Check::OrgOfPerson("user_id")),
+    (
+        "time_entries",
+        "project_id",
+        Check::SameOrg("projects", Owner::Own),
+    ),
+    (
+        "time_entries",
+        "task_id",
+        Check::SameOrg("tasks", Owner::Own),
+    ),
+    (
+        "time_entries",
+        "zone_id",
+        Check::SameOrg("zones", Owner::Own),
+    ),
+    (
+        "time_entries",
+        "taken_over_by",
+        Check::SameOrg("time_entries", Owner::Own),
+    ),
+    (
+        "entry_tags",
+        "entry_id",
+        Check::Intrinsic("belongs to its entry"),
+    ),
+    (
+        "entry_tags",
+        "tag_id",
+        Check::SameOrg("tags", Owner::Via("time_entries", "entry_id")),
+    ),
+    (
+        "breaks",
+        "entry_id",
+        Check::Intrinsic("belongs to its entry"),
+    ),
+    ("absences", "org_id", Check::OrgOfPerson("user_id")),
+    (
+        "zone_events",
+        "zone_id",
+        Check::Intrinsic("the zone keeps its id and its person"),
+    ),
+    (
+        "zone_refusals",
+        "zone_id",
+        Check::Intrinsic("the zone keeps its id and its person"),
+    ),
+    (
+        "zone_tombstones",
+        "zone_id",
+        Check::Intrinsic("the zone keeps its id and its person"),
+    ),
+    (
+        "workouts",
+        "entry_id",
+        Check::Custom("its entry is the same person's"),
+    ),
+    (
+        "imports",
+        "org_id",
+        Check::Intrinsic("the run log stays in the old organisation"),
+    ),
+    (
+        "import_map",
+        "org_id",
+        Check::Intrinsic("compared with what local_id points at"),
+    ),
+    (
+        "import_map",
+        "local_id",
+        Check::Custom("by kind: person, client, project, task, tag"),
+    ),
+    (
+        "import_tombstones",
+        "org_id",
+        Check::Intrinsic("a deleted import is remembered in both"),
+    ),
+    (
+        "audit_log",
+        "org_id",
+        Check::Intrinsic("history: the organisation the change was made in"),
+    ),
+    (
+        "audit_log",
+        "subject_id",
+        Check::Intrinsic("history: a row of any kind"),
+    ),
+    ("exports", "org_id", Check::OrgOfPerson("subject_user_id")),
+];
+
+fn owner_org(owner: Owner) -> String {
+    match owner {
+        Owner::Own => "t.org_id".to_string(),
+        Owner::Via(parent, column) => {
+            format!("(SELECT org_id FROM {parent} WHERE id = t.{column})")
+        }
+        Owner::Person(column) => person_org(&format!("t.{column}")),
+    }
+}
+
+/// The query of one column of [`ORG_COLUMNS`] (`None` for those that have
+/// no query here).
+fn column_check(table: &str, column: &str, check: Check) -> Option<String> {
+    match check {
+        Check::OrgOfPerson(user) => Some(format!(
+            "SELECT '{table} ' || t.rowid || ' ({column}): in org ' || t.{column}
+                    || ', but its person ' || t.{user} || ' is in org ' || {person}
+               FROM {table} t
+              WHERE t.{user} IS NOT NULL AND t.{column} <> {person}",
+            person = person_org(&format!("t.{user}"))
+        )),
+        Check::SameOrg(target, owner) => {
+            let there = if target == "tasks" {
+                "(SELECT org_id FROM projects WHERE id = o.project_id)"
+            } else {
+                "o.org_id"
+            };
+            let here = owner_org(owner);
+            Some(format!(
+                "SELECT '{table} ' || t.rowid || ' ({column}): {target} ' || o.id
+                        || ' is in org ' || {there} || ', not in org ' || {here}
+                   FROM {table} t JOIN {target} o ON o.id = t.{column}
+                  WHERE {there} <> {here}"
+            ))
+        }
+        Check::Custom(_) | Check::Intrinsic(_) => None,
+    }
+}
 
 /// Every reference between two organisations, as one line each. Empty on a
-/// database that is in order: every entry and absence, every zone and every
-/// export is in its person's organisation; their projects, tasks, tags and
-/// zones, the projects' clients, the workout projects, the pins and the
-/// import's links are in the organisation of whoever points at them.
+/// database that is in order: what [`ORG_COLUMNS`] lists is in the
+/// organisation of whoever holds it (entries, zones, absences and exports
+/// in their person's, their projects, tasks, tags and zones, the projects'
+/// clients, the workout projects, the pins and the tags of zones and
+/// entries in the owner's), and the import's links point at rows of their
+/// own organisation; a workout's entry is the same person's.
 pub fn mismatches(conn: &Connection) -> rusqlite::Result<Vec<String>> {
-    let checks: Vec<String> = vec![
-        format!(
-            "SELECT 'entry ' || e.id || ': in org ' || e.org_id || ', but its person ' || e.user_id
-                    || ' is in org ' || {PERSON_ORG}
-               FROM time_entries e LEFT JOIN members m ON m.user_id = e.user_id
-              WHERE e.org_id <> {PERSON_ORG}"
-        ),
-        "SELECT 'entry ' || e.id || ': project ' || p.id || ' is in org ' || p.org_id
-                || ', the entry in org ' || e.org_id
-           FROM time_entries e JOIN projects p ON p.id = e.project_id
-          WHERE p.org_id <> e.org_id"
-            .into(),
-        "SELECT 'entry ' || e.id || ': task ' || t.id || ' is of project ' || p.id
-                || ' in org ' || p.org_id || ', the entry in org ' || e.org_id
-           FROM time_entries e JOIN tasks t ON t.id = e.task_id
-                               JOIN projects p ON p.id = t.project_id
-          WHERE p.org_id <> e.org_id"
-            .into(),
-        "SELECT 'entry ' || e.id || ': tag ' || g.id || ' is in org ' || g.org_id
-                || ', the entry in org ' || e.org_id
-           FROM entry_tags et JOIN time_entries e ON e.id = et.entry_id
-                              JOIN tags g ON g.id = et.tag_id
-          WHERE g.org_id <> e.org_id"
-            .into(),
-        "SELECT 'entry ' || e.id || ': zone ' || z.id || ' is in org ' || z.org_id
-                || ', the entry in org ' || e.org_id
-           FROM time_entries e JOIN zones z ON z.id = e.zone_id
-          WHERE z.org_id <> e.org_id"
-            .into(),
-        "SELECT 'entry ' || e.id || ': taken over by entry ' || o.id || ' in org ' || o.org_id
-                || ', the entry in org ' || e.org_id
-           FROM time_entries e JOIN time_entries o ON o.id = e.taken_over_by
-          WHERE o.org_id <> e.org_id"
-            .into(),
-        format!(
-            "SELECT 'zone ' || z.id || ': in org ' || z.org_id || ', but its person ' || z.user_id
-                    || ' is in org ' || {PERSON_ORG}
-               FROM zones z LEFT JOIN members m ON m.user_id = z.user_id
-              WHERE z.org_id <> {PERSON_ORG}"
-        ),
-        "SELECT 'zone ' || z.id || ': project ' || p.id || ' is in org ' || p.org_id
-                || ', the zone in org ' || z.org_id
-           FROM zones z JOIN projects p ON p.id = z.project_id
-          WHERE p.org_id <> z.org_id"
-            .into(),
-        "SELECT 'zone ' || z.id || ': tag ' || g.id || ' is in org ' || g.org_id
-                || ', the zone in org ' || z.org_id
-           FROM zone_tags zt JOIN zones z ON z.id = zt.zone_id JOIN tags g ON g.id = zt.tag_id
-          WHERE g.org_id <> z.org_id"
-            .into(),
-        "SELECT 'project ' || p.id || ': client ' || c.id || ' is in org ' || c.org_id
-                || ', the project in org ' || p.org_id
-           FROM projects p JOIN clients c ON c.id = p.client_id
-          WHERE c.org_id <> p.org_id"
-            .into(),
-        "SELECT 'member ' || m.user_id || ': workout project ' || p.id || ' is in org '
-                || p.org_id || ', the person in org ' || m.org_id
-           FROM members m JOIN projects p ON p.id = m.workout_project_id
-          WHERE p.org_id <> m.org_id"
-            .into(),
-        format!(
-            "SELECT 'pin of person ' || pp.user_id || ': project ' || p.id || ' is in org '
-                    || p.org_id || ', the person in org ' || {PERSON_ORG}
-               FROM pinned_projects pp JOIN projects p ON p.id = pp.project_id
-                    LEFT JOIN members m ON m.user_id = pp.user_id
-              WHERE p.org_id <> {PERSON_ORG}"
-        ),
-        format!(
-            "SELECT 'absence ' || a.id || ': in org ' || a.org_id || ', but its person '
-                    || a.user_id || ' is in org ' || {PERSON_ORG}
-               FROM absences a LEFT JOIN members m ON m.user_id = a.user_id
-              WHERE a.org_id <> {PERSON_ORG}"
-        ),
-        format!(
-            "SELECT 'export ' || x.id || ': in org ' || x.org_id || ', but its person '
-                    || x.subject_user_id || ' is in org ' || {PERSON_ORG}
-               FROM exports x LEFT JOIN members m ON m.user_id = x.subject_user_id
-              WHERE x.subject_user_id IS NOT NULL AND x.org_id <> {PERSON_ORG}"
-        ),
-        "SELECT 'workout ' || w.id || ': its entry ' || e.id || ' is another person''s'
+    let mut checks: Vec<String> = ORG_COLUMNS
+        .iter()
+        .filter_map(|(table, column, check)| column_check(table, column, *check))
+        .collect();
+    checks.push(
+        "SELECT 'workouts ' || w.id || ' (entry_id): its entry ' || e.id
+                || ' is another person''s'
            FROM workouts w JOIN time_entries e ON e.id = w.entry_id
           WHERE e.user_id <> w.user_id"
             .into(),
-        format!(
-            "SELECT 'import_map ' || im.org_id || '/' || im.kind || '/' || im.external_id
-                    || ': person ' || im.local_id || ' is in org ' || {PERSON_ORG}
-               FROM import_map im LEFT JOIN members m ON m.user_id = im.local_id
-              WHERE im.kind = 'member' AND im.org_id <> {PERSON_ORG}"
-        ),
-        import_map_check("project", "projects", "o.org_id"),
-        import_map_check("client", "clients", "o.org_id"),
-        import_map_check("tag", "tags", "o.org_id"),
+    );
+    checks.push(format!(
+        "SELECT 'import_map ' || im.org_id || '/member/' || im.external_id
+                || ': person ' || im.local_id || ' is in org ' || {person}
+           FROM import_map im
+          WHERE im.kind = 'member' AND im.org_id <> {person}",
+        person = person_org("im.local_id")
+    ));
+    checks.push(import_map_check("project", "projects", "o.org_id"));
+    checks.push(import_map_check("client", "clients", "o.org_id"));
+    checks.push(import_map_check("tag", "tags", "o.org_id"));
+    checks.push(
         "SELECT 'import_map ' || im.org_id || '/task/' || im.external_id || ': task ' || t.id
                 || ' is of project ' || p.id || ' in org ' || p.org_id
            FROM import_map im JOIN tasks t ON t.id = im.local_id
                               JOIN projects p ON p.id = t.project_id
           WHERE im.kind = 'task' AND p.org_id <> im.org_id"
             .into(),
-    ];
+    );
     let mut found = Vec::new();
     for sql in checks {
         let mut rows: Vec<String> = conn
