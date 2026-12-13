@@ -41,7 +41,7 @@ install. Either set `PUFFIN_SETUP_TOKEN` yourself, or read the one Puffin makes 
 `PUFFIN_SETUP_OPEN=1` instead.
 
 Everything lives in `./data` next to `docker-compose.yml`: the database `puffin.sqlite`, the session key and the
-copies of the database that Puffin takes before an upgrade (`backups/`). Back up that folder.
+copies of the database that Puffin takes before an upgrade and before an administrator moves a person to an organisation of their own (`backups/`). Back up that folder.
 
 ## Plain Docker
 
@@ -92,7 +92,7 @@ Each flag has an environment variable. Everything else is set in the app.
 | `PUFFIN_SETUP_TOKEN` | | (random, logged at the first start) | `/setup` only opens with `?token=<value>` until the first administrator exists. |
 | `PUFFIN_SETUP_OPEN` | | off | `1`: `/setup` needs no token (scripted installs). |
 | `PUID` / `PGID` | | `1000` / `1000` | The user the app runs as in the container. The data folder is handed to it at start. |
-| `TZ` | | UTC | The time zone of log timestamps. The pages use the organisation's time zone (Settings → Organisation). |
+| `TZ` | | UTC | The time zone of log timestamps. The pages use the instance's time zone (Settings → General). |
 | `RUST_LOG` | | `info` | Log filter, such as `info,punctual_puffin=debug`. |
 
 ## Reaching Puffin
@@ -111,9 +111,9 @@ password. The webhooks only take requests with a webhook key, and they are rate 
 
 ## After the first sign-in
 
-1. **Settings → General**: the site name and the public URL.
-2. **Settings → Organisation**: the name, the time zone (days, weeks and midnight follow it), the public holiday
-   calendar (Norway or none), the longest timer, and whether administrators see everyone's time.
+1. **Settings → General**: the site name, the public URL and the time zone (days, weeks and midnight follow it).
+2. **Settings → Organisation**: the name, the public holiday calendar (Norway or none), the longest timer, and
+   whether administrators see everyone's time.
 3. **Settings → Users**: add the other people. Roles are admin, editor and viewer (a viewer can read but not change).
    Then set each person's weekly target and vacation days under **Settings → Organisation → People**, or let each
    person do it under **Settings → Me**.
@@ -121,12 +121,19 @@ password. The webhooks only take requests with a webhook key, and they are rate 
    Clients and tags are optional (**Settings → Clients**, **Settings → Tags**).
 5. **Zones** and **Settings → Keys**: connect Home Assistant, see [Home Assistant](home-assistant.md).
 6. Coming from solidtime? See [Import from solidtime](import-solidtime.md).
+7. One installation for more than one organisation, or somebody who needs their own projects and clients? See
+   [Organisations](organisations.md). Nothing has to be done for a single organisation.
 
 ## Upgrading
 
 Pull the new image and start it again (`docker compose pull && docker compose up -d`), or build it from source.
-Before a new version changes the database, Puffin copies it into `backups/` in the data folder. Copies older than 30 days are removed at night, apart from the two newest, which are
+Before a new version changes the database, Puffin copies it into `backups/` in the data folder. Copies older than 30 days are removed at night, apart from the two newest copies from before an upgrade, which are
 always kept. To go back to the version before, stop Puffin, put the copy back as `puffin.sqlite` (and remove
 `puffin.sqlite-wal` and `puffin.sqlite-shm` next to it), then start the older version.
+
+The same folder holds the copy Puffin writes before an administrator moves a person to an organisation of their own
+(`puffin-before-split-<time>.db`). It holds the whole database. It follows the 30 days like the others and is never
+one of the two that are always kept, so copy it out of the folder if it should live longer, and delete it once it is
+not needed.
 
 Read the release notes before you upgrade.

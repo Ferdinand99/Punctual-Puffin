@@ -3,10 +3,17 @@
 
 mod common;
 
-use common::{App, add_user};
+use common::{App, add_org, add_user, put_in_org};
+use punctual_puffin::absences::{self, AbsenceError, AbsenceInput};
 use punctual_puffin::audit::{Actor, Subject, for_subject, record_at};
 use punctual_puffin::db::{ReviewReason, Source, Status, parse_ts, ts};
-use punctual_puffin::org::{self, ORG_ID};
+use punctual_puffin::entries::{self, EntryError, EntryInput};
+use punctual_puffin::hooks::keys::{self, HookKind};
+use punctual_puffin::me;
+use punctual_puffin::org::{self, DEFAULT_ORG_ID as ORG_ID};
+use punctual_puffin::privacy;
+use punctual_puffin::summary::AbsenceKind;
+use punctual_puffin::zones::{self, ZoneError, ZoneInput};
 use rusqlite::{Connection, params};
 use serde_json::json;
 use vole_kit::db::settings;
@@ -447,7 +454,7 @@ async fn member_settings_and_listing() {
 #[tokio::test]
 async fn org_defaults() {
     let app = App::new().await;
-    let o = db(&app, |c| org::org(c)).await;
+    let o = db(&app, |c| org::org(c, ORG_ID)).await;
     assert_eq!(o.id, 1);
     assert_eq!(o.timezone, "Europe/Oslo");
     assert!(o.admin_sees_all);
@@ -455,20 +462,26 @@ async fn org_defaults() {
 }
 
 #[tokio::test]
-async fn update_org_syncs_kit_timezone() {
+async fn update_org_saves_the_settings_and_leaves_the_instance_time_zone_alone() {
     let app = App::new().await;
-    let (o, tz) = db(&app, |c| {
-        let mut o = org::org(c)?;
+    let (o, tz_before, tz_after) = db(&app, |c| {
+        let tz_before = settings::get(c, settings::TIMEZONE)?;
+        let mut o = org::org(c, ORG_ID)?;
+        // A zone in the struct is not written: it is the instance's.
         o.timezone = "Europe/Berlin".into();
         o.name = "Berlin office".into();
         o.admin_sees_all = false;
         o.max_timer_hours = 10;
         org::update_org(c, &o)?;
-        Ok((org::org(c)?, settings::get(c, settings::TIMEZONE)?))
+        Ok((
+            org::org(c, ORG_ID)?,
+            tz_before,
+            settings::get(c, settings::TIMEZONE)?,
+        ))
     })
     .await;
-    assert_eq!(tz.as_deref(), Some("Europe/Berlin"));
-    assert_eq!(o.timezone, "Europe/Berlin");
+    assert_eq!(tz_after, tz_before);
+    assert_eq!(o.timezone, "Europe/Oslo");
     assert_eq!(o.name, "Berlin office");
     assert!(!o.admin_sees_all);
     assert_eq!(o.max_timer_hours, 10);
@@ -491,6 +504,7 @@ async fn audit_records_actor_and_diff() {
         let after = json!({"end": "2026-03-29T10:00:00Z"});
         record_at(
             c,
+            1,
             t0(),
             Actor::User(alice),
             Some(bob),
@@ -501,6 +515,7 @@ async fn audit_records_actor_and_diff() {
         )?;
         record_at(
             c,
+            1,
             t0(),
             Actor::System,
             Some(bob),
@@ -511,6 +526,7 @@ async fn audit_records_actor_and_diff() {
         )?;
         record_at(
             c,
+            1,
             t0(),
             Actor::User(alice),
             None,
@@ -544,15 +560,16 @@ async fn audit_uses_the_given_time_and_org_subject() {
     let rows = db(&app, move |c| {
         record_at(
             c,
+            1,
             at,
             Actor::System,
             None,
-            Subject::Org,
+            Subject::Org(1),
             "update",
             None,
             None,
         )?;
-        for_subject(c, Subject::Org)
+        for_subject(c, Subject::Org(1))
     })
     .await;
     assert_eq!(rows.len(), 1);
@@ -568,6 +585,7 @@ async fn audit_actor_is_cleared_when_the_user_is_deleted() {
     db(&app, move |c| {
         record_at(
             c,
+            1,
             t0(),
             Actor::User(alice),
             None,
@@ -617,27 +635,24 @@ async fn update_org_works_inside_a_transaction_with_an_audit_row() {
     let alice = add_user(&app, "alice", "admin").await;
     db(&app, move |c| {
         let tx = c.transaction()?;
-        let mut o = org::org(&tx)?;
-        let before = json!({"timezone": o.timezone});
-        o.timezone = "Europe/Berlin".into();
+        let mut o = org::org(&tx, ORG_ID)?;
+        let before = json!({"name": o.name});
+        o.name = "Berlin office".into();
         org::update_org(&tx, &o)?;
         record_at(
             &tx,
+            1,
             t0(),
             Actor::User(alice),
             None,
-            Subject::Org,
+            Subject::Org(1),
             "update",
             Some(&before),
-            Some(&json!({"timezone": o.timezone})),
+            Some(&json!({"name": o.name})),
         )?;
         tx.commit()?;
-        assert_eq!(org::org(c)?.timezone, "Europe/Berlin");
-        assert_eq!(for_subject(c, Subject::Org)?.len(), 1);
-        assert_eq!(
-            settings::get(c, settings::TIMEZONE)?.as_deref(),
-            Some("Europe/Berlin")
-        );
+        assert_eq!(org::org(c, ORG_ID)?.name, "Berlin office");
+        assert_eq!(for_subject(c, Subject::Org(1))?.len(), 1);
         Ok(())
     })
     .await;
@@ -647,14 +662,13 @@ async fn update_org_works_inside_a_transaction_with_an_audit_row() {
 async fn update_org_rolled_back_with_the_caller_leaves_nothing() {
     let app = App::new().await;
     db(&app, |c| {
-        let kit_before = settings::get(c, settings::TIMEZONE)?;
+        let first = org::org(c, ORG_ID)?;
         let tx = c.transaction()?;
-        let mut o = org::org(&tx)?;
-        o.timezone = "Europe/Berlin".into();
+        let mut o = first.clone();
+        o.name = "Berlin office".into();
         org::update_org(&tx, &o)?;
         tx.rollback()?;
-        assert_eq!(org::org(c)?.timezone, "Europe/Oslo");
-        assert_eq!(settings::get(c, settings::TIMEZONE)?, kit_before);
+        assert_eq!(org::org(c, ORG_ID)?, first);
         Ok(())
     })
     .await;
@@ -664,23 +678,23 @@ async fn update_org_rolled_back_with_the_caller_leaves_nothing() {
 async fn update_org_failures_change_nothing() {
     let app = App::new().await;
     db(&app, |c| {
-        let mut o = org::org(c)?;
+        let first = org::org(c, ORG_ID)?;
         let kit_before = settings::get(c, settings::TIMEZONE)?;
-        // No such organisation: an error, and the kit setting is not written.
-        let mut missing = o.clone();
+        // No such organisation: an error, and nothing else is touched.
+        let mut missing = first.clone();
         missing.id = 99;
-        missing.timezone = "Europe/Berlin".into();
+        missing.name = "Nowhere".into();
         assert!(matches!(
             org::update_org(c, &missing),
             Err(rusqlite::Error::QueryReturnedNoRows)
         ));
-        assert_eq!(settings::get(c, settings::TIMEZONE)?, kit_before);
         // A value the schema rejects: nothing written, and the connection is
         // left outside any savepoint.
-        o.max_timer_hours = 99;
-        o.timezone = "Europe/Berlin".into();
-        assert!(org::update_org(c, &o).is_err());
-        assert_eq!(org::org(c)?.timezone, "Europe/Oslo");
+        let mut bad = first.clone();
+        bad.max_timer_hours = 99;
+        bad.name = "Changed".into();
+        assert!(org::update_org(c, &bad).is_err());
+        assert_eq!(org::org(c, ORG_ID)?, first);
         assert_eq!(settings::get(c, settings::TIMEZONE)?, kit_before);
         assert!(c.is_autocommit());
         Ok(())
@@ -768,4 +782,572 @@ fn parse_ts_errors_name_the_column() {
         err,
         rusqlite::Error::FromSqlConversionFailure(4, _, _)
     ));
+}
+
+#[tokio::test]
+async fn org_reads_the_row_it_is_given() {
+    let app = App::new().await;
+    app.exec("INSERT INTO organisations (id, name) VALUES (2, 'Andre')".into())
+        .await;
+    let (first, second, missing) = db(&app, |c| {
+        Ok((org::org(c, 1)?, org::org(c, 2)?, org::get(c, 99)?))
+    })
+    .await;
+    assert_eq!(first.name, "Punctual Puffin");
+    assert_eq!(second.id, 2);
+    assert_eq!(second.name, "Andre");
+    assert!(missing.is_none());
+    assert!(
+        db(&app, |c| Ok(matches!(
+            org::org(c, 99),
+            Err(rusqlite::Error::QueryReturnedNoRows)
+        )))
+        .await
+    );
+}
+
+#[tokio::test]
+async fn all_lists_the_organisations_by_id() {
+    let app = App::new().await;
+    app.exec("INSERT INTO organisations (id, name) VALUES (3, 'Tredje')".into())
+        .await;
+    app.exec("INSERT INTO organisations (id, name) VALUES (2, 'Andre')".into())
+        .await;
+    let names: Vec<(i64, String)> = db(&app, |c| {
+        Ok(org::all(c)?.into_iter().map(|o| (o.id, o.name)).collect())
+    })
+    .await;
+    assert_eq!(
+        names,
+        vec![
+            (1, "Punctual Puffin".to_string()),
+            (2, "Andre".to_string()),
+            (3, "Tredje".to_string())
+        ]
+    );
+}
+
+#[tokio::test]
+async fn create_copies_the_settings_of_the_model() {
+    use punctual_puffin::period::HolidayCalendar;
+    let app = App::new().await;
+    let like = org::Org {
+        id: 1,
+        name: "Model".into(),
+        timezone: "Europe/Oslo".into(),
+        admin_sees_all: false,
+        max_timer_hours: 9,
+        holiday_calendar: HolidayCalendar::None,
+    };
+    let (id, o) = db(&app, move |c| {
+        let id = org::create(c, "Ny", &like)?;
+        Ok((id, org::org(c, id)?))
+    })
+    .await;
+    assert_ne!(id, 1);
+    assert_eq!(o.id, id);
+    assert_eq!(
+        (
+            o.name.as_str(),
+            o.admin_sees_all,
+            o.max_timer_hours,
+            o.holiday_calendar
+        ),
+        ("Ny", false, 9, HolidayCalendar::None)
+    );
+    // The model is untouched, and the zone is the instance's.
+    assert_eq!(app.count("SELECT COUNT(*) FROM organisations").await, 2);
+    assert_eq!(db(&app, |c| org::org(c, 1)).await.name, "Punctual Puffin");
+}
+
+#[tokio::test]
+async fn an_editor_with_org_admin_is_an_administrator_of_the_org() {
+    let app = App::new().await;
+    let alice = add_user(&app, "alice", "admin").await;
+    let bob = add_user(&app, "bob", "editor").await;
+    let carol = add_user(&app, "carol", "editor").await;
+    db(&app, move |c| {
+        for u in [alice, bob, carol] {
+            org::ensure_member(c, u)?;
+        }
+        Ok(())
+    })
+    .await;
+    let flags = || {
+        db(&app, move |c| {
+            Ok([alice, bob, carol].map(|u| org::member(c, u).unwrap().unwrap().is_admin))
+        })
+    };
+    // Nobody is flagged: only the instance admin is an administrator.
+    assert_eq!(flags().await, [true, false, false]);
+    db(&app, move |c| org::set_org_admin(c, bob, true)).await;
+    assert_eq!(flags().await, [true, true, false]);
+    let stored: i64 = db(&app, move |c| {
+        c.query_row(
+            "SELECT org_admin FROM members WHERE user_id = ?1",
+            [bob],
+            |r| r.get(0),
+        )
+    })
+    .await;
+    assert_eq!(stored, 1);
+    db(&app, move |c| org::set_org_admin(c, bob, false)).await;
+    assert_eq!(flags().await, [true, false, false]);
+}
+
+#[tokio::test]
+async fn new_members_go_to_the_default_org() {
+    let app = App::new().await;
+    app.exec("INSERT INTO organisations (id, name) VALUES (2, 'Andre')".into())
+        .await;
+    let bob = add_user(&app, "bob", "editor").await;
+    let m = db(&app, move |c| org::ensure_member(c, bob)).await;
+    assert_eq!(m.org_id, org::DEFAULT_ORG_ID);
+    assert_eq!(org::DEFAULT_ORG_ID, 1);
+}
+
+// ---------------------------------------------------------------------------
+// The organisation follows the person
+// ---------------------------------------------------------------------------
+
+/// alice (administrator) in organisation 1, bob (editor) in a second one.
+async fn two_orgs(app: &App) -> (i64, i64, i64) {
+    let alice = add_user(app, "alice", "admin").await;
+    let bob = add_user(app, "bob", "editor").await;
+    let second = add_org(app, "Andre").await;
+    put_in_org(app, bob, second, false).await;
+    (alice, bob, second)
+}
+
+fn manual_input(project_id: Option<i64>) -> EntryInput {
+    EntryInput {
+        project_id,
+        description: String::new(),
+        start: "2026-03-29T08:00:00Z".parse().unwrap(),
+        end: Some("2026-03-29T09:00:00Z".parse().unwrap()),
+        tag_ids: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn audit_rows_carry_the_org_they_are_given() {
+    let app = App::new().await;
+    let (_, bob, second) = two_orgs(&app).await;
+    let id = db(&app, move |c| {
+        record_at(
+            c,
+            second,
+            t0(),
+            Actor::System,
+            Some(bob),
+            Subject::Org(second),
+            "x",
+            None,
+            None,
+        )
+    })
+    .await;
+    let org_id = db(&app, move |c| {
+        c.query_row("SELECT org_id FROM audit_log WHERE id = ?1", [id], |r| {
+            r.get::<_, i64>(0)
+        })
+    })
+    .await;
+    assert_eq!(org_id, second);
+    // The organisation subject is the organisation's own id.
+    let rows = db(&app, move |c| for_subject(c, Subject::Org(second))).await;
+    assert_eq!((rows.len(), rows[0].subject_id), (1, second));
+    let none = db(&app, |c| for_subject(c, Subject::Org(1))).await;
+    assert!(none.is_empty());
+}
+
+#[tokio::test]
+async fn an_entry_for_a_person_outside_the_org_is_refused() {
+    let app = App::new().await;
+    let (alice, bob, second) = two_orgs(&app).await;
+    let input = manual_input(None);
+    let (i1, i2) = (input.clone(), input.clone());
+    // alice's organisation (1) has no bob.
+    let refused = db(&app, move |c| {
+        Ok(entries::insert(
+            c,
+            t0(),
+            Actor::User(alice),
+            1,
+            bob,
+            &i1,
+            Source::Manual,
+        ))
+    })
+    .await;
+    assert!(matches!(refused, Err(EntryError::NotFound)), "{refused:?}");
+    // Nothing was stored, and a person's own organisation works.
+    assert_eq!(app.count("SELECT COUNT(*) FROM time_entries").await, 0);
+    let made = db(&app, move |c| {
+        Ok(entries::insert(
+            c,
+            t0(),
+            Actor::User(bob),
+            second,
+            bob,
+            &i2,
+            Source::Manual,
+        ))
+    })
+    .await;
+    let id = made.expect("bob's own organisation");
+    let stored = db(&app, move |c| entries::get(c, second, id))
+        .await
+        .unwrap();
+    assert_eq!(stored.org_id, second);
+    // The audit row of the entry is in bob's organisation too.
+    assert_eq!(
+        app.count("SELECT org_id FROM audit_log WHERE subject_kind = 'entry'")
+            .await,
+        second
+    );
+}
+
+#[tokio::test]
+async fn an_absence_for_a_person_outside_the_org_is_refused() {
+    let app = App::new().await;
+    let (alice, bob, second) = two_orgs(&app).await;
+    let input = AbsenceInput {
+        day: jiff::civil::date(2026, 3, 30),
+        kind: AbsenceKind::Holiday,
+        minutes: Some(450),
+        full_day: false,
+        note: String::new(),
+    };
+    let (single, range) = db(&app, move |c| {
+        let member = org::ensure_member(c, bob)?;
+        let first = org::org(c, 1)?;
+        let single = absences::insert(c, t0(), Actor::User(alice), &first, bob, &input, &member);
+        let range = absences::insert_range(
+            c,
+            t0(),
+            Actor::User(alice),
+            &first,
+            bob,
+            jiff::civil::date(2026, 3, 30),
+            jiff::civil::date(2026, 3, 31),
+            AbsenceKind::Holiday,
+            "",
+            &member,
+        );
+        Ok((single, range))
+    })
+    .await;
+    assert!(matches!(single, Err(AbsenceError::NotFound)), "{single:?}");
+    assert!(matches!(range, Err(AbsenceError::NotFound)), "{range:?}");
+    assert_eq!(app.count("SELECT COUNT(*) FROM absences").await, 0);
+    // In bob's own organisation it is stored there.
+    let input = AbsenceInput {
+        day: jiff::civil::date(2026, 3, 30),
+        kind: AbsenceKind::Holiday,
+        minutes: Some(450),
+        full_day: false,
+        note: String::new(),
+    };
+    db(&app, move |c| {
+        let member = org::ensure_member(c, bob)?;
+        let own = org::org(c, second)?;
+        absences::insert(c, t0(), Actor::User(bob), &own, bob, &input, &member)
+            .map(|_| ())
+            .map_err(|e| rusqlite::Error::InvalidParameterName(format!("{e:?}")))
+    })
+    .await;
+    assert_eq!(
+        app.count("SELECT org_id FROM absences").await,
+        second,
+        "the absence is in bob's organisation"
+    );
+    assert_eq!(
+        app.count("SELECT COUNT(*) FROM audit_log WHERE subject_kind = 'absence'")
+            .await,
+        1
+    );
+    assert_eq!(
+        app.count("SELECT org_id FROM audit_log WHERE subject_kind = 'absence'")
+            .await,
+        second
+    );
+}
+
+#[tokio::test]
+async fn a_zone_is_made_in_its_persons_org() {
+    let app = App::new().await;
+    let (alice, bob, second) = two_orgs(&app).await;
+    app.exec(format!(
+        "INSERT INTO projects (org_id, name) VALUES (1, 'Praksis');
+         INSERT INTO projects (org_id, name) VALUES ({second}, 'Kurs');
+         INSERT INTO tags (org_id, name) VALUES (1, 'hjemme');
+         INSERT INTO tags (org_id, name) VALUES ({second}, 'kveld');"
+    ))
+    .await;
+    let (praksis, kurs) = (
+        app.count("SELECT id FROM projects WHERE name = 'Praksis'")
+            .await,
+        app.count("SELECT id FROM projects WHERE name = 'Kurs'")
+            .await,
+    );
+    let (hjemme, kveld) = (
+        app.count("SELECT id FROM tags WHERE name = 'hjemme'").await,
+        app.count("SELECT id FROM tags WHERE name = 'kveld'").await,
+    );
+    let make = |user: i64, project: i64, tag: i64| {
+        let input = ZoneInput {
+            project_id: Some(project),
+            tag_ids: vec![tag],
+            ..ZoneInput::new("Kontor")
+        };
+        db(&app, move |c| {
+            Ok(zones::insert(c, t0(), Actor::User(user), user, &input))
+        })
+    };
+    // bob's zone takes bob's organisation's project and tag ...
+    let id = make(bob, kurs, kveld)
+        .await
+        .expect("bob's own organisation");
+    let zone = db(&app, move |c| zones::get(c, id)).await.unwrap();
+    assert_eq!(zone.org_id, second);
+    assert_eq!(
+        app.count("SELECT org_id FROM audit_log WHERE subject_kind = 'zone'")
+            .await,
+        second
+    );
+    // ... and refuses those of another organisation.
+    assert!(matches!(
+        make(bob, praksis, kveld).await,
+        Err(ZoneError::UnknownProject)
+    ));
+    assert!(matches!(
+        make(bob, kurs, hjemme).await,
+        Err(ZoneError::UnknownTag)
+    ));
+    // alice's zone is in organisation 1.
+    let id = make(alice, praksis, hjemme).await.unwrap();
+    let zone = db(&app, move |c| zones::get(c, id)).await.unwrap();
+    assert_eq!(zone.org_id, 1);
+    // Changing a zone keeps checking against the zone's own organisation.
+    let input = ZoneInput {
+        project_id: Some(praksis),
+        ..ZoneInput::new("Kontor")
+    };
+    let id = app
+        .count("SELECT id FROM zones WHERE user_id = (SELECT id FROM users WHERE username = 'bob')")
+        .await;
+    let result = db(&app, move |c| {
+        Ok(zones::update(c, t0(), Actor::User(bob), id, &input))
+    })
+    .await;
+    assert!(
+        matches!(result, Err(ZoneError::UnknownProject)),
+        "{result:?}"
+    );
+}
+
+#[tokio::test]
+async fn key_audit_rows_follow_the_persons_org() {
+    let app = App::new().await;
+    let (_, bob, second) = two_orgs(&app).await;
+    db(&app, move |c| {
+        let new = keys::create(
+            c,
+            t0(),
+            Actor::User(bob),
+            bob,
+            HookKind::Zone,
+            "Home Assistant",
+        )?;
+        keys::revoke(c, t0(), Actor::User(bob), bob, new.id)?;
+        Ok(())
+    })
+    .await;
+    assert_eq!(
+        app.count("SELECT COUNT(*) FROM audit_log WHERE subject_kind = 'hook_key'")
+            .await,
+        2
+    );
+    let in_second = db(&app, move |c| {
+        c.query_row(
+            "SELECT COUNT(*) FROM audit_log WHERE subject_kind = 'hook_key' AND org_id = ?1",
+            [second],
+            |r| r.get::<_, i64>(0),
+        )
+    })
+    .await;
+    assert_eq!(in_second, 2);
+}
+
+#[tokio::test]
+async fn member_org_makes_the_row_and_finds_the_org() {
+    let app = App::new().await;
+    let (alice, bob, second) = two_orgs(&app).await;
+    let fresh = add_user(&app, "carol", "editor").await;
+    let (a, b, c3, none) = db(&app, move |c| {
+        Ok((
+            org::member_org(c, alice)?,
+            org::member_org(c, bob)?,
+            org::member_org(c, fresh)?,
+            org::member_org(c, 9999).is_err(),
+        ))
+    })
+    .await;
+    assert_eq!((a, b, c3), (1, second, org::DEFAULT_ORG_ID));
+    assert!(none, "a user that does not exist has no organisation");
+    assert_eq!(
+        app.count("SELECT COUNT(*) FROM members").await,
+        3,
+        "the missing member row was made"
+    );
+}
+
+/// The audit rows of what is about a person's zone or data are in the
+/// person's organisation.
+#[tokio::test]
+async fn zone_and_privacy_audit_rows_follow_the_persons_org() {
+    let app = App::new().await;
+    let (_, bob, second) = two_orgs(&app).await;
+    let make = |name: &'static str| {
+        let input = ZoneInput::new(name);
+        db(&app, move |c| {
+            Ok(zones::insert(c, t0(), Actor::User(bob), bob, &input).unwrap())
+        })
+    };
+    let kept = make("Kontor").await;
+    let gone = make("Hjemme").await;
+    db(&app, move |c| {
+        let input = ZoneInput::new("Kontor 2");
+        zones::update(c, t0(), Actor::User(bob), kept, &input).unwrap();
+        // No events or entries: the zone is removed.
+        zones::delete(c, t0(), Actor::User(bob), gone).unwrap();
+        // An entry makes the next delete a deactivation.
+        c.execute(
+            "INSERT INTO time_entries (org_id, user_id, start_at, end_at, source, zone_id)
+             VALUES (?1, ?2, '2026-03-29T08:00:00Z', '2026-03-29T09:00:00Z', 'zone', ?3)",
+            params![second, bob, kept],
+        )?;
+        zones::delete(c, t0(), Actor::User(bob), kept).unwrap();
+        Ok(())
+    })
+    .await;
+    for action in ["create", "update", "delete", "deactivate"] {
+        let sql = format!(
+            "SELECT org_id FROM audit_log WHERE subject_kind = 'zone' AND action = '{action}'"
+        );
+        let orgs = db(&app, move |c| {
+            c.prepare(&sql)?
+                .query_map([], |r| r.get::<_, i64>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .await;
+        assert!(!orgs.is_empty(), "{action}: no audit row");
+        assert!(orgs.iter().all(|o| *o == second), "{action}: {orgs:?}");
+    }
+    // Deleting the person's data records itself in the person's organisation.
+    db(&app, move |c| {
+        privacy::delete_person_data(c, t0(), Actor::User(bob), bob).map(|_| ())
+    })
+    .await;
+    assert_eq!(
+        app.count("SELECT COUNT(*) FROM audit_log WHERE subject_kind = 'member'")
+            .await,
+        1
+    );
+    assert_eq!(
+        app.count("SELECT org_id FROM audit_log WHERE subject_kind = 'member'")
+            .await,
+        second
+    );
+}
+
+#[tokio::test]
+async fn a_persons_settings_are_saved_in_the_persons_org_only() {
+    let app = App::new().await;
+    let (alice, bob, second) = two_orgs(&app).await;
+    app.exec(format!(
+        "INSERT INTO projects (org_id, name) VALUES (1, 'Praksis');
+         INSERT INTO projects (org_id, name) VALUES ({second}, 'Trening');"
+    ))
+    .await;
+    let (praksis, trening) = (
+        app.count("SELECT id FROM projects WHERE name = 'Praksis'")
+            .await,
+        app.count("SELECT id FROM projects WHERE name = 'Trening'")
+            .await,
+    );
+    let today = jiff::civil::date(2026, 3, 30);
+    let wanted = |project: Option<i64>, pinned: Vec<i64>| me::MySettings {
+        weekly_target_min: Some(2250),
+        vacation_days: Some(30),
+        workout_project_id: project,
+        pinned,
+    };
+    let (outside, outside_target, own_project, own_pin) = db(&app, move |c| {
+        let w = wanted(None, vec![]);
+        Ok((
+            me::save(c, t0(), Actor::User(alice), 1, bob, today, &w),
+            me::save_target_and_days(c, t0(), Actor::User(alice), 1, bob, today, Some(2250), None),
+            // Another organisation's project, as workout project and as pin.
+            me::save(
+                c,
+                t0(),
+                Actor::User(bob),
+                second,
+                bob,
+                today,
+                &wanted(Some(praksis), vec![]),
+            ),
+            me::save(
+                c,
+                t0(),
+                Actor::User(bob),
+                second,
+                bob,
+                today,
+                &wanted(None, vec![praksis]),
+            ),
+        ))
+    })
+    .await;
+    assert!(matches!(outside, Err(me::MeError::NotFound)), "{outside:?}");
+    assert!(
+        matches!(outside_target, Err(me::MeError::NotFound)),
+        "{outside_target:?}"
+    );
+    assert!(
+        matches!(own_project, Err(me::MeError::UnknownProject)),
+        "{own_project:?}"
+    );
+    assert!(
+        matches!(own_pin, Err(me::MeError::UnknownProject)),
+        "{own_pin:?}"
+    );
+    assert_eq!(app.count("SELECT COUNT(*) FROM member_targets").await, 0);
+    assert_eq!(app.count("SELECT COUNT(*) FROM audit_log").await, 0);
+    // In bob's own organisation it is saved, and the audit row is there.
+    db(&app, move |c| {
+        me::save(
+            c,
+            t0(),
+            Actor::User(bob),
+            second,
+            bob,
+            today,
+            &wanted(Some(trening), vec![trening]),
+        )
+        .map_err(|e| rusqlite::Error::InvalidParameterName(e.to_string()))
+    })
+    .await;
+    assert_eq!(
+        app.count("SELECT COUNT(*) FROM audit_log WHERE subject_kind = 'member'")
+            .await,
+        1
+    );
+    assert_eq!(
+        app.count("SELECT org_id FROM audit_log WHERE subject_kind = 'member'")
+            .await,
+        second
+    );
 }

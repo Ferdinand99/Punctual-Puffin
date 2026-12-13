@@ -16,7 +16,7 @@ use punctual_puffin::audit::{Actor, Subject, for_subject};
 use punctual_puffin::clock::ManualClock;
 use punctual_puffin::db::Source;
 use punctual_puffin::entries::{self, EntryInput};
-use punctual_puffin::org::{self, ORG_ID};
+use punctual_puffin::org::{self, DEFAULT_ORG_ID as ORG_ID};
 use punctual_puffin::period::{self, HolidayCalendar};
 use punctual_puffin::projects::{self, ProjectInput};
 use punctual_puffin::summary::{self, AbsenceKind};
@@ -125,7 +125,7 @@ async fn work(app: &App, user: i64, project: i64, day: &'static str, from: &str,
 /// The stored totals of `user` for 2026-W50.
 async fn week_totals(app: &App, user: i64) -> summary::Totals {
     db(app, move |c| {
-        let o = org::org(c)?;
+        let o = org::org(c, ORG_ID)?;
         summary::load_range(c, &o, user, date(2026, 12, 7), date(2026, 12, 13))
     })
     .await
@@ -190,7 +190,7 @@ async fn full_day_without_target_needs_hours() {
     // The model says the same.
     let err = db(&app, move |c| {
         let member = org::ensure_member(c, alice_id)?;
-        let o = org::org(c)?;
+        let o = org::org(c, ORG_ID)?;
         Ok(absences::insert(
             c,
             t0(),
@@ -320,7 +320,7 @@ async fn day_cannot_exceed_24h() {
     // The model refuses it as DayOverfull.
     let err = db(&app, move |c| {
         let member = org::ensure_member(c, alice_id)?;
-        let o = org::org(c)?;
+        let o = org::org(c, ORG_ID)?;
         Ok(absences::insert(
             c,
             t0(),
@@ -445,7 +445,7 @@ async fn home_work_hours_count_toward_target() {
     }
     work(&app, alice_id, other, "2026-12-11", "08:00", "15:30").await;
     let t = db(&app, move |c| {
-        let o = org::org(c)?;
+        let o = org::org(c, ORG_ID)?;
         summary::load_range(c, &o, alice_id, date(2026, 12, 7), date(2026, 12, 13))
     })
     .await;
@@ -659,7 +659,7 @@ async fn a_target_change_leaves_past_weeks_alone() {
     // The past week and its full day are unchanged.
     w10(&alice.get("/entries?week=2026-W10").await.body);
     let t = db(&app, move |c| {
-        let o = org::org(c)?;
+        let o = org::org(c, ORG_ID)?;
         summary::load_range(c, &o, alice_id, date(2026, 3, 2), date(2026, 3, 8))
     })
     .await;
@@ -768,7 +768,7 @@ async fn the_holiday_calendar_is_the_organisations() {
     let mut alice = Web::new(&app, "alice", "editor").await;
     let alice_id = uid(&app, "alice").await;
     set_target(&app, alice_id, Some(2250)).await;
-    let o = db(&app, |c| org::org(c)).await;
+    let o = db(&app, |c| org::org(c, ORG_ID)).await;
     assert_eq!(o.holiday_calendar, HolidayCalendar::Norway);
     // Christmas Day is no working day in Norway.
     let res = alice.post("/absences", &holiday("2026-12-25")).await;
@@ -791,13 +791,13 @@ async fn the_holiday_calendar_is_the_organisations() {
     assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
     // Without a calendar every weekday counts.
     db(&app, |c| {
-        let mut o = org::org(c)?;
+        let mut o = org::org(c, ORG_ID)?;
         o.holiday_calendar = HolidayCalendar::None;
         org::update_org(c, &o)
     })
     .await;
     assert_eq!(
-        db(&app, |c| org::org(c)).await.holiday_calendar,
+        db(&app, |c| org::org(c, ORG_ID)).await.holiday_calendar,
         HolidayCalendar::None
     );
     let week = alice.get("/entries?week=2026-W52").await;
@@ -1356,7 +1356,7 @@ async fn a_range_over_a_day_with_hours_adds_nothing() {
 /// The stored totals of `user` for the week that starts on `monday`.
 async fn week_totals_of(app: &App, user: i64, monday: jiff::civil::Date) -> summary::Totals {
     db(app, move |c| {
-        let o = org::org(c)?;
+        let o = org::org(c, ORG_ID)?;
         let sunday = monday.checked_add(jiff::Span::new().days(6)).unwrap();
         summary::load_range(c, &o, user, monday, sunday)
     })

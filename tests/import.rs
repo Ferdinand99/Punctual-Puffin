@@ -12,14 +12,14 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
-use common::{App, HOST, Web, add_user};
+use common::{App, HOST, Web, add_org, add_user, put_in_org};
 use jiff::{Timestamp, civil};
 use punctual_puffin::audit::Actor;
 use punctual_puffin::clock::ManualClock;
 use punctual_puffin::db::{MIGRATIONS, ReviewReason, Source, Status};
 use punctual_puffin::entries::{self, EntryInput};
 use punctual_puffin::import::{self, Bundle, ImportError, ImportReport, Mapping, solidtime};
-use punctual_puffin::org::{self, ORG_ID};
+use punctual_puffin::org::{self, DEFAULT_ORG_ID as ORG_ID};
 use punctual_puffin::summary;
 use rusqlite::{Connection, params};
 use vole_kit::db::migrate::{self, MigrationError, MigrationSet, apply_migrations_with};
@@ -1115,7 +1115,7 @@ async fn imported_entries_count_toward_targets_only_if_their_project_counts() {
     .await;
     import_export(&app, admin, &Export::standard()).await;
     let totals = db(&app, move |c| {
-        let o = org::org(c)?;
+        let o = org::org(c, ORG_ID)?;
         summary::load_range(
             c,
             &o,
@@ -1237,7 +1237,7 @@ async fn imported_lines_are_not_marked_as_changed_by_the_administrator() {
     export.entries().set(1, "description", "Endret i solidtime");
     assert_eq!(import_export(&app, admin, &export).await.updated.entries, 1);
     let sheet = db(&app, move |c| {
-        let o = org::org(c)?;
+        let o = org::org(c, ORG_ID)?;
         punctual_puffin::timesheet::build(
             c,
             &o,
@@ -1749,7 +1749,10 @@ fn a_database_from_before_the_import_upgrades_to_the_fresh_one() {
     )
     .unwrap();
     let applied = apply_migrations_with(&mut old, &MIGRATIONS).unwrap();
-    assert_eq!(applied, vec!["0006_import.sql".to_string()]);
+    assert_eq!(
+        applied,
+        vec!["0006_import.sql".to_string(), "0007_orgs.sql".to_string()]
+    );
     let mut fresh = open();
     apply_migrations_with(&mut fresh, &MIGRATIONS).unwrap();
     assert_eq!(schema(&old), schema(&fresh));
@@ -1766,4 +1769,291 @@ fn a_database_from_before_the_import_upgrades_to_the_fresh_one() {
         .collect::<rusqlite::Result<_>>()
         .unwrap();
     assert_eq!(ids, vec!["e-1".to_string()]);
+}
+
+#[tokio::test]
+async fn an_import_cannot_link_a_person_of_another_org() {
+    let app = app().await;
+    let (admin, alice) = people(&app).await;
+    let bob = add_user(&app, "bob-there", "editor").await;
+    let second = add_org(&app, "Andre").await;
+    put_in_org(&app, bob, second, false).await;
+    let bundle = solidtime::parse(&Export::standard().zip()).unwrap();
+    // The suggestion leaves out a person of another organisation, even one
+    // an earlier import had linked.
+    let mut m = mapping(&app, &bundle).await;
+    assert_eq!(m.members.get(&member(1)), Some(&Some(alice)));
+    m.members.insert(member(2), Some(bob));
+    let (b, w) = (bundle.clone(), m.clone());
+    let result = db(&app, move |c| {
+        Ok(import::apply(c, now(), Actor::User(admin), ORG_ID, &b, &w).map(|_| ()))
+    })
+    .await;
+    assert!(
+        matches!(result, Err(ImportError::UnknownPerson(id)) if id == bob),
+        "{result:?}"
+    );
+    let (b, w) = (bundle.clone(), m.clone());
+    let preview = db(&app, move |c| {
+        Ok(import::preview(c, now(), ORG_ID, &b, &w).map(|_| ()))
+    })
+    .await;
+    assert!(matches!(preview, Err(ImportError::UnknownPerson(id)) if id == bob));
+    // Nothing was stored, in either organisation.
+    assert_eq!(app.count("SELECT COUNT(*) FROM time_entries").await, 0);
+    // In bob's own organisation he is the one that can be linked ...
+    let (b, w) = (bundle.clone(), m.clone());
+    let own = db(&app, move |c| {
+        Ok(import::preview(c, now(), second, &b, &w).map(|_| ()))
+    })
+    .await;
+    assert!(
+        !matches!(own, Err(ImportError::UnknownPerson(id)) if id == bob),
+        "{own:?}"
+    );
+    // ... and alice (of the first organisation) is not.
+    let mut other = m;
+    other.members.insert(member(2), None);
+    other.members.insert(member(1), Some(alice));
+    let preview = db(&app, move |c| {
+        Ok(import::preview(c, now(), second, &bundle, &other).map(|_| ()))
+    })
+    .await;
+    assert!(matches!(preview, Err(ImportError::UnknownPerson(id)) if id == alice));
+}
+
+#[tokio::test]
+async fn the_suggested_links_only_name_people_of_the_org() {
+    let app = app().await;
+    let (_, alice) = people(&app).await;
+    let second = add_org(&app, "Andre").await;
+    put_in_org(&app, alice, second, false).await;
+    let bundle = solidtime::parse(&Export::standard().zip()).unwrap();
+    // alice's user name is her email, but she is not in the first
+    // organisation any more.
+    let m = mapping(&app, &bundle).await;
+    assert_eq!(m.members.get(&member(1)), Some(&None));
+}
+
+#[tokio::test]
+async fn an_import_audits_in_the_org_it_runs_in() {
+    let app = app().await;
+    let (admin, _) = people(&app).await;
+    let second = add_org(&app, "Andre").await;
+    let bundle = solidtime::parse(&Export::standard().zip()).unwrap();
+    // Nobody is linked: only the projects and clients are made.
+    let mut m = mapping(&app, &bundle).await;
+    for person in m.members.values_mut() {
+        *person = None;
+    }
+    let (b, w) = (bundle, m);
+    db(&app, move |c| {
+        Ok(import::apply(c, now(), Actor::User(admin), second, &b, &w).unwrap())
+    })
+    .await;
+    let (all, in_second) = db(&app, move |c| {
+        c.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(org_id = ?1), 0) FROM audit_log
+              WHERE subject_kind = 'project'",
+            [second],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        )
+    })
+    .await;
+    assert!(all > 0);
+    assert_eq!(
+        all, in_second,
+        "every project row is in the importing organisation"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The pages in more than one organisation
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn an_upload_is_not_used_in_another_org() {
+    let app = app().await;
+    let alice = add_user(&app, "alice@example.com", "editor").await;
+    let mut admin = Web::new(&app, "admin", "admin").await;
+    let second = add_org(&app, "Andre").await;
+    // The upload is made in the first organisation.
+    let res = admin.send(multipart(&Export::standard().zip(), true)).await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    let map_url = res.header("location").to_string();
+    assert_eq!(admin.get(&map_url).await.status, StatusCode::OK);
+    // The administrator switches to the second organisation: the upload is
+    // not found there, to read, to check or to use.
+    let res = admin
+        .post("/org/switch", &[("org", &second.to_string())])
+        .await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER);
+    let alice_field = format!("m-{}", member(1));
+    let value = alice.to_string();
+    let form = [(alice_field.as_str(), value.as_str())];
+    assert_eq!(admin.get(&map_url).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        admin.post(&map_url, &form).await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        admin.post(&format!("{map_url}/apply"), &form).await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(app.count("SELECT COUNT(*) FROM time_entries").await, 0);
+    // Back home it is still there, and it can be used.
+    admin.post("/org/switch", &[("org", "1")]).await;
+    assert_eq!(admin.get(&map_url).await.status, StatusCode::OK);
+    let res = admin.post(&map_url, &form).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+}
+
+#[tokio::test]
+async fn an_import_report_is_not_found_in_another_org() {
+    let app = app().await;
+    let alice = add_user(&app, "alice@example.com", "editor").await;
+    let mut admin = Web::new(&app, "admin", "admin").await;
+    let second = add_org(&app, "Andre").await;
+    let res = admin.send(multipart(&Export::standard().zip(), true)).await;
+    let map_url = res.header("location").to_string();
+    let alice_field = format!("m-{}", member(1));
+    let bob_field = format!("m-{}", member(2));
+    let value = alice.to_string();
+    let form = [
+        (alice_field.as_str(), value.as_str()),
+        (bob_field.as_str(), ""),
+    ];
+    admin.post(&map_url, &form).await;
+    let res = admin.post(&format!("{map_url}/apply"), &form).await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    let report_url = res.header("location").to_string();
+    assert_eq!(admin.get(&report_url).await.status, StatusCode::OK);
+    // The runs of the first organisation are not listed in, or reachable
+    // from, the second.
+    admin
+        .post("/org/switch", &[("org", &second.to_string())])
+        .await;
+    assert_eq!(admin.get(&report_url).await.status, StatusCode::NOT_FOUND);
+    let page = admin.get("/settings/import").await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    assert!(!page.body.contains(&report_url), "{}", page.body);
+}
+
+#[tokio::test]
+async fn an_org_admin_who_is_an_editor_imports_into_their_own_org() {
+    let app = app().await;
+    let mut admin = Web::new(&app, "admin", "admin").await;
+    let mut bob = Web::new(&app, "bob", "editor").await;
+    let (a, b) = (
+        app.count("SELECT id FROM users WHERE username = 'admin'")
+            .await,
+        app.count("SELECT id FROM users WHERE username = 'bob'")
+            .await,
+    );
+    let second = add_org(&app, "Andre").await;
+    put_in_org(&app, b, second, true).await;
+    assert_eq!(bob.get("/settings/import").await.status, StatusCode::OK);
+    let res = bob.send(multipart(&Export::standard().zip(), true)).await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    let map_url = res.header("location").to_string();
+    let page = bob.get(&map_url).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    // Only the organisation's own people can be linked.
+    let alice_field = format!("m-{}", member(1));
+    let own = b.to_string();
+    let res = bob
+        .post(&map_url, &[(alice_field.as_str(), own.as_str())])
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    let other = a.to_string();
+    let res = bob
+        .post(&map_url, &[(alice_field.as_str(), other.as_str())])
+        .await;
+    assert_eq!(res.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", res.body);
+    // Nobody else's upload is bob's: the administrator cannot open it.
+    assert_eq!(admin.get(&map_url).await.status, StatusCode::SEE_OTHER);
+}
+
+#[tokio::test]
+async fn an_org_admin_imports_for_colleagues_only_when_admins_see_all() {
+    let app = app().await;
+    let mut admin = Web::new(&app, "admin", "admin").await;
+    let mut bob = Web::new(&app, "bob", "editor").await;
+    let b = app
+        .count("SELECT id FROM users WHERE username = 'bob'")
+        .await;
+    let kim = add_user(&app, "kim", "editor").await;
+    let second = add_org(&app, "Andre").await;
+    put_in_org(&app, b, second, true).await;
+    put_in_org(&app, kim, second, false).await;
+    app.exec(format!(
+        "UPDATE organisations SET admin_sees_all = 0 WHERE id = {second}"
+    ))
+    .await;
+    let res = bob.send(multipart(&Export::standard().zip(), true)).await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    let map_url = res.header("location").to_string();
+    let (f1, f2) = (format!("m-{}", member(1)), format!("m-{}", member(2)));
+    // Only bob himself is on offer, and nobody else is suggested.
+    let page = bob.get(&map_url).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    assert!(
+        page.body.contains(&format!("<option value=\"{b}\"")),
+        "{}",
+        page.body
+    );
+    assert!(
+        !page.body.contains(&format!("<option value=\"{kim}\"")),
+        "{}",
+        page.body
+    );
+    // Linking a colleague is refused with a clear message, nothing imported.
+    let (kim_s, b_s) = (kim.to_string(), b.to_string());
+    let res = bob
+        .post(
+            &map_url,
+            &[(f1.as_str(), kim_s.as_str()), (f2.as_str(), "")],
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", res.body);
+    assert!(res.body.contains("Only you can be linked"), "{}", res.body);
+    let res = bob
+        .post(
+            &format!("{map_url}/apply"),
+            &[(f1.as_str(), kim_s.as_str()), (f2.as_str(), "")],
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", res.body);
+    assert_eq!(app.count("SELECT COUNT(*) FROM time_entries").await, 0);
+    // Himself is fine.
+    let res = bob
+        .post(&map_url, &[(f1.as_str(), b_s.as_str()), (f2.as_str(), "")])
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    // With "administrators see all" on, colleagues can be linked.
+    app.exec(format!(
+        "UPDATE organisations SET admin_sees_all = 1 WHERE id = {second}"
+    ))
+    .await;
+    let res = bob
+        .post(
+            &map_url,
+            &[(f1.as_str(), kim_s.as_str()), (f2.as_str(), "")],
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    // The instance administrator may always, also with it off.
+    app.exec(format!(
+        "UPDATE organisations SET admin_sees_all = 0 WHERE id = {second}"
+    ))
+    .await;
+    admin
+        .post("/org/switch", &[("org", &second.to_string())])
+        .await;
+    let res = admin.send(multipart(&Export::standard().zip(), true)).await;
+    let url = res.header("location").to_string();
+    let res = admin
+        .post(&url, &[(f1.as_str(), kim_s.as_str()), (f2.as_str(), "")])
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
 }

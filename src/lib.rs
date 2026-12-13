@@ -22,12 +22,14 @@ pub mod import;
 pub mod me;
 pub mod names;
 pub mod org;
+pub mod org_split;
 pub mod period;
 pub mod privacy;
 pub mod product;
 pub mod projects;
 pub mod reports;
 pub mod review;
+pub mod scope;
 pub mod server;
 pub mod shell;
 pub mod summary;
@@ -155,12 +157,16 @@ pub fn router(puffin: Puffin) -> Router {
         .merge(timesheet::pages::router())
         .merge(reports::router())
         .merge(admin::router())
+        .merge(org_split::router())
         .merge(privacy::router())
+        .merge(scope::router())
         .merge(zones::pages::router())
         .merge(hooks::router())
         .merge(workouts::pages::router())
         .merge(import::pages::router())
         .merge(kit_pages::router())
+        // Inside the sign-in check, so the notice can see who is signed in.
+        .route_layer(from_fn_with_state(core.clone(), scope::banner))
         .route_layer(from_fn_with_state(core.clone(), guard::require_auth));
     // Programs, not browsers: the machine headers on every answer.
     let machines = machine(hook_routes());
@@ -176,6 +182,7 @@ pub fn router(puffin: Puffin) -> Router {
         .merge(public)
         .fallback(vole_kit::http::error::not_found)
         .layer(Extension(puffin))
+        .layer(from_fn(scope::clear_on_logout))
         .layer(from_fn_with_state(core.clone(), guard::csrf_guard))
         .layer(from_fn_with_state(core.clone(), vole_kit::i18n::layer))
         .layer(from_fn(vole_kit::http::error::negotiate))

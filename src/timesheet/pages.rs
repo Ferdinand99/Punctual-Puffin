@@ -35,10 +35,11 @@ use super::{
 };
 use crate::Puffin;
 use crate::access::{self, Picker, Shown};
-use crate::org::{self, Org};
+use crate::org::Org;
 use crate::period;
 use crate::reports::{Format, file_response, log_export};
 use crate::review;
+use crate::scope::OrgScope;
 
 /// The media type of a `.docx` file.
 pub const DOCX_TYPE: &str =
@@ -368,18 +369,14 @@ fn unchecked_view(sheet: &Timesheet) -> Vec<UncheckedView> {
 // Handlers
 // ---------------------------------------------------------------------------
 
-async fn load_org(core: &Core) -> ApiResult<Org> {
-    core.with_conn(|c| org::org(c)).await
-}
-
 async fn shown_person(
     core: &Core,
     user: &CurrentUser,
-    org: &Org,
+    scope: &OrgScope,
     asked: Option<String>,
 ) -> ApiResult<Shown> {
-    let (viewer, org2) = (user.clone(), org.clone());
-    core.with_conn(move |c| access::shown(c, &viewer, &org2, asked.as_deref()))
+    let (viewer, scope) = (user.clone(), scope.clone());
+    core.with_conn(move |c| access::shown(c, &viewer, &scope, asked.as_deref()))
         .await?
         .ok_or(ApiError::NotFound)
 }
@@ -401,18 +398,19 @@ async fn page(
     State(core): State<Core>,
     Extension(puffin): Extension<Puffin>,
     user: CurrentUser,
+    scope: OrgScope,
     jar: SignedCookieJar,
     uri: Uri,
 ) -> ApiResult<impl IntoResponse> {
     let now = puffin.clock.now();
-    let org = load_org(&core).await?;
-    let shown = shown_person(&core, &user, &org, query_value(&uri, "user")).await?;
-    let today = period::local_date(now, &period::tz_of(&org));
+    let org = &scope.org;
+    let shown = shown_person(&core, &user, &scope, query_value(&uri, "user")).await?;
+    let today = period::local_date(now, &period::tz_of(org));
     let (range, error) = match asked_period(&uri, today) {
         Ok(range) => (range, String::new()),
         Err(key) => (this_week(today), i18n::t(key).to_string()),
     };
-    let sheet = load_sheet(&core, &org, shown.user_id, range, now, Options::default()).await?;
+    let sheet = load_sheet(&core, org, shown.user_id, range, now, Options::default()).await?;
     let user_q = shown.query('&');
     let (prev, next) = neighbours(sheet.from, sheet.to);
     let (week_from, week_to) = this_week(today);
@@ -483,15 +481,16 @@ async fn download(
     State(core): State<Core>,
     Extension(puffin): Extension<Puffin>,
     user: CurrentUser,
+    scope: OrgScope,
     jar: SignedCookieJar,
     method: Method,
     uri: Uri,
 ) -> ApiResult<Response> {
     let format = Format::of_path(uri.path()).ok_or(ApiError::NotFound)?;
     let now = puffin.clock.now();
-    let org = load_org(&core).await?;
-    let shown = shown_person(&core, &user, &org, query_value(&uri, "user")).await?;
-    let today = period::local_date(now, &period::tz_of(&org));
+    let org = &scope.org;
+    let shown = shown_person(&core, &user, &scope, query_value(&uri, "user")).await?;
+    let today = period::local_date(now, &period::tz_of(org));
     let range = asked_period(&uri, today).map_err(|key| {
         // A file request shows nothing instead: the message says only
         // what is wrong.
@@ -504,7 +503,7 @@ async fn download(
     let opts = Options {
         signature: truthy(query_value(&uri, "signature")),
     };
-    let sheet = load_sheet(&core, &org, shown.user_id, range, now, opts).await?;
+    let sheet = load_sheet(&core, org, shown.user_id, range, now, opts).await?;
     let user_q = shown.query('&');
 
     if sheet.needs_confirm() && !truthy(query_value(&uri, "confirm")) {

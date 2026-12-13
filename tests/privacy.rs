@@ -363,15 +363,30 @@ async fn the_page_says_what_is_stored_and_what_will_be_deleted() {
     // The keeping times, from the code.
     assert!(res.body.contains("90 days"), "{}", res.body);
     assert!(res.body.contains("730 days"), "{}", res.body);
-    // Copies taken before an upgrade, on the list and on the warning.
+    // Copies taken before an upgrade or a move to an own organisation, on the
+    // list and on the warning.
     assert!(
-        res.body.contains("30 days; the 2 newest are always kept"),
+        res.body
+            .contains("30 days; the 2 newest copies from before an upgrade are always kept"),
         "{}",
         res.body
     );
     assert!(
         res.body
-            .contains("after 30 days, apart from the 2 newest, which are always kept"),
+            .contains("before an administrator moves a person to an organisation of their own"),
+        "{}",
+        res.body
+    );
+    assert!(
+        res.body.contains(
+            "after 30 days, apart from the 2 newest upgrade copies, which are always kept"
+        ),
+        "{}",
+        res.body
+    );
+    assert!(
+        res.body
+            .contains("before a person was moved to an organisation of their own"),
         "{}",
         res.body
     );
@@ -402,6 +417,17 @@ async fn the_page_says_what_is_stored_and_what_will_be_deleted() {
         )
         .await;
     assert!(res.body.contains("90 dager"), "{}", res.body);
+    assert!(
+        res.body.contains("flyttet til en egen organisasjon"),
+        "{}",
+        res.body
+    );
+    assert!(
+        res.body
+            .contains("de 2 nyeste kopiene fra før en oppgradering beholdes alltid"),
+        "{}",
+        res.body
+    );
     assert!(
         res.body.contains("lagrer aldri koordinater"),
         "{}",
@@ -945,6 +971,38 @@ async fn nightly_clean_up_drops_old_copies_but_keeps_the_two_newest() {
     assert_eq!(privacy::prune_backups(&dir, "puffin-before-", now()), 1);
     assert!(!dir.join(&names[1]).exists());
     assert!(dir.join(&names[0]).exists());
+}
+
+#[tokio::test]
+async fn a_split_copy_is_not_one_of_the_copies_that_are_always_kept() {
+    let app = app().await;
+    let dir = app.dir.join("backups");
+    std::fs::create_dir_all(&dir).unwrap();
+    let stamp = |days: i64| (now() - SignedDuration::from_hours(days * 24)).as_second();
+    let upgrades = [
+        // The two newest upgrade copies stay even when old.
+        format!("puffin-before-0007_orgs-{}.db", stamp(40)),
+        format!("puffin-before-0006_x-{}.db", stamp(45)),
+        // The third goes.
+        format!("puffin-before-0005_privacy-{}.db", stamp(50)),
+    ];
+    let young_split = format!("puffin-before-split-{}.db", stamp(10));
+    let old_split = format!("puffin-before-split-{}-2.db", stamp(35));
+    for name in upgrades.iter().chain([&young_split, &old_split]) {
+        std::fs::write(dir.join(name), b"copy").unwrap();
+    }
+    std::fs::write(dir.join(format!("{old_split}.plaintext-secrets")), b"note").unwrap();
+
+    // The young split copy is newer than every upgrade copy, but takes none of
+    // their places; the old one follows the 30 days.
+    assert_eq!(privacy::prune_backups(&dir, "puffin-before-", now()), 2);
+    for name in [&upgrades[0], &upgrades[1], &young_split] {
+        assert!(dir.join(name).exists(), "{name}");
+    }
+    for name in [&upgrades[2], &old_split] {
+        assert!(!dir.join(name).exists(), "{name}");
+    }
+    assert!(!dir.join(format!("{old_split}.plaintext-secrets")).exists());
 }
 
 // ---------------------------------------------------------------------------

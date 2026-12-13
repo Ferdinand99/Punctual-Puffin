@@ -15,7 +15,7 @@ use punctual_puffin::clients::{self, Client};
 use punctual_puffin::clock::ManualClock;
 use punctual_puffin::hooks::keys::{self, HookKind};
 use punctual_puffin::names::NameError;
-use punctual_puffin::org::ORG_ID;
+use punctual_puffin::org::DEFAULT_ORG_ID as ORG_ID;
 use punctual_puffin::projects::{self, ProjectInput};
 use punctual_puffin::tags;
 use punctual_puffin::zones::ticker;

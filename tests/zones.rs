@@ -6,7 +6,9 @@ mod common;
 
 use std::sync::Arc;
 
-use common::{App, add_user};
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use common::{App, add_org, add_user, put_in_org};
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
 use punctual_puffin::audit::{Actor, Subject, for_subject};
@@ -14,6 +16,7 @@ use punctual_puffin::clock::{Clock, ManualClock};
 use punctual_puffin::db::Source;
 use punctual_puffin::entries::timer::{StopReason, start_timer, stop_timer};
 use punctual_puffin::entries::{self, EntryInput, breaks};
+use punctual_puffin::hooks::keys::{self, HookKind};
 use punctual_puffin::zones::machine::{ACT_WINDOW, Derived, Kind, LOOKBACK, derive_window};
 use punctual_puffin::zones::reconcile::{self, Report};
 use punctual_puffin::zones::ticker::{self, TickReport};
@@ -3420,4 +3423,149 @@ async fn a_long_stay_cut_by_its_own_entries_records_no_refusal() {
         "{pending:?}"
     );
     assert_eq!(discards(&app).await, 0);
+}
+
+// ---------------------------------------------------------------------------
+// Several organisations: the zone, the key and the ticker follow the person
+// ---------------------------------------------------------------------------
+
+/// alice in organisation 1, bob in a second one with its own project "Kurs";
+/// the ids of bob, his organisation and the project.
+async fn bob_in_his_own_org(app: &App) -> (i64, i64, i64) {
+    let bob = add_user(app, "bob", "editor").await;
+    let second = add_org(app, "Andre").await;
+    put_in_org(app, bob, second, false).await;
+    let kurs = db(app, move |c| {
+        c.execute(
+            "INSERT INTO projects (org_id, name) VALUES (?1, 'Kurs')",
+            params![second],
+        )?;
+        Ok(c.last_insert_rowid())
+    })
+    .await;
+    (bob, second, kurs)
+}
+
+#[tokio::test]
+async fn a_zone_is_made_in_its_persons_org() {
+    let (app, _) = app().await;
+    let alice = add_user(&app, "alice", "editor").await;
+    let (bob, second, _) = bob_in_his_own_org(&app).await;
+    assert_eq!(zone_for(&app, bob).await.org_id, second);
+    assert_eq!(zone_for(&app, alice).await.org_id, 1);
+}
+
+#[tokio::test]
+async fn a_zone_event_lands_in_the_persons_org() {
+    let (app, clock) = app().await;
+    let alice = add_user(&app, "alice", "editor").await;
+    let praksis = project(&app, "Praksis").await;
+    work_zone(&app, alice, praksis).await;
+    let (bob, second, kurs) = bob_in_his_own_org(&app).await;
+    let zone = work_zone(&app, bob, kurs).await;
+    let k = db(&app, move |c| {
+        Ok(keys::create(
+            c,
+            utc("2026-11-01T00:00:00Z"),
+            Actor::User(bob),
+            bob,
+            HookKind::Zone,
+            "Home Assistant",
+        )?
+        .key)
+    })
+    .await;
+    let body = serde_json::json!({
+        "zone": zone.public_id, "event": "enter", "at": "2026-12-10T08:00:00+01:00"
+    })
+    .to_string();
+    clock.set(thu("08:00:01"));
+    let res = app
+        .send(
+            Request::post("/api/hooks/ha")
+                .header(header::AUTHORIZATION, format!("Bearer {k}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    // Only bob's stay is recorded; his zone, entry and audit rows are in his
+    // organisation.
+    tick(&app, &clock, thu("08:04")).await;
+    assert_eq!(
+        app.count("SELECT COUNT(*) FROM time_entries WHERE source = 'zone'")
+            .await,
+        1
+    );
+    assert_eq!(
+        app.count("SELECT org_id FROM time_entries WHERE source = 'zone'")
+            .await,
+        second
+    );
+    assert_eq!(
+        app.count("SELECT COUNT(*) FROM audit_log WHERE subject_kind = 'entry'")
+            .await,
+        1
+    );
+    assert_eq!(
+        app.count("SELECT org_id FROM audit_log WHERE subject_kind = 'entry'")
+            .await,
+        second
+    );
+    // Nothing went to the first organisation.
+    assert_eq!(
+        app.count("SELECT COUNT(*) FROM time_entries WHERE org_id = 1")
+            .await,
+        0
+    );
+}
+
+#[tokio::test]
+async fn the_ticker_closes_forgotten_timers_in_every_org() {
+    let (app, clock) = app().await;
+    let alice = add_user(&app, "alice", "editor").await;
+    let (bob, second, _) = bob_in_his_own_org(&app).await;
+    // The second organisation forgets after two hours, the first after 12.
+    app.exec(format!(
+        "UPDATE organisations SET max_timer_hours = 2 WHERE id = {second}"
+    ))
+    .await;
+    let started = utc("2026-12-10T05:00:00Z");
+    for (user, org) in [(alice, 1), (bob, second)] {
+        app.exec(format!(
+            "INSERT INTO time_entries (org_id, user_id, start_at, source)
+             VALUES ({org}, {user}, '2026-12-10T05:00:00Z', 'timer')"
+        ))
+        .await;
+    }
+    // Three hours later.
+    tick(&app, &clock, started + SignedDuration::from_hours(3)).await;
+    let state = |user: i64| {
+        db(&app, move |c| {
+            c.query_row(
+                "SELECT end_at, status, review_reason FROM time_entries WHERE user_id = ?1",
+                [user],
+                |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                    ))
+                },
+            )
+        })
+    };
+    let (end, status, reason) = state(bob).await;
+    assert_eq!(end.as_deref(), Some("2026-12-10T07:00:00Z"));
+    assert_eq!(
+        (status.as_str(), reason.as_deref()),
+        ("needs_review", Some("auto_closed"))
+    );
+    let (end, status, _) = state(alice).await;
+    assert_eq!(
+        (end, status.as_str()),
+        (None, "ok"),
+        "the first organisation allows 12 hours"
+    );
 }

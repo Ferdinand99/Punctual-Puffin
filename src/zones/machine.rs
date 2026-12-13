@@ -34,7 +34,7 @@ pub struct Rules {
     pub max_open: SignedDuration,
     /// Whether an open entry is closed for review at local midnight.
     pub close_at_midnight: bool,
-    /// The organisation's time zone (for midnight).
+    /// The instance's time zone (for midnight).
     pub tz: TimeZone,
 }
 

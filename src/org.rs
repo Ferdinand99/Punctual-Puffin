@@ -1,4 +1,5 @@
-//! The organisation (one row, id 1) and its members.
+//! The organisations (there can be several; each person belongs to one) and
+//! their members.
 
 use jiff::civil;
 use rusqlite::types::Type;
@@ -7,8 +8,8 @@ use vole_kit::db::settings;
 
 use crate::period::{HolidayCalendar, TargetPlan};
 
-/// The id of the one organisation.
-pub const ORG_ID: i64 = 1;
+/// The id of the first organisation: the one a new member goes to.
+pub const DEFAULT_ORG_ID: i64 = 1;
 
 /// The time zone when none is set.
 pub const DEFAULT_TIMEZONE: &str = "Europe/Oslo";
@@ -30,7 +31,7 @@ pub struct Org {
 }
 
 /// The organisation's time zone: the kit's `timezone` setting (which the
-/// General page and [`update_org`] write), or [`DEFAULT_TIMEZONE`] when it is
+/// General page writes), or [`DEFAULT_TIMEZONE`] when it is
 /// not set or not a zone. Every reader of the time zone goes through here.
 pub fn timezone(conn: &Connection) -> rusqlite::Result<String> {
     Ok(settings::get(conn, settings::TIMEZONE)?
@@ -38,42 +39,74 @@ pub fn timezone(conn: &Connection) -> rusqlite::Result<String> {
         .unwrap_or_else(|| DEFAULT_TIMEZONE.to_string()))
 }
 
-/// The organisation (the row with id 1).
-pub fn org(conn: &Connection) -> rusqlite::Result<Org> {
+const ORG_SELECT: &str = "SELECT id, name, admin_sees_all, max_timer_hours, holiday_calendar
+                            FROM organisations";
+
+fn org_row(r: &Row<'_>, timezone: String) -> rusqlite::Result<Org> {
+    let cal: String = r.get(4)?;
+    Ok(Org {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        timezone,
+        admin_sees_all: r.get(2)?,
+        max_timer_hours: r.get(3)?,
+        holiday_calendar: HolidayCalendar::parse(&cal).ok_or_else(|| {
+            rusqlite::Error::FromSqlConversionFailure(
+                4,
+                Type::Text,
+                format!("unexpected holiday calendar {cal:?}").into(),
+            )
+        })?,
+    })
+}
+
+/// The organisation `org_id`. Fails with `QueryReturnedNoRows` when there is
+/// none.
+pub fn org(conn: &Connection, org_id: i64) -> rusqlite::Result<Org> {
     let timezone = timezone(conn)?;
     conn.query_row(
-        "SELECT id, name, admin_sees_all, max_timer_hours, holiday_calendar
-           FROM organisations WHERE id = ?1",
-        params![ORG_ID],
-        |r| {
-            let cal: String = r.get(4)?;
-            Ok(Org {
-                id: r.get(0)?,
-                name: r.get(1)?,
-                timezone,
-                admin_sees_all: r.get(2)?,
-                max_timer_hours: r.get(3)?,
-                holiday_calendar: HolidayCalendar::parse(&cal).ok_or_else(|| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        4,
-                        Type::Text,
-                        format!("unexpected holiday calendar {cal:?}").into(),
-                    )
-                })?,
-            })
-        },
+        &format!("{ORG_SELECT} WHERE id = ?1"),
+        params![org_id],
+        |r| org_row(r, timezone),
     )
 }
 
-/// Saves the organisation. The time zone goes to the kit's `timezone`
-/// setting, where it is kept ([`timezone`]). Both writes are one unit
-/// (`db::write`), so it also works inside the caller's transaction. Fails
-/// with `QueryReturnedNoRows` when there is no organisation `org.id`.
-pub fn update_org(conn: &Connection, org: &Org) -> rusqlite::Result<()> {
-    crate::db::write(conn, || write_org(conn, org))
+/// The organisation `org_id`, or `None` when there is none.
+pub fn get(conn: &Connection, org_id: i64) -> rusqlite::Result<Option<Org>> {
+    org(conn, org_id).optional()
 }
 
-fn write_org(conn: &Connection, org: &Org) -> rusqlite::Result<()> {
+/// Every organisation, by id.
+pub fn all(conn: &Connection) -> rusqlite::Result<Vec<Org>> {
+    let timezone = timezone(conn)?;
+    let mut stmt = conn.prepare(&format!("{ORG_SELECT} ORDER BY id"))?;
+    stmt.query_map([], |r| org_row(r, timezone.clone()))?
+        .collect()
+}
+
+/// Makes a new organisation called `name` with the settings of `like`
+/// (whether an administrator sees everyone, the longest timer, the holiday
+/// calendar), and returns its id. The time zone is the instance's.
+pub fn create(conn: &Connection, name: &str, like: &Org) -> rusqlite::Result<i64> {
+    conn.execute(
+        "INSERT INTO organisations (name, admin_sees_all, max_timer_hours, holiday_calendar)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![
+            name,
+            like.admin_sees_all,
+            like.max_timer_hours,
+            like.holiday_calendar.as_str()
+        ],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// Saves the organisation's name and settings. The time zone is not the
+/// organisation's: it is the instance's (the kit's `timezone` setting, which
+/// the General page writes), so `org.timezone` is ignored here. Fails with
+/// `QueryReturnedNoRows` when there is no organisation `org.id`. A single
+/// statement, so it also works inside the caller's transaction.
+pub fn update_org(conn: &Connection, org: &Org) -> rusqlite::Result<()> {
     let rows = conn.execute(
         "UPDATE organisations
             SET name = ?2, admin_sees_all = ?3, max_timer_hours = ?4, holiday_calendar = ?5
@@ -89,7 +122,7 @@ fn write_org(conn: &Connection, org: &Org) -> rusqlite::Result<()> {
     if rows == 0 {
         return Err(rusqlite::Error::QueryReturnedNoRows);
     }
-    settings::set(conn, settings::TIMEZONE, &org.timezone)
+    Ok(())
 }
 
 /// A person who tracks time: the kit's user plus Puffin's per-person settings.
@@ -101,6 +134,8 @@ pub struct Member {
     pub org_id: i64,
     /// The display name, or the user name when there is none.
     pub display_name: String,
+    /// An administrator of the organisation: the instance's administrator
+    /// role, or the organisation administrator flag ([`set_org_admin`]).
     pub is_admin: bool,
     /// The project a workout entry goes to; `None` = no project.
     pub workout_project_id: Option<i64>,
@@ -111,7 +146,7 @@ pub const DEFAULT_VACATION_DAYS: i64 = 25;
 
 const MEMBER_SELECT: &str = "SELECT m.user_id, m.org_id,
         CASE WHEN TRIM(u.display_name) = '' THEN u.username ELSE u.display_name END,
-        u.role = 'admin', m.workout_project_id
+        (m.org_admin = 1 OR u.role = 'admin'), m.workout_project_id
    FROM members m JOIN users u ON u.id = m.user_id";
 
 fn member_row(r: &Row<'_>) -> rusqlite::Result<Member> {
@@ -134,13 +169,48 @@ pub fn ensure_member(conn: &Connection, user_id: i64) -> rusqlite::Result<Member
     }
     conn.execute(
         "INSERT OR IGNORE INTO members (user_id, org_id) VALUES (?1, ?2)",
-        params![user_id, ORG_ID],
+        params![user_id, DEFAULT_ORG_ID],
     )?;
     conn.query_row(
         &format!("{MEMBER_SELECT} WHERE m.user_id = ?1"),
         params![user_id],
         member_row,
     )
+}
+
+/// The organisation `user_id` belongs to. The member row is made at the
+/// first call, as [`ensure_member`] does. Fails when the user does not exist.
+pub fn member_org(conn: &Connection, user_id: i64) -> rusqlite::Result<i64> {
+    Ok(ensure_member(conn, user_id)?.org_id)
+}
+
+/// Whether `user_id` is a member of organisation `org_id`. A user with no
+/// member row yet counts as a member of [`DEFAULT_ORG_ID`] only; a user id
+/// that does not exist is a member of nothing.
+pub fn is_member_of(conn: &Connection, user_id: i64, org_id: i64) -> rusqlite::Result<bool> {
+    Ok(match member(conn, user_id)? {
+        Some(m) => m.org_id == org_id,
+        None => {
+            org_id == DEFAULT_ORG_ID
+                && conn.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM users WHERE id = ?1)",
+                    params![user_id],
+                    |r| r.get::<_, bool>(0),
+                )?
+        }
+    })
+}
+
+/// Makes the person an administrator of their organisation, or takes it
+/// away. This is not the instance's administrator role. Fails when the user
+/// does not exist.
+pub fn set_org_admin(conn: &Connection, user_id: i64, on: bool) -> rusqlite::Result<()> {
+    ensure_member(conn, user_id)?;
+    conn.execute(
+        "UPDATE members SET org_admin = ?2 WHERE user_id = ?1",
+        params![user_id, on],
+    )?;
+    Ok(())
 }
 
 /// The member row of `user_id`, if it has been made (also for a user who is
@@ -168,7 +238,7 @@ pub fn ensure_members(conn: &Connection) -> rusqlite::Result<()> {
         conn.execute(
             "INSERT OR IGNORE INTO members (user_id, org_id)
              SELECT id, ?1 FROM users WHERE active = 1",
-            params![ORG_ID],
+            params![DEFAULT_ORG_ID],
         )?;
     }
     Ok(())

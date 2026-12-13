@@ -33,7 +33,7 @@ use crate::audit::{Actor, Subject, record_at};
 use crate::clients::name_error_text;
 use crate::db::write;
 use crate::names::{self, NameError};
-use crate::org::ORG_ID;
+use crate::scope::OrgScope;
 
 /// The Settings tab for tags: everyone keeps the list of tags.
 pub const TAB: SettingsTab = SettingsTab {
@@ -139,6 +139,7 @@ pub fn insert(
         let created = get(conn, org_id, id)?.ok_or(NameError::NotFound)?;
         record_at(
             conn,
+            org_id,
             now,
             actor,
             None,
@@ -180,6 +181,7 @@ pub fn rename(
         };
         record_at(
             conn,
+            org_id,
             now,
             actor,
             None,
@@ -224,6 +226,7 @@ pub fn delete(
         was["zones"] = json!(zones);
         record_at(
             conn,
+            org_id,
             now,
             actor,
             None,
@@ -307,13 +310,14 @@ struct Extra {
 async fn render_list(
     core: &Core,
     user: &CurrentUser,
+    org_id: i64,
     jar: &SignedCookieJar,
     extra: Extra,
 ) -> ApiResult<(SignedCookieJar, HtmlTemplate<ListPage>)> {
     let rows = core
         .with_conn(move |c| {
-            let counts = entry_counts(c, ORG_ID)?;
-            Ok(list(c, ORG_ID)?
+            let counts = entry_counts(c, org_id)?;
+            Ok(list(c, org_id)?
                 .into_iter()
                 .map(|t| TagRow {
                     entries: counts.get(&t.id).copied().unwrap_or(0),
@@ -348,24 +352,27 @@ async fn render_list(
 async fn list_page(
     State(core): State<Core>,
     user: CurrentUser,
+    scope: OrgScope,
     jar: SignedCookieJar,
 ) -> ApiResult<(SignedCookieJar, HtmlTemplate<ListPage>)> {
-    render_list(&core, &user, &jar, Extra::default()).await
+    render_list(&core, &user, scope.id(), &jar, Extra::default()).await
 }
 
 async fn create(
     State(core): State<Core>,
     Extension(puffin): Extension<Puffin>,
     user: CurrentUser,
+    scope: OrgScope,
     jar: SignedCookieJar,
     body: Bytes,
 ) -> ApiResult<Response> {
     crate::access::require_write(&user)?;
+    let org_id = scope.id();
     let name = form_value(&body, "name").unwrap_or_default();
     let (now, actor) = (puffin.clock.now(), Actor::User(user.id));
     let typed = name.clone();
     let saved = core
-        .with_conn(move |c| Ok(insert(c, now, actor, ORG_ID, &typed)))
+        .with_conn(move |c| Ok(insert(c, now, actor, org_id, &typed)))
         .await?;
     match saved {
         Ok(_) => {
@@ -383,7 +390,7 @@ async fn create(
                     add_value: name,
                     ..Extra::default()
                 };
-                let page = render_list(&core, &user, &jar, extra).await?;
+                let page = render_list(&core, &user, org_id, &jar, extra).await?;
                 Ok((StatusCode::UNPROCESSABLE_ENTITY, page).into_response())
             }
             None => Err(fatal(e)),
@@ -391,8 +398,8 @@ async fn create(
     }
 }
 
-async fn load(core: &Core, id: i64) -> ApiResult<Tag> {
-    core.with_conn(move |c| get(c, ORG_ID, id))
+async fn load(core: &Core, org_id: i64, id: i64) -> ApiResult<Tag> {
+    core.with_conn(move |c| get(c, org_id, id))
         .await?
         .ok_or(ApiError::NotFound)
 }
@@ -401,17 +408,19 @@ async fn rename_tag(
     State(core): State<Core>,
     Extension(puffin): Extension<Puffin>,
     user: CurrentUser,
+    scope: OrgScope,
     jar: SignedCookieJar,
     Path(id): Path<i64>,
     body: Bytes,
 ) -> ApiResult<Response> {
     crate::access::require_write(&user)?;
-    let before = load(&core, id).await?;
+    let org_id = scope.id();
+    let before = load(&core, org_id, id).await?;
     let name = form_value(&body, "name").unwrap_or_default();
     let (now, actor) = (puffin.clock.now(), Actor::User(user.id));
     let typed = name.clone();
     let saved = core
-        .with_conn(move |c| Ok(rename(c, now, actor, ORG_ID, id, &typed)))
+        .with_conn(move |c| Ok(rename(c, now, actor, org_id, id, &typed)))
         .await?;
     match saved {
         Ok(()) => {
@@ -430,7 +439,7 @@ async fn rename_tag(
                     edit_value: name,
                     ..Extra::default()
                 };
-                let page = render_list(&core, &user, &jar, extra).await?;
+                let page = render_list(&core, &user, org_id, &jar, extra).await?;
                 Ok((StatusCode::UNPROCESSABLE_ENTITY, page).into_response())
             }
             None => Err(fatal(e)),
@@ -442,13 +451,15 @@ async fn delete_tag(
     State(core): State<Core>,
     Extension(puffin): Extension<Puffin>,
     user: CurrentUser,
+    scope: OrgScope,
     jar: SignedCookieJar,
     Path(id): Path<i64>,
 ) -> ApiResult<Response> {
     crate::access::require_write(&user)?;
-    let tag = load(&core, id).await?;
+    let org_id = scope.id();
+    let tag = load(&core, org_id, id).await?;
     let (now, actor) = (puffin.clock.now(), Actor::User(user.id));
-    core.with_conn(move |c| Ok(delete(c, now, actor, ORG_ID, id)))
+    core.with_conn(move |c| Ok(delete(c, now, actor, org_id, id)))
         .await?
         .map_err(fatal)?;
     let jar = flash(

@@ -58,9 +58,10 @@ use crate::access::{self, Picker, Want};
 use crate::audit::{Actor, Subject, for_subject, record_at};
 use crate::db::{ReviewReason, Status, parse_ts, ts, write};
 use crate::entries::{self, breaks};
-use crate::org::{self, Org};
+use crate::org::Org;
 use crate::period::{self, IsoWeek};
 use crate::projects;
+use crate::scope::OrgScope;
 use crate::summary::AbsenceKind;
 
 /// The audit action of the first change by another person.
@@ -340,6 +341,7 @@ fn mark(
     let after = state(conn, org_id, subject)?;
     record_at(
         conn,
+        org_id,
         now,
         actor,
         Some(person),
@@ -531,6 +533,7 @@ fn set_ok(
     let after = state(conn, org_id, subject)?;
     record_at(
         conn,
+        org_id,
         now,
         Actor::User(person),
         Some(person),
@@ -675,6 +678,7 @@ pub fn revert(
         let after = state(conn, org.id, subject)?;
         record_at(
             conn,
+            org.id,
             now,
             actor,
             Some(person),
@@ -800,15 +804,22 @@ pub fn router() -> Router<Core> {
         .route("/review/count", on_get(count))
 }
 
-/// `GET /review/count`: how many things in the signed-in person's own time
-/// need a look (`{"count": n}`), the number the side menu shows beside the
-/// review page. The same list as the page's ([`pending`]).
-async fn count(State(core): State<Core>, user: CurrentUser) -> ApiResult<Response> {
-    let uid = user.id;
+/// `GET /review/count`: how many things need a look (`{"count": n}`), the
+/// number the side menu shows beside the review page: the page's own list
+/// ([`pending`]) for the person it opens on, in the organisation of the
+/// request. For an administrator in another organisation that is the person
+/// the page opens on there; nobody there is zero.
+async fn count(
+    State(core): State<Core>,
+    user: CurrentUser,
+    scope: OrgScope,
+) -> ApiResult<Response> {
     let n = core
         .with_conn(move |c| {
-            let org = org::org(c)?;
-            Ok(pending(c, org.id, uid)?.len())
+            Ok(match access::shown(c, &user, &scope, None)? {
+                Some(shown) => pending(c, scope.id(), shown.user_id)?.len(),
+                None => 0,
+            })
         })
         .await?;
     Ok((
@@ -969,17 +980,18 @@ async fn page(
     State(core): State<Core>,
     Extension(puffin): Extension<Puffin>,
     user: CurrentUser,
+    scope: OrgScope,
     jar: SignedCookieJar,
     uri: Uri,
 ) -> ApiResult<impl IntoResponse> {
     let now = puffin.clock.now();
-    let org = core.with_conn(|c| org::org(c)).await?;
-    let tz = period::tz_of(&org);
+    let tz = period::tz_of(&scope.org);
     let asked = query_user(&uri);
-    let (viewer, org2) = (user.clone(), org.clone());
+    let (viewer, scope2) = (user.clone(), scope.clone());
     let loaded = core
         .with_conn(move |c| {
-            let Some(shown) = access::shown(c, &viewer, &org2, asked.as_deref())? else {
+            let org2 = &scope2.org;
+            let Some(shown) = access::shown(c, &viewer, &scope2, asked.as_deref())? else {
                 return Ok(None);
             };
             let items = pending(c, org2.id, shown.user_id)?;
@@ -1210,11 +1222,11 @@ fn subject_of(body: &[u8]) -> Option<Subject> {
 async fn checked_subject(
     core: &Core,
     user: &CurrentUser,
-    org: &Org,
+    scope: &OrgScope,
     body: &[u8],
 ) -> ApiResult<Subject> {
     let subject = subject_of(body).ok_or(ApiError::NotFound)?;
-    let org_id = org.id;
+    let org_id = scope.id();
     let person = core
         .with_conn(move |c| head(c, org_id, subject))
         .await?
@@ -1222,8 +1234,8 @@ async fn checked_subject(
         .0;
     // Approving or undoing is the person's decision about their own time:
     // seeing it is enough here, and the model lets only the person do it.
-    let (viewer, org) = (user.clone(), org.clone());
-    core.with_conn(move |c| Ok(access::check(c, &viewer, &org, person, Want::View)))
+    let (viewer, scope) = (user.clone(), scope.clone());
+    core.with_conn(move |c| Ok(access::check(c, &viewer, &scope, person, Want::View)))
         .await??;
     Ok(subject)
 }
@@ -1251,13 +1263,13 @@ async fn approve_one(
     State(core): State<Core>,
     Extension(puffin): Extension<Puffin>,
     user: CurrentUser,
+    scope: OrgScope,
     jar: SignedCookieJar,
     body: Bytes,
 ) -> ApiResult<Response> {
     let now = puffin.clock.now();
-    let org = core.with_conn(|c| org::org(c)).await?;
-    let subject = checked_subject(&core, &user, &org, &body).await?;
-    let (actor, org_id) = (Actor::User(user.id), org.id);
+    let subject = checked_subject(&core, &user, &scope, &body).await?;
+    let (actor, org_id) = (Actor::User(user.id), scope.id());
     let done = core
         .with_conn(move |c| Ok(approve(c, now, actor, org_id, subject)))
         .await?;
@@ -1271,13 +1283,13 @@ async fn revert_one(
     State(core): State<Core>,
     Extension(puffin): Extension<Puffin>,
     user: CurrentUser,
+    scope: OrgScope,
     jar: SignedCookieJar,
     body: Bytes,
 ) -> ApiResult<Response> {
     let now = puffin.clock.now();
-    let org = core.with_conn(|c| org::org(c)).await?;
-    let subject = checked_subject(&core, &user, &org, &body).await?;
-    let (actor, org2) = (Actor::User(user.id), org.clone());
+    let subject = checked_subject(&core, &user, &scope, &body).await?;
+    let (actor, org2) = (Actor::User(user.id), scope.org.clone());
     let done = core
         .with_conn(move |c| Ok(revert(c, now, actor, &org2, subject)))
         .await?;
@@ -1291,17 +1303,24 @@ async fn approve_whole_week(
     State(core): State<Core>,
     Extension(puffin): Extension<Puffin>,
     user: CurrentUser,
+    scope: OrgScope,
     jar: SignedCookieJar,
     body: Bytes,
 ) -> ApiResult<Response> {
     let now = puffin.clock.now();
+    // Approving is the person's own decision, in the organisation of the
+    // request like approving one item: an administrator in another
+    // organisation is nobody there.
+    if scope.foreign {
+        return Err(ApiError::NotFound);
+    }
     let week = form_value(&body, "week")
         .and_then(|w| IsoWeek::parse(w.trim()))
         .ok_or_else(|| ApiError::bad_request(i18n::t("review.err_week")))?;
-    let org = core.with_conn(|c| org::org(c)).await?;
-    let (actor, uid, org2) = (Actor::User(user.id), user.id, org.clone());
+    let (actor, uid) = (Actor::User(user.id), user.id);
+    let org = scope.org.clone();
     let done = core
-        .with_conn(move |c| Ok(approve_week(c, now, actor, &org2, uid, week)))
+        .with_conn(move |c| Ok(approve_week(c, now, actor, &org, uid, week)))
         .await?;
     match done {
         Ok(n) => Ok(back(

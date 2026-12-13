@@ -98,6 +98,7 @@ fn audit(
     let id = after.or(before).map_or(0, |b| b.id);
     record_at(
         conn,
+        e.org_id,
         now,
         actor,
         Some(e.user_id),

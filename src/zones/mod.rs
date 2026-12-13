@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 
 use crate::audit::{self, Actor, Subject};
 use crate::db::{parse_ts_at, ts, whole_seconds};
-use crate::org::ORG_ID;
+use crate::org;
 use machine::{ACT_WINDOW, Ev, Kind, Rules};
 
 /// The longest zone name, in characters.
@@ -153,7 +153,12 @@ impl From<rusqlite::Error> for ZoneError {
 }
 
 /// Checks `input` and returns the trimmed name and the sorted, unique tags.
-fn validate(conn: &Connection, input: &ZoneInput) -> Result<(String, Vec<i64>), ZoneError> {
+/// The project and the tags must be in organisation `org_id`.
+fn validate(
+    conn: &Connection,
+    org_id: i64,
+    input: &ZoneInput,
+) -> Result<(String, Vec<i64>), ZoneError> {
     let name = input.name.trim();
     if name.is_empty() {
         return Err(ZoneError::NameEmpty);
@@ -174,7 +179,7 @@ fn validate(conn: &Connection, input: &ZoneInput) -> Result<(String, Vec<i64>), 
         let known = conn
             .query_row(
                 "SELECT 1 FROM projects WHERE id = ?1 AND org_id = ?2",
-                params![project, ORG_ID],
+                params![project, org_id],
                 |_| Ok(()),
             )
             .optional()?;
@@ -189,7 +194,7 @@ fn validate(conn: &Connection, input: &ZoneInput) -> Result<(String, Vec<i64>), 
         let known = conn
             .query_row(
                 "SELECT 1 FROM tags WHERE id = ?1 AND org_id = ?2",
-                params![tag, ORG_ID],
+                params![tag, org_id],
                 |_| Ok(()),
             )
             .optional()?;
@@ -257,7 +262,9 @@ pub fn insert(
     input: &ZoneInput,
 ) -> Result<i64, ZoneError> {
     crate::db::write(conn, || {
-        let (name, tags) = validate(conn, input)?;
+        // The zone is in its person's own organisation.
+        let org_id = org::member_org(conn, user_id)?;
+        let (name, tags) = validate(conn, org_id, input)?;
         let public_id = loop {
             // 62^16 ids: a clash is all but impossible, but cheap to rule out.
             let candidate = new_public_id();
@@ -278,7 +285,7 @@ pub fn insert(
                                 created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
             params![
-                ORG_ID,
+                org_id,
                 user_id,
                 public_id,
                 name,
@@ -296,6 +303,7 @@ pub fn insert(
         let zone = get(conn, id)?.ok_or(ZoneError::NotFound)?;
         audit::record_at(
             conn,
+            org_id,
             at,
             actor,
             Some(user_id),
@@ -322,7 +330,7 @@ pub fn update(
 ) -> Result<(), ZoneError> {
     crate::db::write(conn, || {
         let before = get(conn, id)?.ok_or(ZoneError::NotFound)?;
-        let (name, tags) = validate(conn, input)?;
+        let (name, tags) = validate(conn, before.org_id, input)?;
         // Switched on, or linked to a (new) project: entries start from now.
         let starts = (!before.active && input.active)
             || (input.project_id.is_some() && input.project_id != before.project_id);
@@ -358,6 +366,7 @@ pub fn update(
         }
         audit::record_at(
             conn,
+            before.org_id,
             at,
             actor,
             Some(before.user_id),
@@ -413,6 +422,7 @@ pub fn delete(
         };
         audit::record_at(
             conn,
+            before.org_id,
             at,
             actor,
             Some(before.user_id),
@@ -496,7 +506,7 @@ pub fn get_by_public_id(
     .transpose()
 }
 
-/// The rules of `zone` in the organisation's time zone `tz`.
+/// The rules of `zone` in the instance's time zone `tz`.
 pub fn rules(zone: &Zone, tz: TimeZone) -> Rules {
     Rules {
         enter_delay: SignedDuration::from_secs(zone.enter_delay_s),

@@ -7,7 +7,7 @@ mod common;
 use std::sync::Arc;
 
 use axum::http::StatusCode;
-use common::{App, Web, add_user};
+use common::{App, Web, add_org, add_user, put_in_org};
 use jiff::civil::date;
 use jiff::{SignedDuration, Timestamp};
 use punctual_puffin::absences::{self, AbsenceInput};
@@ -16,7 +16,7 @@ use punctual_puffin::clock::ManualClock;
 use punctual_puffin::db::{ReviewReason, Source, Status};
 use punctual_puffin::entries::breaks::breaks_for;
 use punctual_puffin::entries::{self, Entry, EntryInput};
-use punctual_puffin::org::{self, ORG_ID};
+use punctual_puffin::org::{self, DEFAULT_ORG_ID as ORG_ID};
 use punctual_puffin::period::{HolidayCalendar, IsoWeek};
 use punctual_puffin::review::{self, ReviewError};
 use punctual_puffin::summary::AbsenceKind;
@@ -381,7 +381,7 @@ async fn admin_cannot_approve_for_person() {
     .await;
     assert!(matches!(refused, Err(ReviewError::Forbidden)));
     let refused = db(&app, move |c| {
-        let org = org::org(c)?;
+        let org = org::org(c, ORG_ID)?;
         Ok(review::approve_week(
             c,
             now(),
@@ -592,36 +592,20 @@ async fn approve_week_clears_auto_closed() {
 }
 
 #[tokio::test]
-async fn org_timezone_change_validated() {
+async fn the_org_page_no_longer_sets_the_time_zone() {
     let app = app().await;
     let mut admin = Web::new(&app, "root", "admin").await;
-    let res = admin
-        .post("/settings/org", &[("timezone", "Mars/Olympus")])
-        .await;
-    assert_eq!(res.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", res.body);
-    assert!(res.body.contains("Pick a time zone"), "{}", res.body);
-    let res = admin
-        .post("/settings/org", &[("timezone", "America/New_York")])
-        .await;
-    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
-    let tz = db(&app, |c| org::org(c)).await.timezone;
-    assert_eq!(tz, "America/New_York");
-    let res = admin
-        .post("/settings/org", &[("timezone", "Europe/Oslo")])
-        .await;
-    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
-    // The kit's setting follows.
-    let kit: Option<String> = db(&app, |c| {
-        vole_kit::db::settings::get(c, vole_kit::db::settings::TIMEZONE)
-    })
-    .await;
-    assert_eq!(kit.as_deref(), Some("Europe/Oslo"));
-    let log = db(&app, |c| for_subject(c, Subject::Org)).await;
-    assert_eq!(log.len(), 2);
-    assert_eq!(
-        log[1].before.as_ref().unwrap()["timezone"],
-        "America/New_York"
-    );
+    let before = db(&app, |c| org::org(c, ORG_ID)).await.timezone;
+    // The zone is the instance's (Settings, General): a field sent to the
+    // organisation page is not read, whatever it says.
+    for zone in ["Mars/Olympus", "America/New_York"] {
+        let res = admin.post("/settings/org", &[("timezone", zone)]).await;
+        assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    }
+    assert_eq!(db(&app, |c| org::org(c, ORG_ID)).await.timezone, before);
+    // Nothing changed, so nothing was audited.
+    let log = db(&app, |c| for_subject(c, Subject::Org(1))).await;
+    assert!(log.is_empty(), "{log:?}");
 }
 
 // ---------------------------------------------------------------------------
@@ -646,8 +630,13 @@ async fn org_settings_are_admin_only_and_checked() {
     assert!(page.body.contains("bob"), "{}", page.body);
     let tab = admin.get("/settings/me").await;
     assert!(tab.body.contains(r#"href="/settings/org""#), "{}", tab.body);
+    // Editors see the tab (the page asks for an administrator of the
+    // organisation); a viewer does not.
     let member_tab = bob.get("/settings/me").await;
-    assert!(!member_tab.body.contains(r#"href="/settings/org""#));
+    assert!(member_tab.body.contains(r#"href="/settings/org""#));
+    let mut vera = Web::new(&app, "vera", "viewer").await;
+    let viewer_tab = vera.get("/settings/me").await;
+    assert!(!viewer_tab.body.contains(r#"href="/settings/org""#));
 
     let res = admin
         .post(
@@ -661,7 +650,7 @@ async fn org_settings_are_admin_only_and_checked() {
         )
         .await;
     assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
-    let o = db(&app, |c| org::org(c)).await;
+    let o = db(&app, |c| org::org(c, ORG_ID)).await;
     assert_eq!(o.name, "Lunde");
     assert_eq!(o.holiday_calendar, HolidayCalendar::None);
     assert!(!o.admin_sees_all);
@@ -673,7 +662,7 @@ async fn org_settings_are_admin_only_and_checked() {
             &[("admin_sees_all", "false"), ("admin_sees_all", "true")],
         )
         .await;
-    assert!(db(&app, |c| org::org(c)).await.admin_sees_all);
+    assert!(db(&app, |c| org::org(c, ORG_ID)).await.admin_sees_all);
     for (field, value) in [
         ("max_timer_hours", "0"),
         ("max_timer_hours", "25"),
@@ -743,7 +732,7 @@ async fn admin_sets_target_and_vacation_days() {
     // A full day later on needs the target: clearing it is refused.
     let member = db(&app, move |c| org::ensure_member(c, b)).await;
     db(&app, move |c| {
-        let org = org::org(c)?;
+        let org = org::org(c, ORG_ID)?;
         Ok(absences::insert(
             c,
             now(),
@@ -1215,7 +1204,7 @@ async fn an_admin_never_reaches_another_organisations_people() {
 }
 
 /// Probe p06: a kit administrator who is a member of another organisation is
-/// no administrator of this one.
+/// no administrator of this one (and sees only the people of his own).
 #[tokio::test]
 async fn an_admin_of_another_organisation_does_not_see_this_ones_people() {
     let app = app().await;
@@ -1249,8 +1238,13 @@ async fn an_admin_of_another_organisation_does_not_see_this_ones_people() {
         .post(&format!("/entries/{id}"), &edit_form("09:00"))
         .await;
     assert_eq!(res.status, StatusCode::NOT_FOUND);
+    // He administers his own organisation now: the picker is there, and
+    // names only the people of that one.
     let page = dave.get("/entries").await;
-    assert!(!page.body.contains(r#"name="user""#), "{}", page.body);
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    assert!(!page.body.contains("bob"), "{}", page.body);
+    assert!(page.body.contains(r#"name="user""#), "{}", page.body);
+    assert!(page.body.contains("dave"), "{}", page.body);
 }
 
 /// Probe p09: an admin who saves unchanged data marks nothing, also after an
@@ -1441,7 +1435,7 @@ async fn undo_is_refused_after_the_persons_own_edit() {
         at("2026-12-11T10:00:00Z")
     );
     let refused = db(&app, move |c| {
-        let org = org::org(c)?;
+        let org = org::org(c, ORG_ID)?;
         Ok(review::revert(
             c,
             now(),
@@ -1475,7 +1469,7 @@ async fn undo_is_refused_after_the_persons_own_edit() {
     )
     .await;
     let refused = db(&app, move |c| {
-        let org = org::org(c)?;
+        let org = org::org(c, ORG_ID)?;
         Ok(review::revert(
             c,
             now(),
@@ -1537,18 +1531,13 @@ async fn the_admins_person_form_leaves_the_persons_own_settings() {
 #[tokio::test]
 async fn the_time_zone_is_the_kits_setting() {
     let app = app().await;
-    let mut admin = Web::new(&app, "root", "admin").await;
     db(&app, |c| {
         vole_kit::db::settings::set(c, vole_kit::db::settings::TIMEZONE, "America/New_York")
     })
     .await;
-    assert_eq!(db(&app, |c| org::org(c)).await.timezone, "America/New_York");
-    let page = admin.get("/settings/org").await;
-    assert!(
-        page.body
-            .contains(r#"<option value="America/New_York" selected>"#),
-        "{}",
-        page.body
+    assert_eq!(
+        db(&app, |c| org::org(c, ORG_ID)).await.timezone,
+        "America/New_York"
     );
     let gone = app
         .puffin
@@ -1565,7 +1554,10 @@ async fn the_time_zone_is_the_kits_setting() {
         vole_kit::db::settings::set(c, vole_kit::db::settings::TIMEZONE, "Mars/Olympus")
     })
     .await;
-    assert_eq!(db(&app, |c| org::org(c)).await.timezone, "Europe/Oslo");
+    assert_eq!(
+        db(&app, |c| org::org(c, ORG_ID)).await.timezone,
+        "Europe/Oslo"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1789,7 +1781,7 @@ async fn every_model_path_marks_a_change_by_another() {
     assert_eq!(entry(&app, own).await.unwrap().status, Status::Ok);
     // An absence the administrator adds.
     let absence = db(&app, move |c| {
-        let org = org::org(c)?;
+        let org = org::org(c, ORG_ID)?;
         let member = org::ensure_member(c, b)?;
         Ok(absences::insert(
             c,
@@ -1920,7 +1912,7 @@ async fn undo_is_refused_after_the_app_changed_it() {
     assert_eq!(closed, vec![id]);
     assert!(!pending(&app, b).await[0].revertible);
     let refused = db(&app, move |c| {
-        let org = org::org(c)?;
+        let org = org::org(c, ORG_ID)?;
         Ok(review::revert(
             c,
             later,
@@ -1947,8 +1939,9 @@ async fn undo_is_refused_after_the_app_changed_it() {
     assert!(entry(&app, id).await.unwrap().end.is_some());
 }
 
-/// Nit N5: a kit administrator whose member row is in another organisation
-/// does not reach this organisation's settings or people.
+/// Nit N5: an administrator whose member row is in another organisation
+/// works in that organisation (the settings of it are his), and does not
+/// reach this organisation's settings or people.
 #[tokio::test]
 async fn an_admin_of_another_organisation_does_not_reach_these_settings() {
     let app = app().await;
@@ -1969,11 +1962,19 @@ async fn an_admin_of_another_organisation_does_not_reach_these_settings() {
         )
         .await;
     assert_eq!(res.status, StatusCode::SEE_OTHER);
+    let first = db(&app, |c| org::org(c, ORG_ID)).await;
     let before = fingerprint(&app).await;
+    // The people of the first organisation are not his to see or change.
     let person = format!("/settings/org/people/{b}");
-    for path in ["/settings/org", person.as_str()] {
-        assert_eq!(dave.get(path).await.status, StatusCode::NOT_FOUND, "{path}");
-    }
+    assert_eq!(dave.get(&person).await.status, StatusCode::NOT_FOUND);
+    let res = dave.post(&person, &[("target", "10")]).await;
+    assert_eq!(res.status, StatusCode::NOT_FOUND);
+    assert_eq!(before, fingerprint(&app).await);
+    // The organisation page is his own organisation's, with its people.
+    let page = dave.get("/settings/org").await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    assert!(page.body.contains("dave"), "{}", page.body);
+    assert!(!page.body.contains("bob"), "{}", page.body);
     let res = dave
         .post(
             "/settings/org",
@@ -1985,10 +1986,10 @@ async fn an_admin_of_another_organisation_does_not_reach_these_settings() {
             ],
         )
         .await;
-    assert_eq!(res.status, StatusCode::NOT_FOUND);
-    let res = dave.post(&person, &[("target", "10")]).await;
-    assert_eq!(res.status, StatusCode::NOT_FOUND);
-    assert_eq!(before, fingerprint(&app).await);
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    // It changed his organisation, not the first one.
+    assert_eq!(db(&app, |c| org::org(c, 2)).await.name, "Taken");
+    assert_eq!(db(&app, |c| org::org(c, ORG_ID)).await, first);
 }
 
 /// Nit N6: a viewer's settings are shown read-only, and their review list
@@ -2019,4 +2020,24 @@ async fn a_viewer_sees_read_only_settings_and_no_fix() {
     assert!(!me.body.contains("pf-readonly"), "{}", me.body);
     let review = bob.get("/review").await;
     assert!(review.body.contains("<span>Fix</span>"), "{}", review.body);
+}
+
+#[tokio::test]
+async fn the_review_count_is_that_of_the_persons_own_org() {
+    let app = app().await;
+    let alice = add_user(&app, "alice", "admin").await;
+    let mut bob = Web::new(&app, "bob", "editor").await;
+    let b = uid(&app, "bob").await;
+    let second = add_org(&app, "Andre").await;
+    put_in_org(&app, b, second, false).await;
+    for (org, user) in [(1, alice), (second, b)] {
+        app.exec(format!(
+            "INSERT INTO time_entries (org_id, user_id, start_at, end_at, source, status, review_reason)
+             VALUES ({org}, {user}, '2026-12-11T07:00:00Z', '2026-12-11T15:00:00Z', 'manual',
+                     'needs_review', 'edited_by_other')"
+        ))
+        .await;
+    }
+    let count = bob.get("/review/count").await;
+    assert!(count.body.contains(r#""count":1"#), "{}", count.body);
 }

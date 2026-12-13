@@ -49,9 +49,10 @@ use crate::access::{self, Picker, Shown};
 use crate::db::{ReviewReason, Status};
 use crate::entries::pages::{EntryRow, WeekStrip, row_of};
 use crate::entries::{EntryView, list_range};
-use crate::org::{self, ORG_ID, Org};
+use crate::org::{self, Org};
 use crate::period::{self, HolidayCalendar, IsoWeek, TargetPlan};
 use crate::review;
+use crate::scope::OrgScope;
 use crate::summary::{self, AbsenceKind, AbsenceLine, Totals, WorkLine};
 use crate::tags;
 
@@ -620,18 +621,14 @@ fn slot_time(date: civil::Date, slot: u16) -> String {
     format!("{date}T{:02}:{:02}", slot / 4, (slot % 4) * 15)
 }
 
-async fn load_org(core: &Core) -> ApiResult<Org> {
-    core.with_conn(|c| org::org(c)).await
-}
-
 async fn shown_person(
     core: &Core,
     user: &CurrentUser,
-    org: &Org,
+    scope: &OrgScope,
     asked: Option<String>,
 ) -> ApiResult<Shown> {
-    let (viewer, org) = (user.clone(), org.clone());
-    core.with_conn(move |c| access::shown(c, &viewer, &org, asked.as_deref()))
+    let (viewer, scope) = (user.clone(), scope.clone());
+    core.with_conn(move |c| access::shown(c, &viewer, &scope, asked.as_deref()))
         .await?
         .ok_or(ApiError::NotFound)
 }
@@ -640,19 +637,19 @@ async fn page(
     State(core): State<Core>,
     Extension(puffin): Extension<Puffin>,
     user: CurrentUser,
+    scope: OrgScope,
     jar: SignedCookieJar,
     uri: Uri,
 ) -> ApiResult<(SignedCookieJar, Response)> {
     let now = puffin.clock.now();
-    let org = load_org(&core).await?;
-    let shown = shown_person(&core, &user, &org, query_value(&uri, "user")).await?;
-    let tz = period::tz_of(&org);
+    let shown = shown_person(&core, &user, &scope, query_value(&uri, "user")).await?;
+    let tz = period::tz_of(&scope.org);
     let today = period::local_date(now, &tz);
     let view = View {
         core: &core,
         user: &user,
         jar,
-        org: &org,
+        org: &scope.org,
         shown,
         tz,
         now,
@@ -692,15 +689,15 @@ impl View<'_> {
         from: civil::Date,
         to: civil::Date,
     ) -> ApiResult<(Vec<EntryView>, Vec<Absence>, TargetPlan)> {
-        let (uid, now) = (self.shown.user_id, self.now);
+        let (uid, now, oid) = (self.shown.user_id, self.now, self.org.id);
         let (start, _) = period::day_bounds(from, &self.tz);
         let (_, end) = period::day_bounds(to, &self.tz);
         self.core
             .with_conn(move |c| {
                 org::ensure_member(c, uid)?;
                 let target = org::target_plan(c, uid)?;
-                let views = list_range(c, ORG_ID, uid, start, end, now)?;
-                let absent = absences::list_range(c, ORG_ID, uid, from, to)?;
+                let views = list_range(c, oid, uid, start, end, now)?;
+                let absent = absences::list_range(c, oid, uid, from, to)?;
                 Ok((views, absent, target))
             })
             .await

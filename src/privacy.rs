@@ -27,7 +27,7 @@
 //! [`prune`] removes what has passed its keeping time (it keeps the zone
 //! events the reconciler reads, [`machine::LOOKBACK`], with a wide margin,
 //! see the checks below), and [`prune_backups`] removes old copies of the
-//! database that the kit takes before an upgrade.
+//! database that the kit takes before an upgrade and that a split takes.
 
 use std::path::Path as FsPath;
 use std::time::Instant;
@@ -53,7 +53,8 @@ use vole_kit::state::Core;
 use crate::Puffin;
 use crate::audit::{Actor, Subject, record_at};
 use crate::db::{ts, write};
-use crate::org::{self, ORG_ID};
+use crate::org;
+use crate::scope::OrgScope;
 use crate::zones::machine;
 
 // ---------------------------------------------------------------------------
@@ -68,11 +69,12 @@ pub const ZONE_EVENTS_KEPT: SignedDuration = SignedDuration::from_hours(90 * 24)
 pub const ZONE_NOTES_KEPT: SignedDuration = SignedDuration::from_hours(90 * 24);
 /// How long the export log is kept: two years (730 days).
 pub const EXPORTS_KEPT: SignedDuration = SignedDuration::from_hours(730 * 24);
-/// How long a copy of the database taken before an upgrade is kept: 30 days,
-/// apart from the [`BACKUPS_ALWAYS_KEPT`] newest.
+/// How long a copy of the database taken before an upgrade or a split is
+/// kept: 30 days, apart from the [`BACKUPS_ALWAYS_KEPT`] newest upgrade copies.
 pub const BACKUPS_KEPT: SignedDuration = SignedDuration::from_hours(30 * 24);
 /// The newest copies taken before an upgrade are kept whatever their age:
-/// the way back from the last two upgrades.
+/// the way back from the last two upgrades. Copies of a split are not among
+/// them.
 pub const BACKUPS_ALWAYS_KEPT: usize = 2;
 
 // The reconciler derives stays from the events of the last `LOOKBACK` and
@@ -221,9 +223,10 @@ fn backup_stamp(name: &str, prefix: &str) -> Option<i64> {
     stamp.parse().ok()
 }
 
-/// Deletes the copies of the database the kit took before an upgrade (in
-/// `dir`, named with `prefix`) that are older than [`BACKUPS_KEPT`] at
-/// `now`, keeping the [`BACKUPS_ALWAYS_KEPT`] newest whatever their age.
+/// Deletes the copies of the database the kit took before an upgrade or a
+/// split (in `dir`, named with `prefix`) that are older than [`BACKUPS_KEPT`]
+/// at `now`, keeping the [`BACKUPS_ALWAYS_KEPT`] newest upgrade copies
+/// whatever their age (a split's copy does not count among them).
 /// Only regular files with the kit's name pattern are touched (and the
 /// kit's marker file next to a deleted copy). Returns how many copies went.
 pub fn prune_backups(dir: &FsPath, prefix: &str, now: Timestamp) -> usize {
@@ -245,7 +248,16 @@ pub fn prune_backups(dir: &FsPath, prefix: &str, now: Timestamp) -> usize {
         .unwrap_or(Timestamp::MIN)
         .as_second();
     let mut deleted = 0;
-    for (stamp, name) in copies.into_iter().skip(BACKUPS_ALWAYS_KEPT) {
+    let split_label = format!("{prefix}{}-", crate::org_split::BACKUP_LABEL);
+    let mut kept = 0;
+    for (stamp, name) in copies {
+        // The newest copies of upgrades stay whatever their age. A copy a
+        // split took holds the whole database and is not the way back from
+        // an upgrade: it takes none of those places and goes after 30 days.
+        if !name.starts_with(&split_label) && kept < BACKUPS_ALWAYS_KEPT {
+            kept += 1;
+            continue;
+        }
         if stamp >= oldest_kept {
             continue;
         }
@@ -455,6 +467,9 @@ pub fn delete_person_data(
     user_id: i64,
 ) -> rusqlite::Result<DeleteReport> {
     write(conn, || {
+        // The person's own organisation, read before anything goes: the
+        // membership stays, so the row says where the data was.
+        let org_id = org::member_org(conn, user_id)?;
         let report = count_person_data(conn, user_id)?;
         // The audit rows first: they are found through the rows they are about.
         conn.execute(&format!("DELETE {AUDIT_ABOUT}"), params![user_id])?;
@@ -490,6 +505,7 @@ pub fn delete_person_data(
         });
         record_at(
             conn,
+            org_id,
             now,
             actor,
             Some(user_id),
@@ -557,13 +573,14 @@ struct Person {
     username: String,
 }
 
-/// Person `id` in the organisation, if there is one.
-fn person(conn: &Connection, id: i64) -> rusqlite::Result<Option<Person>> {
+/// Person `id` when they are a member of organisation `org_id`; `None` for
+/// anyone else.
+fn person(conn: &Connection, org_id: i64, id: i64) -> rusqlite::Result<Option<Person>> {
     let Some(user) = kit_users::get_user(conn, id)? else {
         return Ok(None);
     };
     let member = org::ensure_member(conn, id)?;
-    Ok((member.org_id == ORG_ID).then_some(Person {
+    Ok((member.org_id == org_id).then_some(Person {
         id,
         name: member.display_name,
         username: user.username,
@@ -709,7 +726,7 @@ fn form_value(body: &[u8], key: &str) -> String {
 /// user with the kit's own confirmation counter, so a taken-over session
 /// cannot be used to guess the password. The attempt is counted before the
 /// slow check. `Err` holds the message for the form.
-async fn confirm_password(
+pub(crate) async fn confirm_password(
     core: &Core,
     user: &CurrentUser,
     password: String,
@@ -801,27 +818,26 @@ async fn submit(
 /// The signed-in person themself.
 async fn me(core: &Core, user: &CurrentUser) -> ApiResult<Person> {
     let id = user.id;
-    core.with_conn(move |c| person(c, id))
+    // The person's own organisation, whichever one an instance
+    // administrator has switched to.
+    core.with_conn(move |c| person(c, org::member_org(c, id)?, id))
         .await?
         .ok_or(ApiError::NotFound)
 }
 
-/// Person `id`, for an administrator of their organisation.
-async fn for_admin(core: &Core, user: &CurrentUser, id: i64) -> ApiResult<Person> {
+/// Person `id`, for an instance administrator, when they are a member of
+/// the organisation the request works in. Anyone else is "not found".
+async fn for_admin(
+    core: &Core,
+    user: &CurrentUser,
+    scope: &OrgScope,
+    id: i64,
+) -> ApiResult<Person> {
     user.require_admin()?;
-    let admin = user.id;
-    let (same_org, who) = core
-        .with_conn(move |c| {
-            Ok((
-                org::ensure_member(c, admin)?.org_id == ORG_ID,
-                person(c, id)?,
-            ))
-        })
-        .await?;
-    if !same_org {
-        return Err(ApiError::Forbidden);
-    }
-    who.ok_or(ApiError::NotFound)
+    let org_id = scope.id();
+    core.with_conn(move |c| person(c, org_id, id))
+        .await?
+        .ok_or(ApiError::NotFound)
 }
 
 async fn my_page(
@@ -849,10 +865,11 @@ async fn my_submit(
 async fn person_page(
     State(core): State<Core>,
     user: CurrentUser,
+    scope: OrgScope,
     jar: SignedCookieJar,
     Path(id): Path<i64>,
 ) -> ApiResult<impl IntoResponse> {
-    let who = for_admin(&core, &user, id).await?;
+    let who = for_admin(&core, &user, &scope, id).await?;
     render(&core, &user, &jar, who, Typed::default()).await
 }
 
@@ -860,10 +877,11 @@ async fn person_submit(
     State(core): State<Core>,
     Extension(puffin): Extension<Puffin>,
     user: CurrentUser,
+    scope: OrgScope,
     jar: SignedCookieJar,
     Path(id): Path<i64>,
     body: Bytes,
 ) -> ApiResult<Response> {
-    let who = for_admin(&core, &user, id).await?;
+    let who = for_admin(&core, &user, &scope, id).await?;
     submit(&core, &puffin, &user, jar, who, &body).await
 }

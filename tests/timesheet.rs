@@ -17,7 +17,7 @@ use punctual_puffin::audit::Actor;
 use punctual_puffin::clock::ManualClock;
 use punctual_puffin::db::Source;
 use punctual_puffin::entries::{self, EntryInput};
-use punctual_puffin::org::{self, ORG_ID};
+use punctual_puffin::org::{self, DEFAULT_ORG_ID as ORG_ID};
 use punctual_puffin::period::{self, IsoWeek};
 use punctual_puffin::projects::{self, ProjectInput};
 use punctual_puffin::summary::{self, AbsenceKind};
@@ -127,7 +127,7 @@ async fn work_with(
 /// Adds an absence for `user`: a full day, or `minutes`.
 async fn absent(app: &App, user: i64, day: Date, kind: AbsenceKind, minutes: Option<i64>) {
     db(app, move |c| {
-        let o = org::org(c)?;
+        let o = org::org(c, ORG_ID)?;
         let member = org::ensure_member(c, user)?;
         absences::insert(
             c,
@@ -160,7 +160,7 @@ async fn flag(app: &App, id: i64, reason: &str) {
 
 async fn sheet(app: &App, user: i64, from: Date, to: Date, opts: Options) -> Timesheet {
     db(app, move |c| {
-        let o = org::org(c)?;
+        let o = org::org(c, ORG_ID)?;
         timesheet::build(c, &o, user, from, to, t0(), opts)
     })
     .await
@@ -338,7 +338,7 @@ async fn totals_match_summary() {
     let (from, to) = (date(2026, 12, 7), date(2026, 12, 13));
     let ts = sheet(&app, alice, from, to, Options::default()).await;
     let stored = db(&app, move |c| {
-        let o = org::org(c)?;
+        let o = org::org(c, ORG_ID)?;
         summary::load_range(c, &o, alice, from, to)
     })
     .await;
@@ -1140,7 +1140,7 @@ async fn write_sample_docx() {
 async fn invariants(app: &App, ts: &Timesheet, user: i64) {
     let (from, to) = (ts.from, ts.to);
     let stored = db(app, move |c| {
-        let o = org::org(c)?;
+        let o = org::org(c, ORG_ID)?;
         summary::load_range(c, &o, user, from, to)
     })
     .await;
@@ -1150,7 +1150,7 @@ async fn invariants(app: &App, ts: &Timesheet, user: i64) {
     for w in &ts.weeks {
         let (f, l) = (w.first, w.last);
         let week = db(app, move |c| {
-            let o = org::org(c)?;
+            let o = org::org(c, ORG_ID)?;
             summary::load_range(c, &o, user, f, l)
         })
         .await;

@@ -5,7 +5,6 @@ use rusqlite::{Connection, params};
 use serde_json::Value;
 
 use crate::db::{parse_ts_at, ts};
-use crate::org::ORG_ID;
 
 /// Who made a change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,7 +43,8 @@ pub enum Subject {
     /// A stay a zone made no entry of, because the person's other entries
     /// covered it (a row in `zone_refusals`).
     ZoneRefusal(i64),
-    Org,
+    /// An organisation; the id is the organisation's own.
+    Org(i64),
 }
 
 impl Subject {
@@ -62,7 +62,7 @@ impl Subject {
             Subject::Member(_) => "member",
             Subject::Export(_) => "export",
             Subject::ZoneRefusal(_) => "zone_refusal",
-            Subject::Org => "org",
+            Subject::Org(_) => "org",
         }
     }
 
@@ -79,8 +79,8 @@ impl Subject {
             | Subject::HookKey(id)
             | Subject::Member(id)
             | Subject::Export(id)
-            | Subject::ZoneRefusal(id) => *id,
-            Subject::Org => ORG_ID,
+            | Subject::ZoneRefusal(id)
+            | Subject::Org(id) => *id,
         }
     }
 }
@@ -103,11 +103,14 @@ pub struct AuditRow {
 
 /// Writes a row at `at`, which is the app's clock (`Puffin::clock`), never the
 /// wall clock, so that a test driving a manual clock sees its own times.
-/// Returns the row's id. `before` and `after` are the values as JSON (`None` =
+/// Returns the row's id. `org_id` is the organisation the row belongs to: the
+/// one the changed data is in (a person's own things go to the person's
+/// organisation). `before` and `after` are the values as JSON (`None` =
 /// none, e.g. a create has no before).
 #[allow(clippy::too_many_arguments)]
 pub fn record_at(
     conn: &Connection,
+    org_id: i64,
     at: Timestamp,
     actor: Actor,
     subject_user: Option<i64>,
@@ -122,7 +125,7 @@ pub fn record_at(
               action, before_json, after_json)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
-            ORG_ID,
+            org_id,
             ts(at),
             actor.user_id(),
             subject_user,

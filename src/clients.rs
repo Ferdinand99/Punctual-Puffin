@@ -30,7 +30,7 @@ use crate::Puffin;
 use crate::audit::{Actor, Subject, record_at};
 use crate::db::{ts, write};
 use crate::names::{self, NameError};
-use crate::org::ORG_ID;
+use crate::scope::OrgScope;
 
 /// The Settings tab for clients: everyone keeps the list of clients.
 pub const TAB: SettingsTab = SettingsTab {
@@ -120,6 +120,7 @@ pub fn insert(
         let created = get(conn, org_id, id)?.ok_or(NameError::NotFound)?;
         record_at(
             conn,
+            org_id,
             now,
             actor,
             None,
@@ -161,6 +162,7 @@ pub fn rename(
         };
         record_at(
             conn,
+            org_id,
             now,
             actor,
             None,
@@ -198,6 +200,7 @@ pub fn set_archived(
         };
         record_at(
             conn,
+            org_id,
             now,
             actor,
             None,
@@ -315,14 +318,15 @@ struct Extra {
 async fn render_list(
     core: &Core,
     user: &CurrentUser,
+    org_id: i64,
     jar: &SignedCookieJar,
     show_archived: bool,
     extra: Extra,
 ) -> ApiResult<(SignedCookieJar, HtmlTemplate<ListPage>)> {
     let (rows, has_archived) = core
         .with_conn(move |c| {
-            let all = list(c, ORG_ID, true)?;
-            let counts = project_counts(c, ORG_ID)?;
+            let all = list(c, org_id, true)?;
+            let counts = project_counts(c, org_id)?;
             let has_archived = all.iter().any(|x| x.archived);
             let rows = all
                 .into_iter()
@@ -363,6 +367,7 @@ async fn render_list(
 async fn list_page(
     State(core): State<Core>,
     user: CurrentUser,
+    scope: OrgScope,
     jar: SignedCookieJar,
     uri: axum::http::Uri,
 ) -> ApiResult<(SignedCookieJar, HtmlTemplate<ListPage>)> {
@@ -372,22 +377,32 @@ async fn list_page(
             url::form_urlencoded::parse(q.as_bytes()).any(|(k, v)| k == "archived" && truthy(&v))
         })
         .unwrap_or(false);
-    render_list(&core, &user, &jar, show_archived, Extra::default()).await
+    render_list(
+        &core,
+        &user,
+        scope.id(),
+        &jar,
+        show_archived,
+        Extra::default(),
+    )
+    .await
 }
 
 async fn create(
     State(core): State<Core>,
     Extension(puffin): Extension<Puffin>,
     user: CurrentUser,
+    scope: OrgScope,
     jar: SignedCookieJar,
     body: Bytes,
 ) -> ApiResult<Response> {
     crate::access::require_write(&user)?;
+    let org_id = scope.id();
     let name = form_value(&body, "name").unwrap_or_default();
     let (now, actor) = (puffin.clock.now(), Actor::User(user.id));
     let typed = name.clone();
     let saved = core
-        .with_conn(move |c| Ok(insert(c, now, actor, ORG_ID, &typed)))
+        .with_conn(move |c| Ok(insert(c, now, actor, org_id, &typed)))
         .await?;
     match saved {
         Ok(_) => {
@@ -405,7 +420,7 @@ async fn create(
                     add_value: name,
                     ..Extra::default()
                 };
-                let page = render_list(&core, &user, &jar, false, extra).await?;
+                let page = render_list(&core, &user, org_id, &jar, false, extra).await?;
                 Ok((StatusCode::UNPROCESSABLE_ENTITY, page).into_response())
             }
             None => Err(fatal(e)),
@@ -413,8 +428,8 @@ async fn create(
     }
 }
 
-async fn load(core: &Core, id: i64) -> ApiResult<Client> {
-    core.with_conn(move |c| get(c, ORG_ID, id))
+async fn load(core: &Core, org_id: i64, id: i64) -> ApiResult<Client> {
+    core.with_conn(move |c| get(c, org_id, id))
         .await?
         .ok_or(ApiError::NotFound)
 }
@@ -423,17 +438,19 @@ async fn rename_client(
     State(core): State<Core>,
     Extension(puffin): Extension<Puffin>,
     user: CurrentUser,
+    scope: OrgScope,
     jar: SignedCookieJar,
     Path(id): Path<i64>,
     body: Bytes,
 ) -> ApiResult<Response> {
     crate::access::require_write(&user)?;
-    let before = load(&core, id).await?;
+    let org_id = scope.id();
+    let before = load(&core, org_id, id).await?;
     let name = form_value(&body, "name").unwrap_or_default();
     let (now, actor) = (puffin.clock.now(), Actor::User(user.id));
     let typed = name.clone();
     let saved = core
-        .with_conn(move |c| Ok(rename(c, now, actor, ORG_ID, id, &typed)))
+        .with_conn(move |c| Ok(rename(c, now, actor, org_id, id, &typed)))
         .await?;
     match saved {
         Ok(()) => {
@@ -452,7 +469,7 @@ async fn rename_client(
                     edit_value: name,
                     ..Extra::default()
                 };
-                let page = render_list(&core, &user, &jar, before.archived, extra).await?;
+                let page = render_list(&core, &user, org_id, &jar, before.archived, extra).await?;
                 Ok((StatusCode::UNPROCESSABLE_ENTITY, page).into_response())
             }
             None => Err(fatal(e)),
@@ -464,18 +481,20 @@ async fn archive(
     State(core): State<Core>,
     Extension(puffin): Extension<Puffin>,
     user: CurrentUser,
+    scope: OrgScope,
     jar: SignedCookieJar,
     Path(id): Path<i64>,
     body: Bytes,
 ) -> ApiResult<Response> {
     crate::access::require_write(&user)?;
-    let client = load(&core, id).await?;
+    let org_id = scope.id();
+    let client = load(&core, org_id, id).await?;
     // `archived=false` brings it back; anything else archives it.
     let archived = form_value(&body, "archived")
         .map(|v| !matches!(v.trim(), "false" | "0" | "no"))
         .unwrap_or(true);
     let (now, actor) = (puffin.clock.now(), Actor::User(user.id));
-    core.with_conn(move |c| Ok(set_archived(c, now, actor, ORG_ID, id, archived)))
+    core.with_conn(move |c| Ok(set_archived(c, now, actor, org_id, id, archived)))
         .await?
         .map_err(fatal)?;
     let key = if archived {

@@ -22,6 +22,8 @@ src/
   period.rs           # local days, ISO weeks, daylight saving time, public holidays
   summary.rs          # sums: counted work, other work, holiday, sickness, target, deviation
   org.rs, me.rs, admin.rs, access.rs, audit.rs
+  scope.rs            # OrgScope: the organisation a request works in, /org/current and the instance administrator's switch
+  org_split.rs        # "Move to own organisation": the plan, the move with its checks, and the page
   projects.rs, clients.rs, tags.rs, names.rs
   entries/            # entries, timer, breaks and their pages
   absences.rs, review.rs, calendar.rs, reports.rs
@@ -35,7 +37,7 @@ templates/, static/, locales/ (en, nb), assets/fonts/ (Noto Sans for the PDF fil
 tests/                # in-process app tests, one file per area, with tests/common
 ```
 
-All times are stored in UTC as `YYYY-MM-DDTHH:MM:SSZ`. The organisation's time zone (Europe/Oslo by default) is used
+All times are stored in UTC as `YYYY-MM-DDTHH:MM:SSZ`. The instance's time zone (Settings → General, Europe/Oslo by default) is used
 only for showing them, for where days and weeks begin, and for midnight.
 
 ## Build and test
@@ -74,8 +76,9 @@ CI and releases always use the tag in `Cargo.toml`.
 
 ## Migrations
 
-`migrations/0001_puffin.sql` is frozen. Every schema change is a new numbered file (`0006_…`), with a test that a
-database upgraded from the files before it ends up with the same schema as a fresh one (see `tests/migrations.rs`).
+`migrations/0001_puffin.sql` is frozen, and so is every file that has been released. Every schema change is a new
+numbered file (`0008_…`), with a test that a database upgraded from the files before it ends up with the same schema as
+a fresh one (see `tests/migrations.rs`).
 Number a new file by merge order: take the next free number right before merging.
 
 ## Tests and test data

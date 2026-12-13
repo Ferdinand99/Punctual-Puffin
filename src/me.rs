@@ -32,7 +32,7 @@ use crate::Puffin;
 use crate::absences;
 use crate::audit::{Actor, Subject, record_at};
 use crate::db::write;
-use crate::org::{self, DEFAULT_VACATION_DAYS, ORG_ID, Org};
+use crate::org::{self, DEFAULT_VACATION_DAYS, Org};
 use crate::period;
 use crate::projects::{self, Project, ProjectError};
 
@@ -142,6 +142,8 @@ pub enum MeError {
     /// The workout project or a pinned one is not the organisation's, or is
     /// archived.
     UnknownProject,
+    /// The person is not a member of the organisation.
+    NotFound,
     /// The target would be cleared while a full day of absence on or after
     /// this day needs it (the first such day).
     FullDayNeedsTarget(civil::Date),
@@ -169,6 +171,7 @@ impl std::fmt::Display for MeError {
             MeError::Target(e) => write!(f, "the weekly target is not valid ({e:?})"),
             MeError::VacationDays => f.write_str("the vacation days are not 0 to 366"),
             MeError::UnknownProject => f.write_str("there is no such project"),
+            MeError::NotFound => f.write_str("the person is not in the organisation"),
             MeError::FullDayNeedsTarget(d) => write!(f, "the full day on {d} needs a target"),
             MeError::Db(e) => write!(f, "database error: {e}"),
         }
@@ -240,6 +243,7 @@ pub fn save(
 ) -> Result<(), MeError> {
     check_values(settings.weekly_target_min, settings.vacation_days)?;
     write(conn, || {
+        refuse_outsider(conn, org_id, user_id)?;
         let before = load(conn, org_id, user_id, today)?;
         if let Some(p) = settings.workout_project_id
             && !usable_project(conn, org_id, p, before.workout_project_id)?
@@ -292,6 +296,7 @@ pub fn save_target_and_days(
 ) -> Result<(), MeError> {
     check_values(weekly_target_min, vacation_days)?;
     write(conn, || {
+        refuse_outsider(conn, org_id, user_id)?;
         let before = load(conn, org_id, user_id, today)?;
         apply_target_and_days(
             conn,
@@ -303,6 +308,16 @@ pub fn save_target_and_days(
         )?;
         audit_change(conn, now, actor, org_id, user_id, today, &before)
     })
+}
+
+/// A person's settings are saved in the person's own organisation only, so
+/// the workout project and the pins cannot name another organisation's.
+fn refuse_outsider(conn: &Connection, org_id: i64, user_id: i64) -> Result<(), MeError> {
+    if org::is_member_of(conn, user_id, org_id)? {
+        Ok(())
+    } else {
+        Err(MeError::NotFound)
+    }
 }
 
 /// The ranges of a weekly target and of vacation days.
@@ -362,6 +377,8 @@ fn audit_change(
     if after != *before {
         record_at(
             conn,
+            // The person's own organisation.
+            org::member_org(conn, user_id)?,
             now,
             actor,
             Some(user_id),
@@ -656,13 +673,14 @@ async fn render(
 ) -> ApiResult<(SignedCookieJar, HtmlTemplate<MePage>)> {
     let workout = form.workout_project_id;
     let uid = user.id;
+    let org_id = org.id;
     let (all, (steps, years)) = core
         .with_conn(move |c| {
-            let mut all = projects::list(c, ORG_ID, false)?;
+            let mut all = projects::list(c, org_id, false)?;
             // An archived workout project stays in its picker.
             if let Some(pid) = workout
                 && !all.iter().any(|p| p.id == pid)
-                && let Some(p) = projects::get(c, ORG_ID, pid)?
+                && let Some(p) = projects::get(c, org_id, pid)?
             {
                 all.push(p);
             }
@@ -727,9 +745,13 @@ async fn render(
     ))
 }
 
-/// The organisation and the local date now.
-async fn today_of(core: &Core, puffin: &Puffin) -> ApiResult<(Org, civil::Date)> {
-    let org = core.with_conn(|c| org::org(c)).await?;
+/// The person's own organisation (not the one an instance administrator
+/// switched to: the settings page is about the person) and the local date
+/// now.
+async fn today_of(core: &Core, puffin: &Puffin, uid: i64) -> ApiResult<(Org, civil::Date)> {
+    let org = core
+        .with_conn(move |c| org::org(c, org::member_org(c, uid)?))
+        .await?;
     let today = period::local_date(puffin.clock.now(), &period::tz_of(&org));
     Ok((org, today))
 }
@@ -741,7 +763,7 @@ async fn page(
     jar: SignedCookieJar,
 ) -> ApiResult<impl IntoResponse> {
     let uid = user.id;
-    let (org, today) = today_of(&core, &puffin).await?;
+    let (org, today) = today_of(&core, &puffin, uid).await?;
     let org_id = org.id;
     let stored = core.with_conn(move |c| load(c, org_id, uid, today)).await?;
     render(&core, &user, &jar, &org, today, MeForm::of(&stored)).await
@@ -757,7 +779,7 @@ async fn submit(
     crate::access::require_write(&user)?;
     let now = puffin.clock.now();
     let uid = user.id;
-    let (org, today) = today_of(&core, &puffin).await?;
+    let (org, today) = today_of(&core, &puffin, uid).await?;
     let org_id = org.id;
     let stored = core.with_conn(move |c| load(c, org_id, uid, today)).await?;
     let (mut form, wanted) = read_form(&body, &stored);
@@ -775,6 +797,7 @@ async fn submit(
                 form.vacation_error = i18n::t("me.err_vacation_days").to_string();
             }
             Err(MeError::UnknownProject) => form.error = i18n::t("me.err_project").to_string(),
+            Err(MeError::NotFound) => return Err(ApiError::NotFound),
             Err(MeError::FullDayNeedsTarget(day)) => {
                 let day = i18n::fmt_date_in(i18n::current(), day);
                 form.target_error = i18n::tf("me.err_target_full_days", &[("day", &day)]);

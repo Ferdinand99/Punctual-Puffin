@@ -28,7 +28,7 @@ use crate::db::{Source, write};
 use crate::entries::pages::ProjectChoice;
 use crate::entries::{self, EntryError, EntryInput};
 use crate::me::{self, MeError};
-use crate::org::{self, ORG_ID};
+use crate::org;
 use crate::period;
 use crate::projects;
 
@@ -127,7 +127,7 @@ fn workout_project(
     let Some(id) = super::project_for(conn, &member)? else {
         return Ok(None);
     };
-    Ok(projects::get(conn, ORG_ID, id)?.map(|p| (id, p.name)))
+    Ok(projects::get(conn, member.org_id, id)?.map(|p| (id, p.name)))
 }
 
 async fn render_quick(
@@ -138,7 +138,12 @@ async fn render_quick(
 ) -> ApiResult<(SignedCookieJar, HtmlTemplate<QuickPage>)> {
     let uid = user.id;
     let (project, all) = core
-        .with_conn(move |c| Ok((workout_project(c, uid)?, projects::list(c, ORG_ID, false)?)))
+        .with_conn(move |c| {
+            // The person's own organisation's projects, whichever one an
+            // instance administrator has switched to.
+            let own_org = org::member_org(c, uid)?;
+            Ok((workout_project(c, uid)?, projects::list(c, own_org, false)?))
+        })
         .await?;
     let projects = all
         .iter()
@@ -176,7 +181,10 @@ async fn quick_page(
     jar: SignedCookieJar,
 ) -> ApiResult<impl IntoResponse> {
     access::require_write(&user)?;
-    let org = core.with_conn(|c| org::org(c)).await?;
+    let uid = user.id;
+    let org = core
+        .with_conn(move |c| org::org(c, org::member_org(c, uid)?))
+        .await?;
     let today = period::local_date(puffin.clock.now(), &period::tz_of(&org));
     let form = QuickForm {
         kind: "running".into(),
@@ -269,7 +277,13 @@ async fn quick_log(
 ) -> ApiResult<Response> {
     access::require_write(&user)?;
     let now = puffin.clock.now();
-    let org = core.with_conn(|c| org::org(c)).await?;
+    let uid = user.id;
+    // The person's own organisation: a workout is theirs, wherever an
+    // instance administrator has switched to.
+    let org = core
+        .with_conn(move |c| org::org(c, org::member_org(c, uid)?))
+        .await?;
+    let org_id = org.id;
     let tz = period::tz_of(&org);
     let today: civil::Date = period::local_date(now, &tz);
     let field = |key: &str| form_value(&body, key).unwrap_or_default();
@@ -289,7 +303,6 @@ async fn quick_log(
     let key = match read_quick(&form, &tz) {
         Err(key) => key,
         Ok((start, seconds, kind)) => {
-            let uid = user.id;
             let description = types::description_in(i18n::current(), &kind, &form.name);
             let (chosen, remember) = (form.project_id, form.remember);
             let logged = core
@@ -309,11 +322,11 @@ async fn quick_log(
                     let actor = Actor::User(uid);
                     Ok(write(c, || {
                         let id =
-                            entries::insert(c, now, actor, ORG_ID, uid, &input, Source::Manual)?;
+                            entries::insert(c, now, actor, org_id, uid, &input, Source::Manual)?;
                         if own.is_none() && remember {
-                            let mut wanted = me::load(c, ORG_ID, uid, today)?;
+                            let mut wanted = me::load(c, org_id, uid, today)?;
                             wanted.workout_project_id = Some(project);
-                            me::save(c, now, actor, ORG_ID, uid, today, &wanted)?;
+                            me::save(c, now, actor, org_id, uid, today, &wanted)?;
                         }
                         Ok::<i64, QuickError>(id)
                     }))
@@ -325,11 +338,15 @@ async fn quick_log(
                     return Ok((jar, Redirect::to("/")).into_response());
                 }
                 Err(QuickError::Fix(key)) => key,
+                // The person is no member of the organisation: nothing there
+                // to log on.
+                Err(QuickError::Entry(EntryError::NotFound)) => return Err(ApiError::NotFound),
                 Err(QuickError::Entry(e)) => match entry_error_key(&e) {
                     Some(key) => key,
                     None => return Err(ApiError::internal(e)),
                 },
                 Err(QuickError::Me(MeError::UnknownProject)) => "workouts.err_project",
+                Err(QuickError::Me(MeError::NotFound)) => return Err(ApiError::NotFound),
                 Err(QuickError::Me(e)) => return Err(ApiError::internal(e)),
                 Err(QuickError::Db(e)) => return Err(ApiError::internal(e)),
             }

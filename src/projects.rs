@@ -25,7 +25,8 @@ use vole_kit::state::Core;
 use crate::Puffin;
 use crate::audit::{Actor, Subject, record_at};
 use crate::db::{ts, write};
-use crate::org::ORG_ID;
+use crate::org;
+use crate::scope::OrgScope;
 
 /// The colours a project can have, in the order the form shows them. Each has
 /// a CSS class `pf-dot-<name>` in `puffin.css`.
@@ -227,6 +228,7 @@ pub fn insert(
         let created = get(conn, org_id, id)?.ok_or(ProjectError::NotFound)?;
         record_at(
             conn,
+            org_id,
             now,
             actor,
             None,
@@ -268,6 +270,7 @@ pub fn update(
         if before != after {
             record_at(
                 conn,
+                org_id,
                 now,
                 actor,
                 None,
@@ -316,6 +319,7 @@ pub fn set_archived(
                 )?;
                 record_at(
                     conn,
+                    org_id,
                     now,
                     actor,
                     Some(user),
@@ -332,6 +336,7 @@ pub fn set_archived(
         };
         record_at(
             conn,
+            org_id,
             now,
             actor,
             None,
@@ -517,6 +522,8 @@ struct ListPage {
     has_archived: bool,
     /// Not a viewer (who only reads).
     can_edit: bool,
+    /// Pins are the person's own: not offered in another organisation.
+    can_pin: bool,
 }
 
 #[derive(Template)]
@@ -614,13 +621,17 @@ fn fatal(e: ProjectError) -> ApiError {
 
 /// The organisation's clients a project can be linked to: not archived ones,
 /// and the `selected` one (the project's own) even if it is archived.
-async fn clients_for(core: &Core, selected: Option<i64>) -> ApiResult<Vec<ClientChoice>> {
+async fn clients_for(
+    core: &Core,
+    org_id: i64,
+    selected: Option<i64>,
+) -> ApiResult<Vec<ClientChoice>> {
     core.with_conn(move |c| {
         let mut stmt = c.prepare(
             "SELECT id, name FROM clients WHERE org_id = ?1 AND (archived = 0 OR id = ?2)",
         )?;
         let mut rows = stmt
-            .query_map(params![ORG_ID, selected], |r| {
+            .query_map(params![org_id, selected], |r| {
                 Ok(ClientChoice {
                     id: r.get(0)?,
                     name: r.get(1)?,
@@ -637,6 +648,7 @@ async fn clients_for(core: &Core, selected: Option<i64>) -> ApiResult<Vec<Client
 async fn render_edit(
     core: &Core,
     user: &CurrentUser,
+    org_id: i64,
     jar: &SignedCookieJar,
     form: ProjectForm,
     stored_name: Option<&str>,
@@ -645,7 +657,7 @@ async fn render_edit(
         Some(name) => name.to_string(),
         None => i18n::t("projects.add").to_string(),
     };
-    let clients = clients_for(core, form.client_id).await?;
+    let clients = clients_for(core, org_id, form.client_id).await?;
     let (ctx, jar) =
         PageCtx::build(core, Some(user), jar, title.clone(), "settings", "projects").await;
     let colors = form.colors();
@@ -678,6 +690,7 @@ fn list_query(query: Option<&str>) -> ListQuery {
 async fn list_page(
     State(core): State<Core>,
     user: CurrentUser,
+    scope: OrgScope,
     jar: SignedCookieJar,
     uri: axum::http::Uri,
 ) -> ApiResult<(SignedCookieJar, HtmlTemplate<ListPage>)> {
@@ -685,13 +698,17 @@ async fn list_page(
         archived: show_archived,
     } = list_query(uri.query());
     let user_id = user.id;
+    let org_id = scope.id();
     let (rows, has_archived) = core
         .with_conn(move |c| {
-            let projects = list(c, ORG_ID, true)?;
-            let pinned: Vec<i64> = pinned(c, ORG_ID, user_id)?.iter().map(|p| p.id).collect();
+            let projects = list(c, org_id, true)?;
+            // Pins are the person's own, in their own organisation (as the
+            // pin route has it).
+            let pins_org = org::member_org(c, user_id)?;
+            let pinned: Vec<i64> = pinned(c, pins_org, user_id)?.iter().map(|p| p.id).collect();
             let mut names = c.prepare("SELECT id, name FROM clients WHERE org_id = ?1")?;
             let clients: std::collections::HashMap<i64, String> = names
-                .query_map([ORG_ID], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .query_map([org_id], |r| Ok((r.get(0)?, r.get(1)?)))?
                 .collect::<rusqlite::Result<_>>()?;
             let has_archived = projects.iter().any(|p| p.archived);
             let rows = projects
@@ -726,6 +743,7 @@ async fn list_page(
             show_archived,
             has_archived,
             can_edit: user.can_edit(),
+            can_pin: user.can_edit() && !scope.foreign,
         }),
     ))
 }
@@ -733,25 +751,28 @@ async fn list_page(
 async fn new_page(
     State(core): State<Core>,
     user: CurrentUser,
+    scope: OrgScope,
     jar: SignedCookieJar,
 ) -> ApiResult<impl IntoResponse> {
     crate::access::require_write(&user)?;
-    render_edit(&core, &user, &jar, ProjectForm::new(), None).await
+    render_edit(&core, &user, scope.id(), &jar, ProjectForm::new(), None).await
 }
 
 async fn create(
     State(core): State<Core>,
     Extension(puffin): Extension<Puffin>,
     user: CurrentUser,
+    scope: OrgScope,
     jar: SignedCookieJar,
     body: Bytes,
 ) -> ApiResult<Response> {
     crate::access::require_write(&user)?;
+    let org_id = scope.id();
     let mut form = read_form(&body, None);
     let input = input_of(&form);
     let (now, actor) = (puffin.clock.now(), Actor::User(user.id));
     let saved = core
-        .with_conn(move |c| Ok(insert(c, now, actor, ORG_ID, &input)))
+        .with_conn(move |c| Ok(insert(c, now, actor, org_id, &input)))
         .await?;
     match saved {
         Ok(_) => {
@@ -763,15 +784,15 @@ async fn create(
             Ok((jar, Redirect::to("/settings/projects")).into_response())
         }
         Err(e) if show_error(&mut form, &e) => {
-            let page = render_edit(&core, &user, &jar, form, None).await?;
+            let page = render_edit(&core, &user, org_id, &jar, form, None).await?;
             Ok((StatusCode::UNPROCESSABLE_ENTITY, page).into_response())
         }
         Err(e) => Err(fatal(e)),
     }
 }
 
-async fn load(core: &Core, id: i64) -> ApiResult<Project> {
-    core.with_conn(move |c| get(c, ORG_ID, id))
+async fn load(core: &Core, org_id: i64, id: i64) -> ApiResult<Project> {
+    core.with_conn(move |c| get(c, org_id, id))
         .await?
         .ok_or(ApiError::NotFound)
 }
@@ -779,14 +800,17 @@ async fn load(core: &Core, id: i64) -> ApiResult<Project> {
 async fn edit_page(
     State(core): State<Core>,
     user: CurrentUser,
+    scope: OrgScope,
     jar: SignedCookieJar,
     Path(id): Path<i64>,
 ) -> ApiResult<impl IntoResponse> {
     crate::access::require_write(&user)?;
-    let project = load(&core, id).await?;
+    let org_id = scope.id();
+    let project = load(&core, org_id, id).await?;
     render_edit(
         &core,
         &user,
+        org_id,
         &jar,
         ProjectForm::of(&project),
         Some(&project.name),
@@ -798,17 +822,19 @@ async fn update_project(
     State(core): State<Core>,
     Extension(puffin): Extension<Puffin>,
     user: CurrentUser,
+    scope: OrgScope,
     jar: SignedCookieJar,
     Path(id): Path<i64>,
     body: Bytes,
 ) -> ApiResult<Response> {
     crate::access::require_write(&user)?;
-    let before = load(&core, id).await?;
+    let org_id = scope.id();
+    let before = load(&core, org_id, id).await?;
     let mut form = read_form(&body, Some(&before));
     let input = input_of(&form);
     let (now, actor) = (puffin.clock.now(), Actor::User(user.id));
     let saved = core
-        .with_conn(move |c| Ok(update(c, now, actor, ORG_ID, id, &input)))
+        .with_conn(move |c| Ok(update(c, now, actor, org_id, id, &input)))
         .await?;
     match saved {
         Ok(()) => {
@@ -820,7 +846,7 @@ async fn update_project(
             Ok((jar, Redirect::to("/settings/projects")).into_response())
         }
         Err(e) if show_error(&mut form, &e) => {
-            let page = render_edit(&core, &user, &jar, form, Some(&before.name)).await?;
+            let page = render_edit(&core, &user, org_id, &jar, form, Some(&before.name)).await?;
             Ok((StatusCode::UNPROCESSABLE_ENTITY, page).into_response())
         }
         Err(e) => Err(fatal(e)),
@@ -831,18 +857,20 @@ async fn archive(
     State(core): State<Core>,
     Extension(puffin): Extension<Puffin>,
     user: CurrentUser,
+    scope: OrgScope,
     jar: SignedCookieJar,
     Path(id): Path<i64>,
     body: Bytes,
 ) -> ApiResult<Response> {
     crate::access::require_write(&user)?;
-    let project = load(&core, id).await?;
+    let org_id = scope.id();
+    let project = load(&core, org_id, id).await?;
     // `archived=false` brings it back; anything else archives it.
     let archived = form_value(&body, "archived")
         .map(|v| !matches!(v.trim(), "false" | "0" | "no"))
         .unwrap_or(true);
     let (now, actor) = (puffin.clock.now(), Actor::User(user.id));
-    core.with_conn(move |c| Ok(set_archived(c, now, actor, ORG_ID, id, archived)))
+    core.with_conn(move |c| Ok(set_archived(c, now, actor, org_id, id, archived)))
         .await?
         .map_err(fatal)?;
     let key = if archived {
@@ -884,8 +912,12 @@ async fn pin_project(
         .map(|v| truthy(&v))
         .unwrap_or(true);
     let user_id = user.id;
-    core.with_conn(move |c| Ok(pin(c, ORG_ID, user_id, id, pinned)))
-        .await?
-        .map_err(fatal)?;
+    // A pin is the person's own: it needs a project of their own organisation.
+    core.with_conn(move |c| {
+        let own = org::member_org(c, user_id)?;
+        Ok(pin(c, own, user_id, id, pinned))
+    })
+    .await?
+    .map_err(fatal)?;
     Ok(Redirect::to(&safe_next(form_value(&body, "next"))).into_response())
 }

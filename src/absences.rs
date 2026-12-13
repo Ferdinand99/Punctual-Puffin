@@ -32,6 +32,7 @@ use crate::audit::{Actor, Subject, record_at};
 use crate::db::{ReviewReason, Status, ts, write};
 use crate::org::{self, Member, Org};
 use crate::period::{self, HolidayCalendar, TargetPlan};
+use crate::scope::OrgScope;
 use crate::summary::{self, AbsenceKind, AbsenceLine};
 
 /// The longest note, in characters.
@@ -346,6 +347,7 @@ fn audit(
 ) -> rusqlite::Result<i64> {
     record_at(
         conn,
+        a.org_id,
         now,
         actor,
         Some(a.user_id),
@@ -412,6 +414,9 @@ pub fn insert(
         return Err(AbsenceError::Forbidden);
     }
     write(conn, || {
+        if !org::is_member_of(conn, user_id, org.id)? {
+            return Err(AbsenceError::NotFound);
+        }
         let target = org::target_plan(conn, user_id)?;
         let input = checked(org, input, &target)?;
         let id = add(conn, now, actor, org, user_id, &input)?;
@@ -452,6 +457,9 @@ pub fn insert_range(
         return Err(AbsenceError::NoWorkdays);
     }
     write(conn, || {
+        if !org::is_member_of(conn, user_id, org.id)? {
+            return Err(AbsenceError::NotFound);
+        }
         let target = org::target_plan(conn, user_id)?;
         let mut ids = Vec::with_capacity(days.len());
         for day in &days {
@@ -1011,11 +1019,25 @@ fn year_query(uri: &Uri, fallback: i16) -> i16 {
 async fn shown_person(
     core: &Core,
     user: &CurrentUser,
-    org: &Org,
+    scope: &OrgScope,
     asked: Option<String>,
 ) -> ApiResult<access::Shown> {
-    let (viewer, org2) = (user.clone(), org.clone());
-    core.with_conn(move |c| access::shown(c, &viewer, &org2, asked.as_deref()))
+    let (viewer, scope) = (user.clone(), scope.clone());
+    core.with_conn(move |c| access::shown(c, &viewer, &scope, asked.as_deref()))
+        .await?
+        .ok_or(ApiError::NotFound)
+}
+
+/// [`shown_person`] for a form post: in another organisation the person must
+/// be named.
+async fn shown_person_for_write(
+    core: &Core,
+    user: &CurrentUser,
+    scope: &OrgScope,
+    asked: Option<String>,
+) -> ApiResult<access::Shown> {
+    let (viewer, scope) = (user.clone(), scope.clone());
+    core.with_conn(move |c| access::shown_for_write(c, &viewer, &scope, asked.as_deref()))
         .await?
         .ok_or(ApiError::NotFound)
 }
@@ -1089,28 +1111,25 @@ async fn render_list(
     ))
 }
 
-async fn load_org(core: &Core) -> ApiResult<Org> {
-    core.with_conn(|c| org::org(c)).await
-}
-
 async fn list_page(
     State(core): State<Core>,
     Extension(puffin): Extension<Puffin>,
     user: CurrentUser,
+    scope: OrgScope,
     jar: SignedCookieJar,
     uri: Uri,
 ) -> ApiResult<impl IntoResponse> {
-    let org = load_org(&core).await?;
+    let org = &scope.org;
     let asked = form_value(uri.query().unwrap_or("").as_bytes(), "user");
-    let shown = shown_person(&core, &user, &org, asked).await?;
-    let today = period::local_date(puffin.clock.now(), &period::tz_of(&org));
+    let shown = shown_person(&core, &user, &scope, asked).await?;
+    let today = period::local_date(puffin.clock.now(), &period::tz_of(org));
     let year = year_query(&uri, today.year());
     let form = AbsenceForm::new(if year == today.year() {
         today
     } else {
         civil::date(year, 1, 1)
     });
-    render_list(&core, &user, &jar, &org, shown, year, form).await
+    render_list(&core, &user, &jar, org, shown, year, form).await
 }
 
 /// After a save: back to the year of `day`, with a message.
@@ -1123,15 +1142,16 @@ async fn create(
     State(core): State<Core>,
     Extension(puffin): Extension<Puffin>,
     user: CurrentUser,
+    scope: OrgScope,
     jar: SignedCookieJar,
     body: Bytes,
 ) -> ApiResult<Response> {
     let now = puffin.clock.now();
-    let org = load_org(&core).await?;
-    let shown = shown_person(&core, &user, &org, form_value(&body, "user")).await?;
+    let org = &scope.org;
+    let shown = shown_person_for_write(&core, &user, &scope, form_value(&body, "user")).await?;
     access::require_write(&user)?;
     let user_q = shown.query('&');
-    let today = period::local_date(now, &period::tz_of(&org));
+    let today = period::local_date(now, &period::tz_of(org));
     let mut form = read_form(&body, AbsenceForm::new(today));
     let message = match request_of(&form) {
         Err(key) => i18n::t(key).to_string(),
@@ -1178,7 +1198,7 @@ async fn create(
     };
     form.error = message;
     let year = parse_day(&form.day).map_or(today.year(), |d| d.year());
-    let page = render_list(&core, &user, &jar, &org, shown, year, form).await?;
+    let page = render_list(&core, &user, &jar, org, shown, year, form).await?;
     Ok((StatusCode::UNPROCESSABLE_ENTITY, page).into_response())
 }
 
@@ -1187,14 +1207,14 @@ async fn create(
 async fn load_absence(
     core: &Core,
     user: &CurrentUser,
-    org: &Org,
+    scope: &OrgScope,
     id: i64,
     want: Want,
 ) -> ApiResult<(Absence, Mode)> {
-    let (viewer, org) = (user.clone(), org.clone());
+    let (viewer, scope) = (user.clone(), scope.clone());
     core.with_conn(move |c| {
-        Ok(match get(c, org.id, id)? {
-            Some(a) => access::check(c, &viewer, &org, a.user_id, want).map(|m| (a, m)),
+        Ok(match get(c, scope.id(), id)? {
+            Some(a) => access::check(c, &viewer, &scope, a.user_id, want).map(|m| (a, m)),
             None => Err(ApiError::NotFound),
         })
     })
@@ -1251,11 +1271,11 @@ async fn render_edit(
 async fn edit_page(
     State(core): State<Core>,
     user: CurrentUser,
+    scope: OrgScope,
     jar: SignedCookieJar,
     Path(id): Path<i64>,
 ) -> ApiResult<impl IntoResponse> {
-    let org = load_org(&core).await?;
-    let (absence, mode) = load_absence(&core, &user, &org, id, Want::View).await?;
+    let (absence, mode) = load_absence(&core, &user, &scope, id, Want::View).await?;
     let form = AbsenceForm::of(&absence);
     render_edit(&core, &user, &jar, &absence, mode, form).await
 }
@@ -1264,13 +1284,14 @@ async fn save(
     State(core): State<Core>,
     Extension(puffin): Extension<Puffin>,
     user: CurrentUser,
+    scope: OrgScope,
     jar: SignedCookieJar,
     Path(id): Path<i64>,
     body: Bytes,
 ) -> ApiResult<Response> {
     let now = puffin.clock.now();
-    let org = load_org(&core).await?;
-    let (absence, mode) = load_absence(&core, &user, &org, id, Want::Edit).await?;
+    let org = &scope.org;
+    let (absence, mode) = load_absence(&core, &user, &scope, id, Want::Edit).await?;
     let mut form = read_form(&body, AbsenceForm::of(&absence));
     // One absence is one day: the edit form has no range.
     form.to = String::new();
@@ -1304,12 +1325,13 @@ async fn delete_absence(
     State(core): State<Core>,
     Extension(puffin): Extension<Puffin>,
     user: CurrentUser,
+    scope: OrgScope,
     jar: SignedCookieJar,
     Path(id): Path<i64>,
 ) -> ApiResult<Response> {
     let now = puffin.clock.now();
-    let org = load_org(&core).await?;
-    let (absence, mode) = load_absence(&core, &user, &org, id, Want::Edit).await?;
+    let org = &scope.org;
+    let (absence, mode) = load_absence(&core, &user, &scope, id, Want::Edit).await?;
     // A deletion leaves nothing to approve: only the person deletes.
     if mode == Mode::Other {
         return Err(ApiError::Forbidden);

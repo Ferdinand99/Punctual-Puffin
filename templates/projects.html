@@ -41,7 +41,7 @@
           <td data-label="{{ tr("projects.counts_short") }}">{% if r.project.counts_toward_target %}{{ tr("common.yes") }}{% else %}{{ tr("common.no") }}{% endif %}</td>
           <td class="td-actions">
             {%- if can_edit %}
-            {%- if !r.project.archived %}
+            {%- if can_pin && !r.project.archived %}
             <form method="post" action="/projects/{{ r.project.id }}/pin" class="toolbar">
               <input type="hidden" name="pinned" value="{% if r.pinned %}false{% else %}true{% endif %}">
               <button type="submit" class="btn btn-secondary btn-sm">{% if r.pinned %}{{ tr("projects.unpin") }}{% else %}{{ tr("projects.pin") }}{% endif %}</button>

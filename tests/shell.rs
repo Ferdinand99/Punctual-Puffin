@@ -41,7 +41,12 @@ const EVERYONE: [&str; 10] = [
 ];
 
 /// The administrators' section.
-const ADMINS: [&str; 3] = ["/settings/users", "/settings/org", "/settings/general"];
+const ADMINS: [&str; 2] = ["/settings/users", "/settings/general"];
+
+/// The organisation's pages: the menu shows them to editors (an
+/// administrator of the organisation can be an editor); each page asks for
+/// the organisation's administrator itself.
+const ORG_PAGES: [&str; 2] = ["/settings/org", "/settings/import"];
 
 #[tokio::test]
 async fn each_role_sees_its_entries_in_order() {
@@ -60,10 +65,14 @@ async fn each_role_sees_its_entries_in_order() {
             last = at;
         }
         let admin = role == "admin";
+        let editor = role != "viewer";
         for href in ADMINS {
             assert_eq!(side_link(nav, href).is_some(), admin, "{role}: {href}");
         }
-        assert_eq!(nav.contains(">Manage</h2>"), admin, "{role}: {nav}");
+        for href in ORG_PAGES {
+            assert_eq!(side_link(nav, href).is_some(), editor, "{role}: {href}");
+        }
+        assert_eq!(nav.contains(">Manage</h2>"), editor, "{role}: {nav}");
         // The users page has the kit's name in the menu, the same as its
         // title.
         assert_eq!(nav.contains(">Users</span>"), admin, "{role}");
@@ -95,7 +104,7 @@ async fn the_current_page_is_marked() {
         let page = ada.get(path).await;
         assert_eq!(page.status, StatusCode::OK, "{path}: {}", page.body);
         let nav = side_nav(&page.body);
-        for href in EVERYONE.iter().chain(ADMINS.iter()) {
+        for href in EVERYONE.iter().chain(ADMINS.iter()).chain(ORG_PAGES.iter()) {
             let link = side_link(nav, href).unwrap();
             assert_eq!(
                 link.contains(r#"aria-current="page""#),
@@ -264,4 +273,19 @@ async fn the_kits_files_carry_puffins_parts() {
     let kit_tint = shell.find("--brand-text: light-dark(#6656e8").unwrap();
     let own_tint = shell.find("--brand-text: light-dark(#ad2914").unwrap();
     assert!(kit_tint < own_tint);
+}
+
+#[tokio::test]
+async fn the_shell_script_builds_the_org_picker_the_banner_and_the_manage_filter() {
+    let app = App::new().await;
+    let (status, js, _) = asset(&app, "/static/shell.js", None).await;
+    assert_eq!(status, StatusCode::OK);
+    // The picker posts to the switch, the banner and the filter read the
+    // answer of /org/current.
+    assert!(js.contains("/org/current"), "{js}");
+    assert!(js.contains("/org/switch"), "{js}");
+    assert!(js.contains("org_admin"), "{js}");
+    // The entries hidden from whoever does not administer the organisation.
+    assert!(js.contains("/settings/org"), "{js}");
+    assert!(js.contains("/settings/import"), "{js}");
 }

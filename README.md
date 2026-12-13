@@ -67,6 +67,10 @@ The screenshots show made-up data.
 - **Reports** per project, client, tag, person, day or week, as a table, CSV, PDF or Word.
 - **People and roles.** Several people share one organisation, each with their own time. Roles are admin, editor and
   viewer (a viewer can read but not change). Sign-in with passkeys or a password comes from the Hedgerow kit.
+- **Organisations.** One installation can hold several organisations, each with its own projects, clients, tags and
+  settings. A person can be moved into an organisation of their own (with a preview, your password and a copy of the
+  database first), and an instance administrator switches between organisations with a picker in the side menu, with
+  a notice at the top of the page whenever they work in another one. See [docs/organisations.md](docs/organisations.md).
 - **Admin access and approval.** An administrator can see and correct everyone's time, if the organisation allows it
   (a setting). A change made by someone else is marked, and the person has to approve it or undo it.
 - **"Needs a look".** Anything Puffin closed, stopped or changed by itself, and any change made by someone else, is
@@ -143,7 +147,7 @@ workout webhook is ready for other senders.
   person can delete their own data in the app (an administrator can too), with no soft delete and no undo.
 - Passkeys, same-origin checks and rate limits on sign-in come from the Hedgerow kit. Webhook keys are rate limited and
   stored as hashes.
-- Everything is on your own server. All times are stored in UTC; the organisation's time zone (Europe/Oslo by default)
+- Everything is on your own server. All times are stored in UTC; the instance's time zone (Settings → General, Europe/Oslo by default)
   decides how they are shown and where the days and weeks begin, daylight saving time included.
 
 The full list of what is stored and for how long is in [docs/privacy.md](docs/privacy.md), and on the privacy page in
@@ -207,6 +211,7 @@ The guides:
 - [Installing](docs/install.md): Docker Compose, plain Docker, without Docker, all settings, upgrading
 - [Home Assistant](docs/home-assistant.md): keys, the zone and Garmin recipes, the webhooks, troubleshooting
 - [iPhone Shortcuts](docs/shortcuts.md): postponed, and what to use instead
+- [Organisations](docs/organisations.md): who is in which, the switcher, moving a person to an organisation of their own
 - [Import from solidtime](docs/import-solidtime.md)
 - [Privacy and your data](docs/privacy.md)
 - [Development](docs/development.md): layout, tests, working on the kit, notices

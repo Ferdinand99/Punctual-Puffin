@@ -15,7 +15,7 @@ use punctual_puffin::calendar::{self, Block, MonthDay};
 use punctual_puffin::clock::ManualClock;
 use punctual_puffin::db::{ReviewReason, Source, Status};
 use punctual_puffin::entries::{self, Entry, EntryInput, EntryView};
-use punctual_puffin::org::{self, ORG_ID};
+use punctual_puffin::org::{self, DEFAULT_ORG_ID as ORG_ID};
 use punctual_puffin::period::{self, HolidayCalendar, IsoWeek};
 use punctual_puffin::projects::{self, Project, ProjectInput};
 use punctual_puffin::summary::AbsenceKind;
@@ -388,7 +388,7 @@ async fn work(app: &App, user: i64, project: Option<i64>, day: &str, from: &str,
 
 async fn full_day(app: &App, user: i64, day: Date, kind: AbsenceKind) {
     db(app, move |c| {
-        let o = org::org(c)?;
+        let o = org::org(c, ORG_ID)?;
         let member = org::ensure_member(c, user)?;
         absences::insert(
             c,
@@ -935,7 +935,7 @@ async fn month_strip_equals_summary_load_range() {
         ("2027-01", date(2027, 1, 1), date(2027, 1, 31)),
     ] {
         let t = db(&app, move |c| {
-            let o = org::org(c)?;
+            let o = org::org(c, ORG_ID)?;
             punctual_puffin::summary::load_range(c, &o, alice, from, to)
         })
         .await;

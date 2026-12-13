@@ -12,13 +12,25 @@
   </div>
   <div class="form-actions">
     {{ m::link_button("/settings/org", tr("common.cancel"), "secondary") }}
+    {%- if can_edit %}
     {{ m::button(tr("common.save")) }}
+    {%- endif %}
   </div>
 </form>
 
+{%- if can_delete_data %}
 <section class="section" aria-labelledby="privacy-title">
   {% call m::section_head(tr("privacy.title"), tr("privacy.person_sub"), "privacy-title") %}{% endcall %}
   {%- let delete_href = "{}/delete-data"|format(action) %}
   {{ m::link_button(delete_href, tr("privacy.person_link"), "danger", "trash") }}
 </section>
+{%- endif %}
+
+{%- if can_split %}
+<section class="section" aria-labelledby="split-title">
+  {% call m::section_head(tr("org.split_title"), tr("org.split_link_sub"), "split-title") %}{% endcall %}
+  {%- let split_href = "{}/split"|format(action) %}
+  {{ m::link_button(split_href, tr("org.split_title"), "secondary", "users") }}
+</section>
+{%- endif %}
 {% endblock %}

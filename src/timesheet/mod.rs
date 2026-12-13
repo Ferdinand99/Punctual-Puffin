@@ -73,7 +73,7 @@ pub struct Timesheet {
     /// The vacation balance of each calendar year the period touches.
     pub vacation: Vec<VacationYear>,
     pub signature: bool,
-    /// When the sheet was made, in the organisation's time zone.
+    /// When the sheet was made, in the instance's time zone.
     pub generated_at: ZonedDateTime,
 }
 

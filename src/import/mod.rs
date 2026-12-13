@@ -331,6 +331,11 @@ pub fn default_mapping(
             Some(id) => Some(id),
             None => by_email()?,
         };
+        // Only a person of this organisation can be linked here.
+        let person = match person {
+            Some(id) if !org::is_member_of(conn, id, org_id)? => None,
+            other => other,
+        };
         members.insert(m.id.clone(), person);
     }
     Ok(Mapping {
@@ -555,7 +560,8 @@ pub fn imported_before(
     at.map(|s| parse_ts_at(&s, 0)).transpose()
 }
 
-/// Checks that every member is linked to an active person here; with
+/// Checks that every member is linked to an active person of the
+/// organisation; with
 /// `keep`, also remembers the links for the next import (and forgets the
 /// link of a member who is skipped now).
 fn members(
@@ -574,7 +580,8 @@ fn members(
                     params![user],
                     |r| r.get(0),
                 )?;
-                if !active {
+                // A person of another organisation is not linkable here.
+                if !active || !org::is_member_of(conn, *user, org_id)? {
                     return Err(ImportError::UnknownPerson(*user));
                 }
                 if keep {
@@ -1124,6 +1131,7 @@ impl Writer<'_> {
         let id = self.conn.last_insert_rowid();
         record_at(
             self.conn,
+            self.org_id,
             self.now,
             self.actor,
             None,
@@ -1632,6 +1640,9 @@ pub struct Upload {
     pub id: String,
     /// Who uploaded it; nobody else can see or import it.
     pub user_id: i64,
+    /// The organisation it was uploaded in: it can only be mapped and
+    /// imported there.
+    pub org_id: i64,
     pub at: Timestamp,
     pub file_name: String,
     pub bundle: Arc<Bundle>,
@@ -1675,11 +1686,13 @@ impl Pending {
         self.reading.clone().try_acquire_owned().ok()
     }
 
-    /// Keeps `bundle` for `user_id` and returns its id (random, 128 bits);
-    /// `None` when [`MAX_PENDING`] other people's uploads are waiting.
+    /// Keeps `bundle` for `user_id`, uploaded in organisation `org_id`, and
+    /// returns its id (random, 128 bits); `None` when [`MAX_PENDING`] other
+    /// people's uploads are waiting.
     pub fn put(
         &self,
         user_id: i64,
+        org_id: i64,
         now: Timestamp,
         file_name: &str,
         bundle: Bundle,
@@ -1697,6 +1710,7 @@ impl Pending {
             Upload {
                 id: id.clone(),
                 user_id,
+                org_id,
                 at: now,
                 file_name: file_name.to_string(),
                 bundle: Arc::new(bundle),
@@ -1789,7 +1803,7 @@ mod tests {
     fn an_upload_is_only_its_uploaders_and_expires() {
         let pending = Pending::default();
         let t0: Timestamp = "2026-12-12T10:00:00Z".parse().unwrap();
-        let id = pending.put(1, t0, "export.zip", bundle()).unwrap();
+        let id = pending.put(1, 1, t0, "export.zip", bundle()).unwrap();
         assert!(pending.get(&id, 1, t0).is_some());
         assert!(pending.get(&id, 2, t0).is_none());
         assert!(pending.take(&id, 2, t0).is_none());
@@ -1801,9 +1815,9 @@ mod tests {
     fn a_new_upload_replaces_the_persons_earlier_one() {
         let pending = Pending::default();
         let t0: Timestamp = "2026-12-12T10:00:00Z".parse().unwrap();
-        let first = pending.put(1, t0, "a.zip", bundle()).unwrap();
-        let other = pending.put(2, t0, "b.zip", bundle()).unwrap();
-        let second = pending.put(1, t0, "c.zip", bundle()).unwrap();
+        let first = pending.put(1, 1, t0, "a.zip", bundle()).unwrap();
+        let other = pending.put(2, 1, t0, "b.zip", bundle()).unwrap();
+        let second = pending.put(1, 1, t0, "c.zip", bundle()).unwrap();
         assert_ne!(first, second);
         assert!(pending.get(&first, 1, t0).is_none());
         assert!(pending.get(&second, 1, t0).is_some());
@@ -1817,11 +1831,11 @@ mod tests {
         let pending = Pending::default();
         let t0: Timestamp = "2026-12-12T10:00:00Z".parse().unwrap();
         for user in 0..MAX_PENDING as i64 {
-            assert!(pending.put(user, t0, "a.zip", bundle()).is_some());
+            assert!(pending.put(user, 1, t0, "a.zip", bundle()).is_some());
         }
-        assert!(pending.put(99, t0, "a.zip", bundle()).is_none());
+        assert!(pending.put(99, 1, t0, "a.zip", bundle()).is_none());
         // A person's new upload replaces their own.
-        assert!(pending.put(0, t0, "b.zip", bundle()).is_some());
+        assert!(pending.put(0, 1, t0, "b.zip", bundle()).is_some());
         // One upload is read at a time.
         let permit = pending.reading().unwrap();
         assert!(pending.reading().is_none());
@@ -1833,9 +1847,9 @@ mod tests {
     fn deleting_a_persons_data_forgets_their_uploads() {
         let pending = Pending::default();
         let t0: Timestamp = "2026-12-12T10:00:00Z".parse().unwrap();
-        let own = pending.put(1, t0, "a.zip", bundle()).unwrap();
-        let about = pending.put(2, t0, "b.zip", bundle()).unwrap();
-        let other = pending.put(3, t0, "c.zip", bundle()).unwrap();
+        let own = pending.put(1, 1, t0, "a.zip", bundle()).unwrap();
+        let about = pending.put(2, 1, t0, "b.zip", bundle()).unwrap();
+        let other = pending.put(3, 1, t0, "c.zip", bundle()).unwrap();
         let mut m = Mapping::default();
         m.members.insert("member-1".into(), Some(1));
         assert!(pending.set_mapping(&about, 2, m));

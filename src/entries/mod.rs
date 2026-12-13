@@ -25,6 +25,7 @@ use serde_json::{Value, json};
 
 use crate::audit::{Actor, Subject, record_at};
 use crate::db::{ReviewReason, Source, Status, parse_ts_at, ts, write};
+use crate::org;
 use crate::period::{self, BreakError, BreakSpan};
 use crate::projects::{self, Project};
 
@@ -397,6 +398,7 @@ pub(crate) fn audit(
 ) -> rusqlite::Result<i64> {
     record_at(
         conn,
+        e.org_id,
         now,
         actor,
         Some(e.user_id),
@@ -421,6 +423,10 @@ pub fn insert(
 ) -> Result<i64, EntryError> {
     let now = whole_second(now);
     write(conn, || {
+        // An entry belongs to the organisation of its person.
+        if !org::is_member_of(conn, user_id, org_id)? {
+            return Err(EntryError::NotFound);
+        }
         let input = checked(
             conn,
             org_id,
