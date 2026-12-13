@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.0](https://github.com/Ferdinand99/Punctual-Puffin/compare/v0.1.2...v0.2.0) (2026-12-13)
+
+
+### Features
+
+* **org:** one organisation per person ([#32](https://github.com/Ferdinand99/Punctual-Puffin/issues/32)) ([68e1298](https://github.com/Ferdinand99/Punctual-Puffin/commit/68e129810bffa342717d56fd01fb2fe1554a35ca))
+
 ## [0.1.2](https://github.com/Ferdinand99/Punctual-Puffin/compare/v0.1.1...v0.1.2) (2026-12-12)
 
 
