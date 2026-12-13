@@ -67,6 +67,10 @@ The screenshots show made-up data.
 - **Reports** per project, client, tag, person, day or week, as a table, CSV, PDF or Word.
 - **People and roles.** Several people share one organisation, each with their own time. Roles are admin, editor and
   viewer (a viewer can read but not change). Sign-in with passkeys or a password comes from the Hedgerow kit.
+- **Organisations.** One installation can hold several organisations, each with its own projects, clients, tags and
+  settings. A person can be moved into an organisation of their own (with a preview, your password and a copy of the
+  database first), and an instance administrator switches between organisations with a picker in the side menu, with
+  a notice at the top of the page whenever they work in another one. See [docs/organisations.md](docs/organisations.md).
 - **Admin access and approval.** An administrator can see and correct everyone's time, if the organisation allows it
   (a setting). A change made by someone else is marked, and the person has to approve it or undo it.
 - **"Needs a look".** Anything Puffin closed, stopped or changed by itself, and any change made by someone else, is
@@ -207,6 +211,7 @@ The guides:
 - [Installing](docs/install.md): Docker Compose, plain Docker, without Docker, all settings, upgrading
 - [Home Assistant](docs/home-assistant.md): keys, the zone and Garmin recipes, the webhooks, troubleshooting
 - [iPhone Shortcuts](docs/shortcuts.md): postponed, and what to use instead
+- [Organisations](docs/organisations.md): who is in which, the switcher, moving a person to an organisation of their own
 - [Import from solidtime](docs/import-solidtime.md)
 - [Privacy and your data](docs/privacy.md)
 - [Development](docs/development.md): layout, tests, working on the kit, notices

@@ -363,15 +363,30 @@ async fn the_page_says_what_is_stored_and_what_will_be_deleted() {
     // The keeping times, from the code.
     assert!(res.body.contains("90 days"), "{}", res.body);
     assert!(res.body.contains("730 days"), "{}", res.body);
-    // Copies taken before an upgrade, on the list and on the warning.
+    // Copies taken before an upgrade or a move to an own organisation, on the
+    // list and on the warning.
     assert!(
-        res.body.contains("30 days; the 2 newest are always kept"),
+        res.body
+            .contains("30 days; the 2 newest copies from before an upgrade are always kept"),
         "{}",
         res.body
     );
     assert!(
         res.body
-            .contains("after 30 days, apart from the 2 newest, which are always kept"),
+            .contains("before an administrator moves a person to an organisation of their own"),
+        "{}",
+        res.body
+    );
+    assert!(
+        res.body.contains(
+            "after 30 days, apart from the 2 newest upgrade copies, which are always kept"
+        ),
+        "{}",
+        res.body
+    );
+    assert!(
+        res.body
+            .contains("before a person was moved to an organisation of their own"),
         "{}",
         res.body
     );
@@ -402,6 +417,17 @@ async fn the_page_says_what_is_stored_and_what_will_be_deleted() {
         )
         .await;
     assert!(res.body.contains("90 dager"), "{}", res.body);
+    assert!(
+        res.body.contains("flyttet til en egen organisasjon"),
+        "{}",
+        res.body
+    );
+    assert!(
+        res.body
+            .contains("de 2 nyeste kopiene fra før en oppgradering beholdes alltid"),
+        "{}",
+        res.body
+    );
     assert!(
         res.body.contains("lagrer aldri koordinater"),
         "{}",

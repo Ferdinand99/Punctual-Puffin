@@ -125,9 +125,26 @@
   justify-content: flex-start;
   gap: var(--sp-2);
 }
-.pf-quick .pf-big {
+/* A name is as long as it is: the button grows with its text instead of
+   running past the edge of its pill ("Stop for <full name>" on the Today
+   page). */
+.pf-quick .pf-big,
+.pf-timer-actions .pf-big {
+  height: auto;
+  padding-block: var(--sp-2);
   white-space: normal;
+  overflow-wrap: anywhere;
   text-align: start;
+  line-height: 1.25;
+}
+.pf-quick .pf-big > span,
+.pf-timer-actions .pf-big > span {
+  min-width: 0;
+}
+/* One button alone (Stop for someone else) is as wide as its text needs, up to a
+   comfortable width, so a long name wraps in two lines rather than four. */
+.pf-timer-actions:has(> form:only-child) {
+  grid-template-columns: minmax(0, 28rem);
 }
 .pf-start-other {
   margin-top: var(--sp-3);

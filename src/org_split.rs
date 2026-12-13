@@ -1778,7 +1778,14 @@ fn split_after_backup(conn: &Connection, run: &Run<'_>) -> Result<Outcome, Faile
     } = *run;
     let mut unused = locked(&RUN);
     let Some(fresh) = load(conn, org_id, user_id)? else {
-        return Ok(Outcome::AlreadyMoved);
+        // Gone since the page was read: "already moved" only if a request of
+        // this process moved them; a person deleted in the gap is simply not
+        // found.
+        return if was_moved(dir, user_id, org_id) {
+            Ok(Outcome::AlreadyMoved)
+        } else {
+            Err(SplitError::NotFound.into())
+        };
     };
     if let Some(blocker) = fresh.plan.blockers.first() {
         return Err(SplitError::Blocked(*blocker).into());
@@ -2007,5 +2014,50 @@ mod tests {
         assert_eq!(in_read_tx(&conn, || 8).unwrap(), 8);
         assert!(!conn.is_autocommit());
         conn.execute_batch("ROLLBACK").unwrap();
+    }
+
+    /// A database with no people, as far as the split reads them.
+    fn empty_people() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE users (id INTEGER PRIMARY KEY, username TEXT, display_name TEXT,
+                                 role TEXT, active INTEGER);
+             CREATE TABLE members (user_id INTEGER PRIMARY KEY, org_id INTEGER);",
+        )
+        .unwrap();
+        conn
+    }
+
+    fn run_for(dir: &FsPath, user_id: i64) -> Run<'_> {
+        Run {
+            now: Timestamp::UNIX_EPOCH,
+            actor: Actor::User(1),
+            org_id: 1,
+            user_id,
+            name: "Name",
+            dir,
+            digest: "",
+        }
+    }
+
+    #[test]
+    fn a_person_deleted_in_the_gap_is_not_found_not_already_moved() {
+        let conn = empty_people();
+        let dir = FsPath::new("gap-test-never-moved");
+        let outcome = split_after_backup(&conn, &run_for(dir, 77));
+        assert!(
+            matches!(outcome, Err(Failed::Split(SplitError::NotFound))),
+            "a person nobody moved is a plain not found"
+        );
+    }
+
+    #[test]
+    fn a_person_this_process_moved_is_already_moved() {
+        let conn = empty_people();
+        let dir = FsPath::new("gap-test-moved");
+        remember_moved(dir, 78, 1);
+        let outcome = split_after_backup(&conn, &run_for(dir, 78));
+        forget_moved(dir, 78, 1);
+        assert!(matches!(outcome, Ok(Outcome::AlreadyMoved)));
     }
 }

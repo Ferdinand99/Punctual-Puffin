@@ -65,3 +65,53 @@ input[type="radio"]:checked {
     border: 1px solid CanvasText;
   }
 }
+
+/* Entries and sections puffin-shell.js hides from whoever does not
+   administer the organisation. A class of the kit may set `display` on them,
+   so the attribute needs its own rule. */
+.side-list > li[hidden],
+.side-section[hidden] {
+  display: none;
+}
+
+/* The picker at the top of the side menu, for an instance administrator with
+   more than one organisation (puffin-shell.js). The menu is a flex column and
+   the nav takes the rest, so the picker is as tall as it needs to be. */
+.side-org {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: var(--sp-1);
+  margin-bottom: var(--sp-2);
+  padding: var(--sp-2) var(--sp-3) var(--sp-3);
+  border-bottom: 1px solid var(--line);
+}
+.side-org-label {
+  color: var(--muted);
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+.side-org select {
+  min-width: 0;
+  width: 100%;
+}
+.side-org .btn {
+  align-self: flex-start;
+}
+/* Folded to a rail there is no room for a picker; unfold the menu to use it. */
+@media (min-width: 721px) {
+  html[data-side="collapsed"] .side-org {
+    display: none;
+  }
+}
+
+/* The notice at the top of a page in another organisation. */
+.pf-org-banner {
+  margin-bottom: var(--sp-4);
+}
+.pf-org-banner-text {
+  margin: 0;
+}
+.pf-org-back {
+  margin: var(--sp-2) 0 0;
+}

@@ -274,3 +274,18 @@ async fn the_kits_files_carry_puffins_parts() {
     let own_tint = shell.find("--brand-text: light-dark(#ad2914").unwrap();
     assert!(kit_tint < own_tint);
 }
+
+#[tokio::test]
+async fn the_shell_script_builds_the_org_picker_the_banner_and_the_manage_filter() {
+    let app = App::new().await;
+    let (status, js, _) = asset(&app, "/static/shell.js", None).await;
+    assert_eq!(status, StatusCode::OK);
+    // The picker posts to the switch, the banner and the filter read the
+    // answer of /org/current.
+    assert!(js.contains("/org/current"), "{js}");
+    assert!(js.contains("/org/switch"), "{js}");
+    assert!(js.contains("org_admin"), "{js}");
+    // The entries hidden from whoever does not administer the organisation.
+    assert!(js.contains("/settings/org"), "{js}");
+    assert!(js.contains("/settings/import"), "{js}");
+}

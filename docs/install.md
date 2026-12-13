@@ -121,6 +121,8 @@ password. The webhooks only take requests with a webhook key, and they are rate 
    Clients and tags are optional (**Settings → Clients**, **Settings → Tags**).
 5. **Zones** and **Settings → Keys**: connect Home Assistant, see [Home Assistant](home-assistant.md).
 6. Coming from solidtime? See [Import from solidtime](import-solidtime.md).
+7. One installation for more than one organisation, or somebody who needs their own projects and clients? See
+   [Organisations](organisations.md). Nothing has to be done for a single organisation.
 
 ## Upgrading
 

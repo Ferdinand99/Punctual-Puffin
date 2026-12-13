@@ -29,6 +29,7 @@ use vole_kit::auth::CurrentUser;
 use vole_kit::auth::guard::secure_cookies;
 use vole_kit::auth::session::{base_url_is_https, removal_cookie};
 use vole_kit::http::{ApiError, ApiResult};
+use vole_kit::i18n;
 use vole_kit::state::Core;
 
 use crate::org::{self, Org};
@@ -182,9 +183,18 @@ pub fn router() -> Router<Core> {
         .route("/org/switch", post(switch))
 }
 
-/// `GET /org/current`: the organisation of this request and, for an instance
-/// administrator when there are at least two, the organisations to choose
-/// from (`{"name", "foreign", "choices": [{"id", "name", "selected"}]}`).
+/// `GET /org/current`: what the side menu (`static/puffin-shell.js`) needs.
+///
+/// `{"name", "foreign", "org_admin", "home_id", "label", "switch",
+/// "choices": [{"id", "name", "selected"}]}`, and for an instance
+/// administrator in another organisation also `"banner"` and `"back"`, the
+/// texts of the notice at the top of the page and of its way home.
+///
+/// - `choices` has the organisations to pick from, only for an instance
+///   administrator and only when there are at least two.
+/// - `org_admin` is whether the viewer administers the organisation they
+///   work in: the menu shows "Organisation", "Import" and the "Manage"
+///   heading to them and to nobody else.
 async fn current(
     State(core): State<Core>,
     user: CurrentUser,
@@ -192,11 +202,22 @@ async fn current(
 ) -> ApiResult<Response> {
     let viewer_is_admin = user.is_admin();
     let selected = scope.id();
-    let all = if viewer_is_admin {
-        core.with_conn(|c| org::all(c)).await?
-    } else {
-        Vec::new()
-    };
+    let home_id = scope.home_org_id;
+    let (all, home) = core
+        .with_conn(move |c| {
+            let all = if viewer_is_admin {
+                org::all(c)?
+            } else {
+                Vec::new()
+            };
+            let home = if scope.foreign {
+                org::get(c, home_id)?
+            } else {
+                None
+            };
+            Ok((all, home))
+        })
+        .await?;
     let choices: Vec<_> = if all.len() >= 2 {
         all.iter()
             .map(|o| json!({"id": o.id, "name": o.name, "selected": o.id == selected}))
@@ -204,15 +225,28 @@ async fn current(
     } else {
         Vec::new()
     };
-    Ok((
-        [(header::CACHE_CONTROL, "no-store")],
-        Json(json!({
-            "name": scope.org.name,
-            "foreign": scope.foreign,
-            "choices": choices,
-        })),
-    )
-        .into_response())
+    let mut answer = json!({
+        "name": scope.org.name,
+        "foreign": scope.foreign,
+        "org_admin": scope.org_admin,
+        "home_id": home_id,
+        "label": i18n::t("org.picker"),
+        "switch": i18n::t("org.switch"),
+        "choices": choices,
+    });
+    if scope.foreign {
+        answer["banner"] = json!(i18n::tf(
+            "org.viewing",
+            &[
+                ("name", &scope.org.name),
+                ("review", i18n::t("review.title")),
+            ],
+        ));
+        if let Some(home) = home {
+            answer["back"] = json!(i18n::tf("org.back", &[("name", &home.name)]));
+        }
+    }
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(answer)).into_response())
 }
 
 /// `POST /org/switch` with `org=<id>`: an instance administrator chooses the

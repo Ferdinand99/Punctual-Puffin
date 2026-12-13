@@ -201,6 +201,10 @@ struct OrgPage {
     calendars: Vec<Choice>,
     people: Vec<PersonRow>,
     year: i16,
+    /// The organisations an instance administrator can switch to (the one
+    /// the page works in is selected); empty for anyone else, and when there
+    /// is only one.
+    switch: Vec<Choice>,
 }
 
 fn form_value(body: &[u8], key: &str) -> Option<String> {
@@ -270,6 +274,23 @@ async fn render_org(
             vacation_days: days,
         })
         .collect();
+    let switch = if user.is_admin() {
+        core.with_conn(|c| org::all(c)).await?
+    } else {
+        Vec::new()
+    };
+    let switch = if switch.len() >= 2 {
+        switch
+            .into_iter()
+            .map(|o| Choice {
+                value: o.id.to_string(),
+                label: o.name,
+                selected: o.id == org_id,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let calendars = [
         (HolidayCalendar::Norway, "org.calendar_no"),
         (HolidayCalendar::None, "org.calendar_none"),
@@ -298,6 +319,7 @@ async fn render_org(
             calendars,
             people,
             year,
+            switch,
         }),
     ))
 }

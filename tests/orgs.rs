@@ -1590,3 +1590,87 @@ async fn review_p5_zones_stay_personal() {
     );
     let _ = (p1, bz);
 }
+
+#[tokio::test]
+async fn org_current_tells_the_menu_who_administers_the_organisation() {
+    let app = app().await;
+    let (_fx, mut alice, mut bob, mut carol) = fixture(&app).await;
+    // The menu hides "Organisation", "Import" and the "Manage" heading from
+    // everyone who is not an administrator of the organisation they work in.
+    assert_eq!(alice.get("/org/current").await.json()["org_admin"], true);
+    assert_eq!(bob.get("/org/current").await.json()["org_admin"], true);
+    assert_eq!(carol.get("/org/current").await.json()["org_admin"], false);
+    let mut vera = Web::new(&app, "vera", "viewer").await;
+    assert_eq!(vera.get("/org/current").await.json()["org_admin"], false);
+    // In another organisation the instance administrator is its administrator.
+    alice.post("/org/switch", &[("org", "2")]).await;
+    assert_eq!(alice.get("/org/current").await.json()["org_admin"], true);
+}
+
+#[tokio::test]
+async fn org_current_carries_the_texts_of_the_picker_and_the_banner() {
+    let app = app().await;
+    let (_fx, mut alice, mut bob, _carol) = fixture(&app).await;
+    let json = alice.get("/org/current").await.json();
+    assert_eq!(json["label"], "Organisation");
+    assert_eq!(json["switch"], "Switch organisation");
+    assert_eq!(json["home_id"], 1);
+    // At home there is no banner.
+    assert!(json["banner"].is_null(), "{json}");
+    assert!(json["back"].is_null(), "{json}");
+    assert!(bob.get("/org/current").await.json()["banner"].is_null());
+
+    alice.post("/org/switch", &[("org", "2")]).await;
+    let json = alice.get("/org/current").await.json();
+    let banner = json["banner"].as_str().unwrap();
+    // Whose organisation it is, and what the numbers beside the menu are.
+    assert!(banner.contains("Andre"), "{banner}");
+    assert!(banner.contains("Needs a look"), "{banner}");
+    assert!(banner.contains("not your own"), "{banner}");
+    assert_eq!(json["back"], "Back to Punctual Puffin");
+    assert_eq!(json["home_id"], 1);
+
+    // And in Norwegian.
+    let res = alice
+        .send(
+            Request::get("/org/current")
+                .header(header::ACCEPT_LANGUAGE, "nb")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    let json = res.json();
+    assert_eq!(json["label"], "Organisasjon");
+    let banner = json["banner"].as_str().unwrap();
+    assert!(banner.contains("Andre"), "{banner}");
+    assert!(banner.contains("Må sjekkes"), "{banner}");
+    assert!(banner.contains("ikke din egen"), "{banner}");
+    assert_eq!(json["back"], "Tilbake til Punctual Puffin");
+}
+
+#[tokio::test]
+async fn the_org_page_has_a_plain_form_switch_for_the_admin() {
+    let app = app().await;
+    let (_fx, mut alice, mut bob, _carol) = fixture(&app).await;
+    let body = alice.get("/settings/org").await.body;
+    assert!(body.contains("action=\"/org/switch\""), "{body}");
+    assert!(body.contains("<label"), "the picker has a label");
+    assert!(body.contains(">Andre</option>"), "{body}");
+    // The organisation the page works in is the chosen one.
+    assert!(!body.contains("value=\"2\" selected"), "{body}");
+    alice.post("/org/switch", &[("org", "2")]).await;
+    let body = alice.get("/settings/org").await.body;
+    assert!(body.contains("value=\"2\" selected"), "{body}");
+    // An organisation's own administrator has nothing to switch to.
+    assert!(!bob.get("/settings/org").await.body.contains("/org/switch"));
+    // Nor has an instance with one organisation.
+    let app = self::app().await;
+    let mut alice = Web::new(&app, "alice", "admin").await;
+    assert!(
+        !alice
+            .get("/settings/org")
+            .await
+            .body
+            .contains("/org/switch")
+    );
+}
