@@ -41,7 +41,7 @@ install. Either set `PUFFIN_SETUP_TOKEN` yourself, or read the one Puffin makes 
 `PUFFIN_SETUP_OPEN=1` instead.
 
 Everything lives in `./data` next to `docker-compose.yml`: the database `puffin.sqlite`, the session key and the
-copies of the database that Puffin takes before an upgrade (`backups/`). Back up that folder.
+copies of the database that Puffin takes before an upgrade and before an administrator moves a person to an organisation of their own (`backups/`). Back up that folder.
 
 ## Plain Docker
 
@@ -125,8 +125,13 @@ password. The webhooks only take requests with a webhook key, and they are rate 
 ## Upgrading
 
 Pull the new image and start it again (`docker compose pull && docker compose up -d`), or build it from source.
-Before a new version changes the database, Puffin copies it into `backups/` in the data folder. Copies older than 30 days are removed at night, apart from the two newest, which are
+Before a new version changes the database, Puffin copies it into `backups/` in the data folder. Copies older than 30 days are removed at night, apart from the two newest copies from before an upgrade, which are
 always kept. To go back to the version before, stop Puffin, put the copy back as `puffin.sqlite` (and remove
 `puffin.sqlite-wal` and `puffin.sqlite-shm` next to it), then start the older version.
+
+The same folder holds the copy Puffin writes before an administrator moves a person to an organisation of their own
+(`puffin-before-split-<time>.db`). It holds the whole database. It follows the 30 days like the others and is never
+one of the two that are always kept, so copy it out of the folder if it should live longer, and delete it once it is
+not needed.
 
 Read the release notes before you upgrade.

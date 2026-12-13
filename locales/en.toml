@@ -601,6 +601,9 @@ split_err_backup = "The backup could not be written, so nothing was moved. Check
 split_integrity_title = "The move was undone"
 split_integrity_sub = "The data would not have been in order afterwards, so nothing was changed. What was found (rows by id, never their contents):"
 split_more = "And {n} more of the same kind."
+split_already = "This person has already been moved to an organisation of their own. Nothing was changed now."
+split_changed = "The plan changed after the page was drawn, so nothing was done. Read the plan below and confirm again."
+split_copy_kept = "A copy of the database was written to {path} before the move was stopped. Nothing was moved. The copy is replaced if you try again, and can be deleted if you do not need it."
 
 [shell]
 manage = "Manage"

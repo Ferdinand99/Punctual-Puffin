@@ -9,6 +9,10 @@
 {{ m::callout("danger", backup_error) }}
 {%- endif %}
 
+{%- if !copy_note.is_empty() %}
+{{ m::callout("info", copy_note) }}
+{%- endif %}
+
 {%- if !integrity.is_empty() %}
 <section class="section" aria-labelledby="integrity-title">
   {% call m::section_head(tr("org.split_integrity_title"), tr("org.split_integrity_sub"), "integrity-title") %}{% endcall %}
@@ -27,6 +31,9 @@
 {{ m::callout("info", alone, tr("org.split_nochange")) }}
 {%- else %}
 
+{%- if !notice.is_empty() %}
+{{ m::callout("warning", notice) }}
+{%- endif %}
 {%- for w in warnings %}
 {{ m::callout("warning", w) }}
 {%- endfor %}
@@ -70,6 +77,7 @@
 <section class="section" aria-labelledby="confirm-title">
   {% call m::section_head(tr("org.split_confirm_title"), tr("org.split_confirm_sub"), "confirm-title") %}{% endcall %}
   <form class="form form-narrow" method="post" action="{{ action }}" id="split-form">
+    <input type="hidden" name="digest" value="{{ digest }}">
     <div class="card">
       {{ m::callout("info", tr("org.split_backup")) }}
       {{ m::field_text("name", tr("org.split_name"), typed_name, "text", "", tr("org.split_name_help"), true, "off", name_error) }}

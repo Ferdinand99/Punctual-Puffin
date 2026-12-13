@@ -21,7 +21,7 @@ This page says the same as that page in the app.
 | The change log: who changed what in your entries, absences, zones, keys and settings, with the values before and after. | Until it is deleted |
 | Import links: which member of an imported solidtime export is you. | Until it is deleted |
 | Your account: user name, display name, role, password hash, passkeys, the two-factor secret and recovery codes (when two-factor sign-in is on), language, when it was made and last signed in, and whether it is active. | Until the account is deleted on the Users page |
-| Copies of the whole database that Puffin takes before an upgrade (in the data folder). | 30 days; the 2 newest are always kept |
+| Copies of the whole database that Puffin takes before an upgrade, and before an administrator moves a person to an organisation of their own (in the data folder). | 30 days; the 2 newest copies from before an upgrade are always kept, those from a move are not |
 | Server log lines: sign-ins and failed sign-ins (user name and address), and deletions of data (ids and counts, not contents). Puffin writes them to the server's output and keeps none itself. | As long as the server keeps its logs |
 
 Puffin never stores coordinates, GPS tracks, routes, maps, heart rate or other training data. Home Assistant sends
@@ -43,7 +43,7 @@ Once a night, at 03:00 in the organisation's time zone (or as soon as Puffin run
 
 - zone events, and the notes about stays, older than 90 days;
 - export log rows older than 730 days;
-- copies of the database taken before an upgrade that are older than 30 days, apart from the 2 newest.
+- copies of the database taken before an upgrade or a move to an own organisation that are older than 30 days, apart from the 2 newest copies from before an upgrade.
 
 Zone events are kept for 90 days so that late events and corrections still give the right entries (Puffin reads the
 events of the last 9 days) and so that you can see what came in when something looks wrong.
@@ -62,7 +62,7 @@ log and the change log rows about the person. There is no soft delete and no und
   removes the rest of the person's data with it.
 - The change log keeps one row that says the data was deleted, by whom and how much, but not what it was.
 - After a deletion Puffin rewrites the database file, so the deleted rows leave no readable copy in it.
-- Copies of the database taken before an upgrade can still hold the data until they are removed: after 30 days,
-  apart from the 2 newest, which are always kept. Backups made by whoever runs the server are outside Puffin.
+- Copies of the database taken before an upgrade or a move to an own organisation can still hold the data until they
+  are removed: after 30 days, apart from the 2 newest copies from before an upgrade, which are always kept. Backups made by whoever runs the server are outside Puffin.
 
 Signed in with a passkey and forgot your password? An administrator can reset it, or delete the data for you.

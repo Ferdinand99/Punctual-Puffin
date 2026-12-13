@@ -30,9 +30,10 @@
 //! it is the original's. The split writes one row of its own in each
 //! organisation. The run log of imports (`imports`) stays in A.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::path::{Path as FsPath, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use askama::Template;
 use axum::body::Bytes;
@@ -1336,7 +1337,66 @@ const MAX_SHOWN: usize = 100;
 /// The name of the folder under the data directory that holds the copies,
 /// and the label the copy of a split carries in its file name.
 const BACKUP_DIR: &str = "backups";
-const BACKUP_LABEL: &str = "split";
+/// The nightly clean-up tells a split's copy from an upgrade's by it.
+pub const BACKUP_LABEL: &str = "split";
+
+/// Held around the whole copy and move, so two requests for the same split
+/// (a double click, two tabs) cannot both make a copy and move. Holds the
+/// copies a refused split left behind, which the next run replaces.
+static RUN: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// A person moved by this process: the backup folder (which stands for the
+/// installation), the person and the organisation they left. A late request
+/// of a double click finds the person gone from the organisation; this tells
+/// it from a person who never was there.
+type Moved = (PathBuf, i64, i64);
+static MOVED: Mutex<VecDeque<Moved>> = Mutex::new(VecDeque::new());
+const MOVED_REMEMBERED: usize = 32;
+
+/// Locks `m`, whatever happened to a thread that held it.
+fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn remember_moved(dir: &FsPath, user_id: i64, org_id: i64) {
+    let mut moved = locked(&MOVED);
+    moved.push_back((dir.to_path_buf(), user_id, org_id));
+    while moved.len() > MOVED_REMEMBERED {
+        moved.pop_front();
+    }
+}
+
+fn forget_moved(dir: &FsPath, user_id: i64, org_id: i64) {
+    locked(&MOVED).retain(|(d, u, o)| !(d == dir && *u == user_id && *o == org_id));
+}
+
+fn was_moved(dir: &FsPath, user_id: i64, org_id: i64) -> bool {
+    locked(&MOVED)
+        .iter()
+        .any(|(d, u, o)| d == dir && *u == user_id && *o == org_id)
+}
+
+/// Deletes a copy no move came of, with the kit's marker next to it.
+fn remove_copy(copy: &FsPath) {
+    let _ = std::fs::remove_file(copy);
+    let mut marker = copy.as_os_str().to_owned();
+    marker.push(".plaintext-secrets");
+    let _ = std::fs::remove_file(marker);
+}
+
+/// A short fingerprint of what the page shows (the plan and whether an entry
+/// is running). The form carries it back, and the server only compares: a
+/// plan that changed since the page was drawn is shown again before it is
+/// applied. It decides nothing else, so it needs no secret.
+fn digest_of(l: &Loaded) -> String {
+    use sha2::{Digest, Sha256};
+    let text = format!("{:?}|{}|{}", l.plan, l.open_timer, l.open_zone);
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .take(16)
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
 
 /// The routes of the split page.
 pub fn router() -> Router<Core> {
@@ -1449,6 +1509,10 @@ struct Typed {
     backup_error: String,
     /// What the check after the move found (the move was undone).
     integrity: Vec<String>,
+    /// The plan changed since the page was drawn.
+    notice: String,
+    /// A copy was written and then the move was refused: where it is.
+    copy_note: String,
 }
 
 #[derive(Template)]
@@ -1472,6 +1536,9 @@ struct SplitPage {
     backup_error: String,
     integrity: Vec<String>,
     more: String,
+    digest: String,
+    notice: String,
+    copy_note: String,
 }
 
 /// "a, b, c", or the word for none.
@@ -1589,6 +1656,7 @@ async fn render(
         String::new()
     };
     let no_change = alone(&l);
+    let digest = digest_of(&l);
     let page = SplitPage {
         ctx,
         lead: i18n::tf("org.split_lead", &[("name", &l.who.name)]),
@@ -1606,6 +1674,9 @@ async fn render(
         backup_error: typed.backup_error,
         integrity: typed.integrity,
         more,
+        digest,
+        notice: typed.notice,
+        copy_note: typed.copy_note,
         name: l.who.name,
     };
     Ok((status, (jar, HtmlTemplate(page))).into_response())
@@ -1641,7 +1712,11 @@ async fn page(
 enum Failed {
     /// The copy of the database could not be made; nothing was moved.
     Backup(String),
+    /// Refused before the copy.
     Split(SplitError),
+    /// Refused after the copy was written: nothing was moved, and the copy
+    /// is still there.
+    Refused(SplitError, PathBuf),
 }
 
 impl From<SplitError> for Failed {
@@ -1656,30 +1731,81 @@ impl From<rusqlite::Error> for Failed {
     }
 }
 
-/// Makes the copy of the database in `dir`, then moves the person: the copy
-/// is done before the first row moves. A split that would be refused anyway
-/// (no such person, blockers) is refused before the copy is made, so a
-/// refusal leaves no file.
-fn split_after_backup(
-    conn: &Connection,
+/// What one split is asked to do.
+#[derive(Clone, Copy)]
+struct Run<'a> {
     now: Timestamp,
     actor: Actor,
+    /// The organisation the request works in, which the person must be in.
+    org_id: i64,
     user_id: i64,
-    name: &str,
-    dir: &FsPath,
-) -> Result<(SplitReport, PathBuf), Failed> {
-    match plan(conn, user_id)? {
-        None => return Err(SplitError::NotFound.into()),
-        Some(p) => {
-            if let Some(blocker) = p.blockers.first() {
-                return Err(SplitError::Blocked(*blocker).into());
-            }
-        }
+    name: &'a str,
+    /// The folder of the copies.
+    dir: &'a FsPath,
+    /// What the page showed, see [`digest_of`].
+    digest: &'a str,
+}
+
+/// What came of a run that was not refused.
+enum Outcome {
+    Moved(Box<SplitReport>, PathBuf),
+    /// The person is not in the organisation any more: another request for
+    /// the same split got there first. Nothing was done.
+    AlreadyMoved,
+    /// The plan is not the one the page showed. Nothing was done.
+    Changed,
+}
+
+/// Makes the copy of the database in `dir`, then moves the person: the copy
+/// is done before the first row moves.
+///
+/// One run at a time, so a second request for the same split (a double
+/// click, two tabs) waits, finds the person already gone and does nothing:
+/// no second copy and no false "not moved". Once it has the turn, the person
+/// and the plan are read again. A split that would be refused anyway (no
+/// such person, blockers, a plan other than the one the page showed) is
+/// refused before the copy is made, so a refusal leaves no file. A copy that
+/// a refused move left behind is replaced by the next run's.
+fn split_after_backup(conn: &Connection, run: &Run<'_>) -> Result<Outcome, Failed> {
+    let Run {
+        now,
+        actor,
+        org_id,
+        user_id,
+        name,
+        dir,
+        digest,
+    } = *run;
+    let mut unused = locked(&RUN);
+    let Some(fresh) = load(conn, org_id, user_id)? else {
+        return Ok(Outcome::AlreadyMoved);
+    };
+    if let Some(blocker) = fresh.plan.blockers.first() {
+        return Err(SplitError::Blocked(*blocker).into());
     }
+    if digest_of(&fresh) != digest {
+        return Ok(Outcome::Changed);
+    }
+    unused.retain(|copy| {
+        let here = copy.parent() == Some(dir);
+        if here {
+            remove_copy(copy);
+        }
+        !here
+    });
     let copy = vole_kit::db::migrate::backup_before_migration(conn, dir, BACKUP_LABEL)
         .map_err(|e| Failed::Backup(e.to_string()))?;
-    let report = apply(conn, now, actor, user_id, name)?;
-    Ok((report, copy))
+    // Remembered before the move, so a request that finds the person gone
+    // finds this too.
+    remember_moved(dir, user_id, org_id);
+    match apply(conn, now, actor, user_id, name) {
+        Ok(report) => Ok(Outcome::Moved(Box::new(report), copy)),
+        Err(e) => {
+            forget_moved(dir, user_id, org_id);
+            unused.push(copy.clone());
+            Err(Failed::Refused(e, copy))
+        }
+    }
 }
 
 fn form_value(body: &[u8], key: &str) -> String {
@@ -1688,6 +1814,13 @@ fn form_value(body: &[u8], key: &str) -> String {
         .map(|(_, v)| v.into_owned())
         .last()
         .unwrap_or_default()
+}
+
+/// Back to the organisation page: someone (or an earlier click) already did
+/// the split.
+fn already_moved(jar: SignedCookieJar) -> Response {
+    let jar = flash(jar, "info", i18n::t("org.split_already"));
+    (jar, Redirect::to("/settings/org")).into_response()
 }
 
 /// The split: the name, then the password of whoever asks (throttled like
@@ -1703,8 +1836,15 @@ async fn submit(
     Path(id): Path<i64>,
     body: Bytes,
 ) -> ApiResult<Response> {
-    let l = loaded(&core, &user, &scope, id).await?;
+    let dir = puffin.data_dir.join(BACKUP_DIR);
+    let l = match loaded(&core, &user, &scope, id).await {
+        Err(ApiError::NotFound) if was_moved(&dir, id, scope.id()) => {
+            return Ok(already_moved(jar));
+        }
+        other => other?,
+    };
     let typed_name = form_value(&body, "name");
+    let digest = form_value(&body, "digest");
     let mut typed = Typed {
         name: typed_name.clone(),
         ..Typed::default()
@@ -1722,6 +1862,12 @@ async fn submit(
     if !l.plan.blockers.is_empty() {
         return refuse(l, typed).await;
     }
+    // The plan is not the one the form was drawn from: show the new one
+    // first, before the password counts as an attempt.
+    if digest_of(&l) != digest {
+        typed.notice = i18n::t("org.split_changed").to_string();
+        return refuse(l, typed).await;
+    }
     let Some(name) = clean_name(&typed_name).map(str::to_string) else {
         typed.name_error = i18n::t("org.err_name").to_string();
         return refuse(l, typed).await;
@@ -1734,13 +1880,25 @@ async fn submit(
 
     let now = puffin.clock.now();
     let actor = Actor::User(user.id);
-    let dir = puffin.data_dir.join(BACKUP_DIR);
+    let org_id = scope.id();
     let new_name = name.clone();
+    let run_dir = dir.clone();
     let result = core
-        .with_conn(move |c| Ok(split_after_backup(c, now, actor, id, &new_name, &dir)))
+        .with_conn(move |c| {
+            let run = Run {
+                now,
+                actor,
+                org_id,
+                user_id: id,
+                name: &new_name,
+                dir: &run_dir,
+                digest: &digest,
+            };
+            Ok(split_after_backup(c, &run))
+        })
         .await?;
     match result {
-        Ok((report, copy)) => {
+        Ok(Outcome::Moved(report, copy)) => {
             // A solidtime upload waiting for its import: the person's own,
             // or one that would import their time again.
             puffin.imports.forget_user(id);
@@ -1762,6 +1920,12 @@ async fn submit(
             let jar = flash(jar, "success", message);
             Ok((jar, Redirect::to("/settings/org")).into_response())
         }
+        Ok(Outcome::AlreadyMoved) => Ok(already_moved(jar)),
+        Ok(Outcome::Changed) => {
+            let fresh = loaded(&core, &user, &scope, id).await?;
+            typed.notice = i18n::t("org.split_changed").to_string();
+            refuse(fresh, typed).await
+        }
         Err(Failed::Backup(err)) => {
             tracing::error!(%err, "the copy of the database before a split could not be made");
             typed.backup_error = i18n::t("org.split_err_backup").to_string();
@@ -1775,22 +1939,42 @@ async fn submit(
             )
             .await
         }
-        Err(Failed::Split(SplitError::Integrity(lines))) => {
+        Err(Failed::Refused(SplitError::Integrity(lines), copy)) => {
             tracing::error!(
                 lines = lines.len(),
                 "a split was undone: the data was not in order"
             );
             typed.integrity = lines;
+            typed.copy_note = copy_note(&copy);
             refuse(l, typed).await
         }
         // The state changed between the page and the move (a timer was
-        // started, the person was moved by someone else): show it as it is.
-        Err(Failed::Split(SplitError::Blocked(_) | SplitError::NotFound | SplitError::Name)) => {
+        // started): show it as it is, and where the copy is.
+        Err(Failed::Refused(
+            SplitError::Blocked(_) | SplitError::NotFound | SplitError::Name,
+            copy,
+        )) => {
+            let fresh = loaded(&core, &user, &scope, id).await?;
+            typed.copy_note = copy_note(&copy);
+            refuse(fresh, typed).await
+        }
+        Err(Failed::Refused(SplitError::Db(e), _)) => Err(ApiError::internal(e)),
+        // The state changed before the copy (a timer was started, the
+        // person was moved by someone else): show it as it is.
+        Err(Failed::Split(SplitError::Db(e))) => Err(ApiError::internal(e)),
+        Err(Failed::Split(_)) => {
             let fresh = loaded(&core, &user, &scope, id).await?;
             refuse(fresh, typed).await
         }
-        Err(Failed::Split(SplitError::Db(e))) => Err(ApiError::internal(e)),
     }
+}
+
+/// Says that a copy was written although nothing moved.
+fn copy_note(copy: &FsPath) -> String {
+    i18n::tf(
+        "org.split_copy_kept",
+        &[("path", &copy.display().to_string())],
+    )
 }
 
 #[cfg(test)]

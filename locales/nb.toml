@@ -601,6 +601,9 @@ split_err_backup = "Sikkerhetskopien kunne ikke skrives, så ingenting ble flytt
 split_integrity_title = "Flyttingen ble angret"
 split_integrity_sub = "Dataene ville ikke vært i orden etterpå, så ingenting ble endret. Dette ble funnet (rader med id, aldri innholdet):"
 split_more = "Og {n} til av samme slag."
+split_already = "Denne personen er allerede flyttet til en egen organisasjon. Ingenting ble endret nå."
+split_changed = "Planen endret seg etter at siden ble tegnet, så ingenting ble gjort. Les planen under og bekreft på nytt."
+split_copy_kept = "En kopi av databasen ble skrevet til {path} før flyttingen ble stoppet. Ingenting ble flyttet. Kopien byttes ut hvis du prøver igjen, og kan slettes hvis du ikke trenger den."
 
 [shell]
 manage = "Administrer"

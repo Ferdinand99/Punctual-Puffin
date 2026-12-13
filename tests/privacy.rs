@@ -947,6 +947,38 @@ async fn nightly_clean_up_drops_old_copies_but_keeps_the_two_newest() {
     assert!(dir.join(&names[0]).exists());
 }
 
+#[tokio::test]
+async fn a_split_copy_is_not_one_of_the_copies_that_are_always_kept() {
+    let app = app().await;
+    let dir = app.dir.join("backups");
+    std::fs::create_dir_all(&dir).unwrap();
+    let stamp = |days: i64| (now() - SignedDuration::from_hours(days * 24)).as_second();
+    let upgrades = [
+        // The two newest upgrade copies stay even when old.
+        format!("puffin-before-0007_orgs-{}.db", stamp(40)),
+        format!("puffin-before-0006_x-{}.db", stamp(45)),
+        // The third goes.
+        format!("puffin-before-0005_privacy-{}.db", stamp(50)),
+    ];
+    let young_split = format!("puffin-before-split-{}.db", stamp(10));
+    let old_split = format!("puffin-before-split-{}-2.db", stamp(35));
+    for name in upgrades.iter().chain([&young_split, &old_split]) {
+        std::fs::write(dir.join(name), b"copy").unwrap();
+    }
+    std::fs::write(dir.join(format!("{old_split}.plaintext-secrets")), b"note").unwrap();
+
+    // The young split copy is newer than every upgrade copy, but takes none of
+    // their places; the old one follows the 30 days.
+    assert_eq!(privacy::prune_backups(&dir, "puffin-before-", now()), 2);
+    for name in [&upgrades[0], &upgrades[1], &young_split] {
+        assert!(dir.join(name).exists(), "{name}");
+    }
+    for name in [&upgrades[2], &old_split] {
+        assert!(!dir.join(name).exists(), "{name}");
+    }
+    assert!(!dir.join(format!("{old_split}.plaintext-secrets")).exists());
+}
+
 // ---------------------------------------------------------------------------
 // The schema
 // ---------------------------------------------------------------------------

@@ -27,7 +27,7 @@
 //! [`prune`] removes what has passed its keeping time (it keeps the zone
 //! events the reconciler reads, [`machine::LOOKBACK`], with a wide margin,
 //! see the checks below), and [`prune_backups`] removes old copies of the
-//! database that the kit takes before an upgrade.
+//! database that the kit takes before an upgrade and that a split takes.
 
 use std::path::Path as FsPath;
 use std::time::Instant;
@@ -69,11 +69,12 @@ pub const ZONE_EVENTS_KEPT: SignedDuration = SignedDuration::from_hours(90 * 24)
 pub const ZONE_NOTES_KEPT: SignedDuration = SignedDuration::from_hours(90 * 24);
 /// How long the export log is kept: two years (730 days).
 pub const EXPORTS_KEPT: SignedDuration = SignedDuration::from_hours(730 * 24);
-/// How long a copy of the database taken before an upgrade is kept: 30 days,
-/// apart from the [`BACKUPS_ALWAYS_KEPT`] newest.
+/// How long a copy of the database taken before an upgrade or a split is
+/// kept: 30 days, apart from the [`BACKUPS_ALWAYS_KEPT`] newest upgrade copies.
 pub const BACKUPS_KEPT: SignedDuration = SignedDuration::from_hours(30 * 24);
 /// The newest copies taken before an upgrade are kept whatever their age:
-/// the way back from the last two upgrades.
+/// the way back from the last two upgrades. Copies of a split are not among
+/// them.
 pub const BACKUPS_ALWAYS_KEPT: usize = 2;
 
 // The reconciler derives stays from the events of the last `LOOKBACK` and
@@ -222,9 +223,10 @@ fn backup_stamp(name: &str, prefix: &str) -> Option<i64> {
     stamp.parse().ok()
 }
 
-/// Deletes the copies of the database the kit took before an upgrade (in
-/// `dir`, named with `prefix`) that are older than [`BACKUPS_KEPT`] at
-/// `now`, keeping the [`BACKUPS_ALWAYS_KEPT`] newest whatever their age.
+/// Deletes the copies of the database the kit took before an upgrade or a
+/// split (in `dir`, named with `prefix`) that are older than [`BACKUPS_KEPT`]
+/// at `now`, keeping the [`BACKUPS_ALWAYS_KEPT`] newest upgrade copies
+/// whatever their age (a split's copy does not count among them).
 /// Only regular files with the kit's name pattern are touched (and the
 /// kit's marker file next to a deleted copy). Returns how many copies went.
 pub fn prune_backups(dir: &FsPath, prefix: &str, now: Timestamp) -> usize {
@@ -246,7 +248,16 @@ pub fn prune_backups(dir: &FsPath, prefix: &str, now: Timestamp) -> usize {
         .unwrap_or(Timestamp::MIN)
         .as_second();
     let mut deleted = 0;
-    for (stamp, name) in copies.into_iter().skip(BACKUPS_ALWAYS_KEPT) {
+    let split_label = format!("{prefix}{}-", crate::org_split::BACKUP_LABEL);
+    let mut kept = 0;
+    for (stamp, name) in copies {
+        // The newest copies of upgrades stay whatever their age. A copy a
+        // split took holds the whole database and is not the way back from
+        // an upgrade: it takes none of those places and goes after 30 days.
+        if !name.starts_with(&split_label) && kept < BACKUPS_ALWAYS_KEPT {
+            kept += 1;
+            continue;
+        }
         if stamp >= oldest_kept {
             continue;
         }
