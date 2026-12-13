@@ -734,10 +734,11 @@ async fn a_user_who_does_not_exist_is_a_member_of_nothing() {
 #[tokio::test]
 async fn a_person_whose_organisation_is_gone_works_in_the_first_one() {
     let app = app().await;
-    let (_fx, _alice, _bob, mut carol) = fixture(&app).await;
+    let (fx, _alice, _bob, mut carol) = fixture(&app).await;
     let c = uid(&app, "carol").await;
     let org3 = add_org(&app, "Tredje").await;
-    put_in_org(&app, c, org3, false).await;
+    // She administered the organisation that is gone.
+    put_in_org(&app, c, org3, true).await;
     app.exec(format!(
         "PRAGMA foreign_keys = OFF;
          DELETE FROM organisations WHERE id = {org3};
@@ -748,4 +749,8 @@ async fn a_person_whose_organisation_is_gone_works_in_the_first_one() {
     assert_eq!(res.status, StatusCode::OK, "{}", res.body);
     let json = carol.get("/org/current").await.json();
     assert_eq!(json["foreign"], false);
+    // The flag of the gone organisation makes her no administrator of the
+    // first one: its people stay out of reach.
+    let res = carol.get(&format!("/entries?user={}", fx.alice)).await;
+    assert_eq!(res.status, StatusCode::NOT_FOUND, "{}", res.body);
 }

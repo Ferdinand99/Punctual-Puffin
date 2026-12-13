@@ -81,15 +81,21 @@ pub fn resolve(
     // The person's own organisation. Should its row be gone (the schema
     // keeps it from happening), they work in the first one rather than get
     // "not found" on every page.
-    let (home_org_id, home) = match org::get(conn, member.org_id)? {
-        Some(org) => (member.org_id, org),
+    // The organisation flag belongs to the organisation that is gone, so in
+    // that case only the instance administrator role counts.
+    let (home_org_id, home, flag) = match org::get(conn, member.org_id)? {
+        Some(org) => (member.org_id, org, member.is_admin),
         None => {
             tracing::warn!(
                 user = viewer.id,
                 org = member.org_id,
                 "the person's organisation does not exist; using the first one"
             );
-            (org::DEFAULT_ORG_ID, org::org(conn, org::DEFAULT_ORG_ID)?)
+            (
+                org::DEFAULT_ORG_ID,
+                org::org(conn, org::DEFAULT_ORG_ID)?,
+                viewer.is_admin(),
+            )
         }
     };
     if viewer.is_admin()
@@ -110,7 +116,7 @@ pub fn resolve(
         org: home,
         home_org_id,
         foreign: false,
-        org_admin: member.is_admin,
+        org_admin: flag,
     })
 }
 
