@@ -1,0 +1,996 @@
+//! Moves one person into an organisation of their own ("Move to own
+//! organisation"): the model behind the split page. [`plan`] says what would
+//! happen without writing anything; [`apply`] does it in one write and
+//! checks the result before it keeps it; [`mismatches`] lists every
+//! reference between two organisations.
+//!
+//! The person is U and the organisation they are in is A. What is U's is
+//! moved, what U and others share is copied, and what U does not use stays:
+//!
+//! - A project is used by U when U has entries or zones on it, when it is
+//!   U's workout project, when U has pinned it, or when an entry of U has a
+//!   task of it. A tag is used by U when it is on an entry or a zone of U.
+//!   "Used by others" is the same for any other person.
+//! - Used by U only: the row moves (same id, `org_id` changes). Used by U
+//!   and others: the row is copied into the new organisation (the same
+//!   fields, a new id) and U's rows point at the copy. Not used by U: stays.
+//! - Clients follow the projects. The new organisation needs the clients of
+//!   the projects that moved or were copied; A needs the clients of the
+//!   projects that stay (the original of a copy included). Needed only in
+//!   the new one: moves. Needed in both: copied. Otherwise: stays.
+//! - The tasks of a copied project are copied with it. The tasks of a
+//!   moved project go along because they belong to the project.
+//! - No time changes. Start and end, description, status, review reason,
+//!   lock, source, the external ids and the breaks are not written, and
+//!   `apply` checks that.
+//!
+//! The history (`audit_log`) of U's rows and of the projects, clients and
+//! tags that moved follows to the new organisation (its `org_id`; nothing
+//! else of it changes). The history of what was copied stays where it was:
+//! it is the original's. The split writes one row of its own in each
+//! organisation. The run log of imports (`imports`) stays in A.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use jiff::Timestamp;
+use rusqlite::types::Value;
+use rusqlite::{Connection, params, params_from_iter};
+use serde_json::json;
+
+use crate::audit::{Actor, Subject, record_at};
+use crate::db::write;
+use crate::org::{self, DEFAULT_ORG_ID};
+
+/// The longest name of an organisation, in characters (as the organisation
+/// page has it).
+pub const MAX_NAME_CHARS: usize = crate::admin::MAX_NAME_CHARS;
+
+/// What the split does with every table of Puffin's (the kit's tables hold
+/// nothing that belongs to an organisation). A test compares this list with
+/// the schema, so a new table has to be decided on here.
+pub const TABLES: &[(&str, &str)] = &[
+    (
+        "organisations",
+        "a new row (the settings of A); A's row is untouched",
+    ),
+    (
+        "members",
+        "U's row: org_id = the new organisation, org_admin = 1, workout_project_id repointed",
+    ),
+    ("member_targets", "per person (user_id only): untouched"),
+    ("member_vacation", "per person (user_id only): untouched"),
+    (
+        "pinned_projects",
+        "U's pins repointed to the copy of a copied project",
+    ),
+    (
+        "clients",
+        "moved, copied or left, by what the projects need",
+    ),
+    ("projects", "moved, copied or left, by who used them"),
+    (
+        "tasks",
+        "go with their project; the tasks of a copied project are copied",
+    ),
+    ("tags", "moved, copied or left, by who used them"),
+    (
+        "time_entries",
+        "U's entries: org_id = the new organisation, project, task and tags repointed; no time changes",
+    ),
+    (
+        "entry_tags",
+        "U's entries' tags repointed to the copy of a copied tag",
+    ),
+    ("breaks", "untouched (they belong to the entry)"),
+    ("absences", "U's absences: org_id = the new organisation"),
+    (
+        "zones",
+        "U's zones: org_id = the new organisation, project repointed",
+    ),
+    (
+        "zone_tags",
+        "U's zones' tags repointed to the copy of a copied tag",
+    ),
+    (
+        "zone_events",
+        "per person and zone (the zone keeps its id): untouched",
+    ),
+    ("zone_refusals", "per person and zone: untouched"),
+    ("zone_tombstones", "per person and zone: untouched"),
+    (
+        "hook_keys",
+        "per person (user_id only): untouched; the keys keep working",
+    ),
+    (
+        "workouts",
+        "per person; they point at U's entries, which keep their ids: untouched",
+    ),
+    ("exports", "the rows about U: org_id = the new organisation"),
+    (
+        "audit_log",
+        "the rows about U's rows and about the moved projects, clients and tags: org_id; two new rows (split_in, split_out); other history untouched",
+    ),
+    ("imports", "the run log stays in A"),
+    (
+        "import_map",
+        "U's member links and the links of moved rows move; links of copied rows are copied with the copy's id",
+    ),
+    (
+        "import_tombstones",
+        "all of A's are copied to the new organisation (a deleted import stays deleted)",
+    ),
+];
+
+/// A row with its name, as the page lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Named {
+    pub id: i64,
+    pub name: String,
+}
+
+/// Why a person cannot be moved now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Blocker {
+    /// The person has an entry that is still running (a timer, or a stay in
+    /// a zone).
+    OpenEntry,
+    /// The person is the only active member of their organisation.
+    AloneInOrg,
+}
+
+/// What a split would do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SplitPlan {
+    pub user_id: i64,
+    pub from_org: i64,
+    pub entries: i64,
+    pub absences: i64,
+    pub zones: i64,
+    pub exports: i64,
+    pub projects_moved: Vec<Named>,
+    pub projects_copied: Vec<Named>,
+    pub projects_left: i64,
+    pub clients_moved: Vec<Named>,
+    pub clients_copied: Vec<Named>,
+    pub clients_left: i64,
+    pub tags_moved: Vec<Named>,
+    pub tags_copied: Vec<Named>,
+    pub tags_left: i64,
+    pub blockers: Vec<Blocker>,
+}
+
+/// What a split did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SplitReport {
+    pub new_org_id: i64,
+    pub plan: SplitPlan,
+}
+
+/// Why a split did not happen. Nothing was changed in any of them.
+#[derive(Debug)]
+pub enum SplitError {
+    /// There is no such person.
+    NotFound,
+    /// The name is empty or too long.
+    Name,
+    Blocked(Blocker),
+    /// The result had a reference between two organisations, or a time
+    /// changed (or the database was not in order before): the list says
+    /// what.
+    Integrity(Vec<String>),
+    Db(rusqlite::Error),
+}
+
+impl From<rusqlite::Error> for SplitError {
+    fn from(e: rusqlite::Error) -> Self {
+        SplitError::Db(e)
+    }
+}
+
+impl fmt::Display for SplitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SplitError::NotFound => f.write_str("there is no such person"),
+            SplitError::Name => write!(f, "the name must be 1 to {MAX_NAME_CHARS} characters"),
+            SplitError::Blocked(Blocker::OpenEntry) => {
+                f.write_str("the person has a running entry")
+            }
+            SplitError::Blocked(Blocker::AloneInOrg) => {
+                f.write_str("the person is alone in the organisation")
+            }
+            SplitError::Integrity(list) => {
+                write!(
+                    f,
+                    "the split was undone, the data is not in order: {}",
+                    list.join("; ")
+                )
+            }
+            SplitError::Db(e) => write!(f, "database error: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for SplitError {}
+
+// ---------------------------------------------------------------------------
+// The plan
+// ---------------------------------------------------------------------------
+
+/// The organisation `user_id` is in: the member row's, or the first one for
+/// a user who has not made a row yet. `None` when there is no such user.
+/// Reads only.
+fn home_org(conn: &Connection, user_id: i64) -> rusqlite::Result<Option<i64>> {
+    if let Some(m) = org::member(conn, user_id)? {
+        return Ok(Some(m.org_id));
+    }
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM users WHERE id = ?1)",
+        params![user_id],
+        |r| r.get(0),
+    )?;
+    Ok(exists.then_some(DEFAULT_ORG_ID))
+}
+
+/// The ids a query returns (its first column).
+fn id_set(conn: &Connection, sql: &str, args: &[i64]) -> rusqlite::Result<BTreeSet<i64>> {
+    conn.prepare(sql)?
+        .query_map(params_from_iter(args), |r| r.get(0))?
+        .collect()
+}
+
+/// The projects used by the people for whom `user_id <op> ?1` holds (`=`:
+/// U, `<>`: everybody else).
+fn used_projects(conn: &Connection, op: &str, user: i64) -> rusqlite::Result<BTreeSet<i64>> {
+    id_set(
+        conn,
+        &format!(
+            "SELECT project_id FROM time_entries WHERE user_id {op} ?1 AND project_id IS NOT NULL
+             UNION
+             SELECT t.project_id FROM time_entries e JOIN tasks t ON t.id = e.task_id
+              WHERE e.user_id {op} ?1
+             UNION
+             SELECT project_id FROM zones WHERE user_id {op} ?1 AND project_id IS NOT NULL
+             UNION
+             SELECT workout_project_id FROM members
+              WHERE user_id {op} ?1 AND workout_project_id IS NOT NULL
+             UNION
+             SELECT project_id FROM pinned_projects WHERE user_id {op} ?1"
+        ),
+        &[user],
+    )
+}
+
+/// The tags used by the people for whom `user_id <op> ?1` holds.
+fn used_tags(conn: &Connection, op: &str, user: i64) -> rusqlite::Result<BTreeSet<i64>> {
+    id_set(
+        conn,
+        &format!(
+            "SELECT et.tag_id FROM entry_tags et JOIN time_entries e ON e.id = et.entry_id
+              WHERE e.user_id {op} ?1
+             UNION
+             SELECT zt.tag_id FROM zone_tags zt JOIN zones z ON z.id = zt.zone_id
+              WHERE z.user_id {op} ?1"
+        ),
+        &[user],
+    )
+}
+
+/// The rows of `table` (`projects`, `clients` or `tags`) of the
+/// organisation, by name.
+fn rows_of(conn: &Connection, table: &str, org_id: i64) -> rusqlite::Result<Vec<Named>> {
+    conn.prepare(&format!(
+        "SELECT id, name FROM {table} WHERE org_id = ?1 ORDER BY name, id"
+    ))?
+    .query_map(params![org_id], |r| {
+        Ok(Named {
+            id: r.get(0)?,
+            name: r.get(1)?,
+        })
+    })?
+    .collect()
+}
+
+/// Rows split by use: (moved, copied, left).
+fn by_use(
+    rows: Vec<Named>,
+    mine: &BTreeSet<i64>,
+    others: &BTreeSet<i64>,
+) -> (Vec<Named>, Vec<Named>, i64) {
+    let (mut moved, mut copied, mut left) = (Vec::new(), Vec::new(), 0);
+    for row in rows {
+        match (mine.contains(&row.id), others.contains(&row.id)) {
+            (true, false) => moved.push(row),
+            (true, true) => copied.push(row),
+            (false, _) => left += 1,
+        }
+    }
+    (moved, copied, left)
+}
+
+fn count(conn: &Connection, sql: &str, args: &[i64]) -> rusqlite::Result<i64> {
+    conn.query_row(sql, params_from_iter(args), |r| r.get(0))
+}
+
+/// What a split of `user_id` would do, from the database as it is now; the
+/// one calculation that both [`plan`] and [`apply`] use.
+fn compute(conn: &Connection, user_id: i64) -> rusqlite::Result<Option<SplitPlan>> {
+    let Some(from_org) = home_org(conn, user_id)? else {
+        return Ok(None);
+    };
+
+    let (projects_moved, projects_copied, projects_left) = by_use(
+        rows_of(conn, "projects", from_org)?,
+        &used_projects(conn, "=", user_id)?,
+        &used_projects(conn, "<>", user_id)?,
+    );
+    let (tags_moved, tags_copied, tags_left) = by_use(
+        rows_of(conn, "tags", from_org)?,
+        &used_tags(conn, "=", user_id)?,
+        &used_tags(conn, "<>", user_id)?,
+    );
+
+    // The clients: needed in the new organisation by the projects that go
+    // there, and in this one by the projects that stay (a copied project's
+    // original stays).
+    let client_of: BTreeMap<i64, Option<i64>> = conn
+        .prepare("SELECT id, client_id FROM projects WHERE org_id = ?1")?
+        .query_map(params![from_org], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let going: BTreeSet<i64> = projects_moved.iter().map(|p| p.id).collect();
+    let (mut needed_there, mut needed_here) = (BTreeSet::new(), BTreeSet::new());
+    for (project, client) in &client_of {
+        let Some(client) = client else { continue };
+        let copied = projects_copied.iter().any(|p| p.id == *project);
+        if going.contains(project) || copied {
+            needed_there.insert(*client);
+        }
+        if !going.contains(project) {
+            needed_here.insert(*client);
+        }
+    }
+    let (mut clients_moved, mut clients_copied, mut clients_left) = (Vec::new(), Vec::new(), 0);
+    for client in rows_of(conn, "clients", from_org)? {
+        match (
+            needed_there.contains(&client.id),
+            needed_here.contains(&client.id),
+        ) {
+            (true, false) => clients_moved.push(client),
+            (true, true) => clients_copied.push(client),
+            (false, _) => clients_left += 1,
+        }
+    }
+
+    let mut blockers = Vec::new();
+    if count(
+        conn,
+        "SELECT COUNT(*) FROM time_entries WHERE user_id = ?1 AND end_at IS NULL",
+        &[user_id],
+    )? > 0
+    {
+        blockers.push(Blocker::OpenEntry);
+    }
+    // The company: active members of the organisation; in the first one
+    // also the active people who have not made a member row yet.
+    let company = count(
+        conn,
+        "SELECT COUNT(*) FROM members m JOIN users u ON u.id = m.user_id
+          WHERE m.org_id = ?1 AND m.user_id <> ?2 AND u.active = 1",
+        &[from_org, user_id],
+    )? + if from_org == DEFAULT_ORG_ID {
+        count(
+            conn,
+            "SELECT COUNT(*) FROM users u
+              WHERE u.active = 1 AND u.id <> ?1
+                AND NOT EXISTS (SELECT 1 FROM members m WHERE m.user_id = u.id)",
+            &[user_id],
+        )?
+    } else {
+        0
+    };
+    if company == 0 {
+        blockers.push(Blocker::AloneInOrg);
+    }
+
+    Ok(Some(SplitPlan {
+        user_id,
+        from_org,
+        entries: count(
+            conn,
+            "SELECT COUNT(*) FROM time_entries WHERE user_id = ?1",
+            &[user_id],
+        )?,
+        absences: count(
+            conn,
+            "SELECT COUNT(*) FROM absences WHERE user_id = ?1",
+            &[user_id],
+        )?,
+        zones: count(
+            conn,
+            "SELECT COUNT(*) FROM zones WHERE user_id = ?1",
+            &[user_id],
+        )?,
+        exports: count(
+            conn,
+            "SELECT COUNT(*) FROM exports WHERE subject_user_id = ?1",
+            &[user_id],
+        )?,
+        projects_moved,
+        projects_copied,
+        projects_left,
+        clients_moved,
+        clients_copied,
+        clients_left,
+        tags_moved,
+        tags_copied,
+        tags_left,
+        blockers,
+    }))
+}
+
+/// What moving `user_id` to an organisation of their own would do: what
+/// moves, what is copied, what stays, and what stands in the way. Writes
+/// nothing. `None` when there is no such person.
+pub fn plan(conn: &Connection, user_id: i64) -> rusqlite::Result<Option<SplitPlan>> {
+    compute(conn, user_id)
+}
+
+// ---------------------------------------------------------------------------
+// The split
+// ---------------------------------------------------------------------------
+
+/// Copies row `id` of `table` into a new row (a new id) with the same
+/// values, but `set` columns given other values. Takes the columns from the
+/// schema, so a column added later is copied too. Returns the new id.
+fn copy_row(
+    conn: &Connection,
+    table: &str,
+    id: i64,
+    set: &[(&str, Option<i64>)],
+) -> rusqlite::Result<i64> {
+    let columns: Vec<String> = conn
+        .prepare(&format!("PRAGMA table_info(\"{table}\")"))?
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<rusqlite::Result<_>>()?;
+    if let Some((missing, _)) = set.iter().find(|(c, _)| !columns.iter().any(|k| k == c)) {
+        return Err(rusqlite::Error::InvalidColumnName((*missing).to_string()));
+    }
+    let columns: Vec<&String> = columns.iter().filter(|c| *c != "id").collect();
+    let mut values = vec![Value::Integer(id)];
+    let select: Vec<String> = columns
+        .iter()
+        .map(|c| match set.iter().find(|(name, _)| name == c) {
+            Some((_, v)) => {
+                values.push(v.map_or(Value::Null, Value::Integer));
+                format!("?{}", values.len())
+            }
+            None => format!("\"{c}\""),
+        })
+        .collect();
+    let names: Vec<String> = columns.iter().map(|c| format!("\"{c}\"")).collect();
+    let rows = conn.execute(
+        &format!(
+            "INSERT INTO \"{table}\" ({}) SELECT {} FROM \"{table}\" WHERE id = ?1",
+            names.join(", "),
+            select.join(", ")
+        ),
+        params_from_iter(values),
+    )?;
+    if rows != 1 {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
+    Ok(conn.last_insert_rowid())
+}
+
+/// Moves row `id` of `table` from organisation `from` to `to`.
+fn move_row(conn: &Connection, table: &str, id: i64, from: i64, to: i64) -> Result<(), SplitError> {
+    let rows = conn.execute(
+        &format!("UPDATE \"{table}\" SET org_id = ?1 WHERE id = ?2 AND org_id = ?3"),
+        params![to, id, from],
+    )?;
+    if rows != 1 {
+        return Err(SplitError::Integrity(vec![format!(
+            "{table} {id} is not in organisation {from}"
+        )]));
+    }
+    Ok(())
+}
+
+/// Where each row went: the id of the row in the new organisation.
+type Map = BTreeMap<i64, i64>;
+
+/// Follows `map` for `id`: the row itself when it is not in the map.
+fn mapped(map: &Map, id: i64) -> i64 {
+    map.get(&id).copied().unwrap_or(id)
+}
+
+/// The sums that the hours must keep: how many entries and breaks, and the
+/// total of their start and end times.
+fn time_sums(conn: &Connection) -> rusqlite::Result<(i64, f64, f64, i64, f64, f64)> {
+    let entries: (i64, f64, f64) = conn.query_row(
+        "SELECT COUNT(*), TOTAL(strftime('%s', start_at)), TOTAL(IFNULL(strftime('%s', end_at), 0))
+           FROM time_entries",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let breaks: (i64, f64, f64) = conn.query_row(
+        "SELECT COUNT(*), TOTAL(IFNULL(strftime('%s', start_at), 0)) + TOTAL(IFNULL(minutes, 0)),
+                TOTAL(IFNULL(strftime('%s', end_at), 0))
+           FROM breaks",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    Ok((
+        entries.0, entries.1, entries.2, breaks.0, breaks.1, breaks.2,
+    ))
+}
+
+/// Moves person `user_id` to an organisation of their own called `name`
+/// (trimmed, 1 to [`MAX_NAME_CHARS`] characters), made like the one they
+/// leave, and makes them its administrator. See the module documentation
+/// for what moves, what is copied and what stays.
+///
+/// All of it is one write: the plan is made again inside it, the rows are
+/// moved and copied, the split is written to the audit log (`split_in` in the
+/// new organisation, `split_out` in the old one, both about the person), and
+/// then [`mismatches`] and the times are checked. If anything is wrong,
+/// nothing is kept.
+pub fn apply(
+    conn: &Connection,
+    now: Timestamp,
+    actor: Actor,
+    user_id: i64,
+    name: &str,
+) -> Result<SplitReport, SplitError> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > MAX_NAME_CHARS {
+        return Err(SplitError::Name);
+    }
+    write(conn, || -> Result<SplitReport, SplitError> {
+        if home_org(conn, user_id)?.is_none() {
+            return Err(SplitError::NotFound);
+        }
+        org::ensure_member(conn, user_id)?;
+        let plan = compute(conn, user_id)?.ok_or(SplitError::NotFound)?;
+        if let Some(blocker) = plan.blockers.first() {
+            return Err(SplitError::Blocked(*blocker));
+        }
+        let times_before = time_sums(conn)?;
+        let from = plan.from_org;
+        let new = org::create(conn, name, &org::org(conn, from)?)?;
+
+        // The clients, then the projects (which point at them), their tasks
+        // and the tags. The new rows' ids are always above every old id (the
+        // ids are AUTOINCREMENT), so a repoint never meets an id of the
+        // other kind.
+        let mut clients = Map::new();
+        for c in &plan.clients_moved {
+            move_row(conn, "clients", c.id, from, new)?;
+            clients.insert(c.id, c.id);
+        }
+        for c in &plan.clients_copied {
+            clients.insert(
+                c.id,
+                copy_row(conn, "clients", c.id, &[("org_id", Some(new))])?,
+            );
+        }
+        let mut projects = Map::new();
+        let mut tasks = Map::new();
+        for p in &plan.projects_moved {
+            let client: Option<i64> = conn.query_row(
+                "SELECT client_id FROM projects WHERE id = ?1",
+                params![p.id],
+                |r| r.get(0),
+            )?;
+            move_row(conn, "projects", p.id, from, new)?;
+            conn.execute(
+                "UPDATE projects SET client_id = ?2 WHERE id = ?1",
+                params![p.id, client.map(|c| mapped(&clients, c))],
+            )?;
+            projects.insert(p.id, p.id);
+        }
+        for p in &plan.projects_copied {
+            let client: Option<i64> = conn.query_row(
+                "SELECT client_id FROM projects WHERE id = ?1",
+                params![p.id],
+                |r| r.get(0),
+            )?;
+            let copy = copy_row(
+                conn,
+                "projects",
+                p.id,
+                &[
+                    ("org_id", Some(new)),
+                    ("client_id", client.map(|c| mapped(&clients, c))),
+                ],
+            )?;
+            projects.insert(p.id, copy);
+            let originals = id_set(conn, "SELECT id FROM tasks WHERE project_id = ?1", &[p.id])?;
+            for task in originals {
+                tasks.insert(
+                    task,
+                    copy_row(conn, "tasks", task, &[("project_id", Some(copy))])?,
+                );
+            }
+        }
+        let mut tags = Map::new();
+        for t in &plan.tags_moved {
+            move_row(conn, "tags", t.id, from, new)?;
+            tags.insert(t.id, t.id);
+        }
+        for t in &plan.tags_copied {
+            tags.insert(
+                t.id,
+                copy_row(conn, "tags", t.id, &[("org_id", Some(new))])?,
+            );
+        }
+
+        // The person's own rows.
+        let u = user_id;
+        conn.execute(
+            "UPDATE time_entries SET org_id = ?1 WHERE user_id = ?2",
+            params![new, u],
+        )?;
+        for (old, copy) in projects.iter().filter(|(o, c)| o != c) {
+            conn.execute(
+                "UPDATE time_entries SET project_id = ?1 WHERE user_id = ?2 AND project_id = ?3",
+                params![copy, u, old],
+            )?;
+            conn.execute(
+                "UPDATE zones SET project_id = ?1 WHERE user_id = ?2 AND project_id = ?3",
+                params![copy, u, old],
+            )?;
+            conn.execute(
+                "UPDATE members SET workout_project_id = ?1
+                  WHERE user_id = ?2 AND workout_project_id = ?3",
+                params![copy, u, old],
+            )?;
+            conn.execute(
+                "UPDATE pinned_projects SET project_id = ?1 WHERE user_id = ?2 AND project_id = ?3",
+                params![copy, u, old],
+            )?;
+        }
+        for (old, copy) in tasks.iter().filter(|(o, c)| o != c) {
+            conn.execute(
+                "UPDATE time_entries SET task_id = ?1 WHERE user_id = ?2 AND task_id = ?3",
+                params![copy, u, old],
+            )?;
+        }
+        for (old, copy) in tags.iter().filter(|(o, c)| o != c) {
+            conn.execute(
+                "UPDATE entry_tags SET tag_id = ?1 WHERE tag_id = ?2
+                    AND entry_id IN (SELECT id FROM time_entries WHERE user_id = ?3)",
+                params![copy, old, u],
+            )?;
+            conn.execute(
+                "UPDATE zone_tags SET tag_id = ?1 WHERE tag_id = ?2
+                    AND zone_id IN (SELECT id FROM zones WHERE user_id = ?3)",
+                params![copy, old, u],
+            )?;
+        }
+        conn.execute(
+            "UPDATE absences SET org_id = ?1 WHERE user_id = ?2",
+            params![new, u],
+        )?;
+        conn.execute(
+            "UPDATE zones SET org_id = ?1 WHERE user_id = ?2",
+            params![new, u],
+        )?;
+        conn.execute(
+            "UPDATE exports SET org_id = ?1 WHERE subject_user_id = ?2",
+            params![new, u],
+        )?;
+        conn.execute(
+            "UPDATE members SET org_id = ?1, org_admin = 1 WHERE user_id = ?2",
+            params![new, u],
+        )?;
+
+        move_history(conn, from, new, u, &plan)?;
+        move_import_links(
+            conn, from, new, u, &plan, &clients, &projects, &tasks, &tags,
+        )?;
+
+        // The split itself, in both organisations.
+        let after = json!({
+            "user_id": u,
+            "from_org": from,
+            "to_org": new,
+            "name": name,
+            "entries": plan.entries,
+            "absences": plan.absences,
+            "zones": plan.zones,
+            "exports": plan.exports,
+            "projects_moved": plan.projects_moved.len(),
+            "projects_copied": plan.projects_copied.len(),
+            "projects_left": plan.projects_left,
+            "clients_moved": plan.clients_moved.len(),
+            "clients_copied": plan.clients_copied.len(),
+            "clients_left": plan.clients_left,
+            "tags_moved": plan.tags_moved.len(),
+            "tags_copied": plan.tags_copied.len(),
+            "tags_left": plan.tags_left,
+        });
+        for (org_id, action) in [(new, "split_in"), (from, "split_out")] {
+            record_at(
+                conn,
+                org_id,
+                now,
+                actor,
+                Some(u),
+                Subject::Org(org_id),
+                action,
+                None,
+                Some(&after),
+            )?;
+        }
+
+        // Nothing may refer across organisations, and no time may differ.
+        let mut problems = mismatches(conn)?;
+        if time_sums(conn)? != times_before {
+            problems.push("the hours changed".to_string());
+        }
+        if !problems.is_empty() {
+            return Err(SplitError::Integrity(problems));
+        }
+        Ok(SplitReport {
+            new_org_id: new,
+            plan,
+        })
+    })
+}
+
+/// The history that goes with the person: the audit rows about them and
+/// their rows, and about the projects, clients and tags that moved.
+fn move_history(
+    conn: &Connection,
+    from: i64,
+    new: i64,
+    u: i64,
+    plan: &SplitPlan,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE audit_log SET org_id = ?1
+          WHERE subject_kind <> 'org'
+            AND (subject_user_id = ?2
+                 OR (subject_kind = 'member' AND subject_id = ?2)
+                 OR (subject_kind = 'entry'
+                     AND subject_id IN (SELECT id FROM time_entries WHERE user_id = ?2))
+                 OR (subject_kind = 'break'
+                     AND subject_id IN (SELECT b.id FROM breaks b
+                                          JOIN time_entries t ON t.id = b.entry_id
+                                         WHERE t.user_id = ?2))
+                 OR (subject_kind = 'absence'
+                     AND subject_id IN (SELECT id FROM absences WHERE user_id = ?2))
+                 OR (subject_kind = 'zone'
+                     AND subject_id IN (SELECT id FROM zones WHERE user_id = ?2))
+                 OR (subject_kind = 'hook_key'
+                     AND subject_id IN (SELECT id FROM hook_keys WHERE user_id = ?2))
+                 OR (subject_kind = 'export'
+                     AND subject_id IN (SELECT id FROM exports WHERE subject_user_id = ?2))
+                 OR (subject_kind = 'zone_refusal'
+                     AND subject_id IN (SELECT id FROM zone_refusals WHERE user_id = ?2)))",
+        params![new, u],
+    )?;
+    for (kind, moved) in [
+        ("project", &plan.projects_moved),
+        ("client", &plan.clients_moved),
+        ("tag", &plan.tags_moved),
+    ] {
+        for row in moved {
+            conn.execute(
+                "UPDATE audit_log SET org_id = ?1
+                  WHERE subject_kind = ?2 AND subject_id = ?3 AND org_id = ?4",
+                params![new, kind, row.id, from],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// The import's links: the person's member links and the links of the rows
+/// that moved go to the new organisation; the links of the rows that were
+/// copied are copied with the copy's id; every tombstone is copied.
+#[allow(clippy::too_many_arguments)]
+fn move_import_links(
+    conn: &Connection,
+    from: i64,
+    new: i64,
+    u: i64,
+    plan: &SplitPlan,
+    clients: &Map,
+    projects: &Map,
+    tasks: &Map,
+    tags: &Map,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE import_map SET org_id = ?1
+          WHERE org_id = ?2 AND kind = 'member' AND local_id = ?3",
+        params![new, from, u],
+    )?;
+    let moved_tasks: Vec<i64> = plan
+        .projects_moved
+        .iter()
+        .map(|p| id_set(conn, "SELECT id FROM tasks WHERE project_id = ?1", &[p.id]))
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .into_iter()
+        .flatten()
+        .collect();
+    let groups: [(&str, Vec<i64>, &Map); 4] = [
+        (
+            "client",
+            plan.clients_moved.iter().map(|c| c.id).collect(),
+            clients,
+        ),
+        (
+            "project",
+            plan.projects_moved.iter().map(|p| p.id).collect(),
+            projects,
+        ),
+        ("task", moved_tasks, tasks),
+        ("tag", plan.tags_moved.iter().map(|t| t.id).collect(), tags),
+    ];
+    for (kind, moved, map) in groups {
+        for id in moved {
+            conn.execute(
+                "UPDATE import_map SET org_id = ?1
+                  WHERE org_id = ?2 AND kind = ?3 AND local_id = ?4",
+                params![new, from, kind, id],
+            )?;
+        }
+        for (old, copy) in map.iter().filter(|(o, c)| o != c) {
+            conn.execute(
+                "INSERT INTO import_map (org_id, source, kind, external_id, local_id)
+                 SELECT ?1, source, kind, external_id, ?2 FROM import_map
+                  WHERE org_id = ?3 AND kind = ?4 AND local_id = ?5",
+                params![new, copy, from, kind, old],
+            )?;
+        }
+    }
+    conn.execute(
+        "INSERT OR IGNORE INTO import_tombstones (org_id, source, external_id, deleted_at)
+         SELECT ?1, source, external_id, deleted_at FROM import_tombstones WHERE org_id = ?2",
+        params![new, from],
+    )?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// The check
+// ---------------------------------------------------------------------------
+
+/// The most messages one check gives.
+const MAX_PER_CHECK: usize = 50;
+
+/// The organisation a person is in: the member row's, or the first one.
+const PERSON_ORG: &str = "COALESCE(m.org_id, 1)";
+
+/// Every reference between two organisations, as one line each. Empty on a
+/// database that is in order: every entry and absence, every zone and every
+/// export is in its person's organisation; their projects, tasks, tags and
+/// zones, the projects' clients, the workout projects, the pins and the
+/// import's links are in the organisation of whoever points at them.
+pub fn mismatches(conn: &Connection) -> rusqlite::Result<Vec<String>> {
+    let checks: Vec<String> = vec![
+        format!(
+            "SELECT 'entry ' || e.id || ': in org ' || e.org_id || ', but its person ' || e.user_id
+                    || ' is in org ' || {PERSON_ORG}
+               FROM time_entries e LEFT JOIN members m ON m.user_id = e.user_id
+              WHERE e.org_id <> {PERSON_ORG}"
+        ),
+        "SELECT 'entry ' || e.id || ': project ' || p.id || ' is in org ' || p.org_id
+                || ', the entry in org ' || e.org_id
+           FROM time_entries e JOIN projects p ON p.id = e.project_id
+          WHERE p.org_id <> e.org_id"
+            .into(),
+        "SELECT 'entry ' || e.id || ': task ' || t.id || ' is of project ' || p.id
+                || ' in org ' || p.org_id || ', the entry in org ' || e.org_id
+           FROM time_entries e JOIN tasks t ON t.id = e.task_id
+                               JOIN projects p ON p.id = t.project_id
+          WHERE p.org_id <> e.org_id"
+            .into(),
+        "SELECT 'entry ' || e.id || ': tag ' || g.id || ' is in org ' || g.org_id
+                || ', the entry in org ' || e.org_id
+           FROM entry_tags et JOIN time_entries e ON e.id = et.entry_id
+                              JOIN tags g ON g.id = et.tag_id
+          WHERE g.org_id <> e.org_id"
+            .into(),
+        "SELECT 'entry ' || e.id || ': zone ' || z.id || ' is in org ' || z.org_id
+                || ', the entry in org ' || e.org_id
+           FROM time_entries e JOIN zones z ON z.id = e.zone_id
+          WHERE z.org_id <> e.org_id"
+            .into(),
+        "SELECT 'entry ' || e.id || ': taken over by entry ' || o.id || ' in org ' || o.org_id
+                || ', the entry in org ' || e.org_id
+           FROM time_entries e JOIN time_entries o ON o.id = e.taken_over_by
+          WHERE o.org_id <> e.org_id"
+            .into(),
+        format!(
+            "SELECT 'zone ' || z.id || ': in org ' || z.org_id || ', but its person ' || z.user_id
+                    || ' is in org ' || {PERSON_ORG}
+               FROM zones z LEFT JOIN members m ON m.user_id = z.user_id
+              WHERE z.org_id <> {PERSON_ORG}"
+        ),
+        "SELECT 'zone ' || z.id || ': project ' || p.id || ' is in org ' || p.org_id
+                || ', the zone in org ' || z.org_id
+           FROM zones z JOIN projects p ON p.id = z.project_id
+          WHERE p.org_id <> z.org_id"
+            .into(),
+        "SELECT 'zone ' || z.id || ': tag ' || g.id || ' is in org ' || g.org_id
+                || ', the zone in org ' || z.org_id
+           FROM zone_tags zt JOIN zones z ON z.id = zt.zone_id JOIN tags g ON g.id = zt.tag_id
+          WHERE g.org_id <> z.org_id"
+            .into(),
+        "SELECT 'project ' || p.id || ': client ' || c.id || ' is in org ' || c.org_id
+                || ', the project in org ' || p.org_id
+           FROM projects p JOIN clients c ON c.id = p.client_id
+          WHERE c.org_id <> p.org_id"
+            .into(),
+        "SELECT 'member ' || m.user_id || ': workout project ' || p.id || ' is in org '
+                || p.org_id || ', the person in org ' || m.org_id
+           FROM members m JOIN projects p ON p.id = m.workout_project_id
+          WHERE p.org_id <> m.org_id"
+            .into(),
+        format!(
+            "SELECT 'pin of person ' || pp.user_id || ': project ' || p.id || ' is in org '
+                    || p.org_id || ', the person in org ' || {PERSON_ORG}
+               FROM pinned_projects pp JOIN projects p ON p.id = pp.project_id
+                    LEFT JOIN members m ON m.user_id = pp.user_id
+              WHERE p.org_id <> {PERSON_ORG}"
+        ),
+        format!(
+            "SELECT 'absence ' || a.id || ': in org ' || a.org_id || ', but its person '
+                    || a.user_id || ' is in org ' || {PERSON_ORG}
+               FROM absences a LEFT JOIN members m ON m.user_id = a.user_id
+              WHERE a.org_id <> {PERSON_ORG}"
+        ),
+        format!(
+            "SELECT 'export ' || x.id || ': in org ' || x.org_id || ', but its person '
+                    || x.subject_user_id || ' is in org ' || {PERSON_ORG}
+               FROM exports x LEFT JOIN members m ON m.user_id = x.subject_user_id
+              WHERE x.subject_user_id IS NOT NULL AND x.org_id <> {PERSON_ORG}"
+        ),
+        "SELECT 'workout ' || w.id || ': its entry ' || e.id || ' is another person''s'
+           FROM workouts w JOIN time_entries e ON e.id = w.entry_id
+          WHERE e.user_id <> w.user_id"
+            .into(),
+        format!(
+            "SELECT 'import_map ' || im.org_id || '/' || im.kind || '/' || im.external_id
+                    || ': person ' || im.local_id || ' is in org ' || {PERSON_ORG}
+               FROM import_map im LEFT JOIN members m ON m.user_id = im.local_id
+              WHERE im.kind = 'member' AND im.org_id <> {PERSON_ORG}"
+        ),
+        import_map_check("project", "projects", "o.org_id"),
+        import_map_check("client", "clients", "o.org_id"),
+        import_map_check("tag", "tags", "o.org_id"),
+        "SELECT 'import_map ' || im.org_id || '/task/' || im.external_id || ': task ' || t.id
+                || ' is of project ' || p.id || ' in org ' || p.org_id
+           FROM import_map im JOIN tasks t ON t.id = im.local_id
+                              JOIN projects p ON p.id = t.project_id
+          WHERE im.kind = 'task' AND p.org_id <> im.org_id"
+            .into(),
+    ];
+    let mut found = Vec::new();
+    for sql in checks {
+        let mut rows: Vec<String> = conn
+            .prepare(&format!("{sql} LIMIT {}", MAX_PER_CHECK + 1))?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        if rows.len() > MAX_PER_CHECK {
+            rows.truncate(MAX_PER_CHECK);
+            rows.push("and more of the same kind".to_string());
+        }
+        found.extend(rows);
+    }
+    Ok(found)
+}
+
+/// The check of the import's links to one kind of row in an organisation's
+/// own table.
+fn import_map_check(kind: &str, table: &str, org: &str) -> String {
+    format!(
+        "SELECT 'import_map ' || im.org_id || '/{kind}/' || im.external_id || ': {kind} '
+                || o.id || ' is in org ' || {org}
+           FROM import_map im JOIN {table} o ON o.id = im.local_id
+          WHERE im.kind = '{kind}' AND o.org_id <> im.org_id"
+    )
+}

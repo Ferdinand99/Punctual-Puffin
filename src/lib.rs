@@ -22,6 +22,7 @@ pub mod import;
 pub mod me;
 pub mod names;
 pub mod org;
+pub mod org_split;
 pub mod period;
 pub mod privacy;
 pub mod product;
