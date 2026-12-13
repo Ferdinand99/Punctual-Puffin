@@ -58,7 +58,7 @@ use crate::access::{self, Picker, Want};
 use crate::audit::{Actor, Subject, for_subject, record_at};
 use crate::db::{ReviewReason, Status, parse_ts, ts, write};
 use crate::entries::{self, breaks};
-use crate::org::{self, Org};
+use crate::org::Org;
 use crate::period::{self, IsoWeek};
 use crate::projects;
 use crate::scope::OrgScope;
@@ -804,17 +804,22 @@ pub fn router() -> Router<Core> {
         .route("/review/count", on_get(count))
 }
 
-/// `GET /review/count`: how many things in the signed-in person's own time
-/// need a look (`{"count": n}`), the number the side menu shows beside the
-/// review page. The same list as the page's ([`pending`]).
-async fn count(State(core): State<Core>, user: CurrentUser) -> ApiResult<Response> {
-    let uid = user.id;
+/// `GET /review/count`: how many things need a look (`{"count": n}`), the
+/// number the side menu shows beside the review page: the page's own list
+/// ([`pending`]) for the person it opens on, in the organisation of the
+/// request. For an administrator in another organisation that is the person
+/// the page opens on there; nobody there is zero.
+async fn count(
+    State(core): State<Core>,
+    user: CurrentUser,
+    scope: OrgScope,
+) -> ApiResult<Response> {
     let n = core
         .with_conn(move |c| {
-            // The person's own organisation, not the one an administrator
-            // may have chosen: the number is about their own time.
-            let org_id = org::member_org(c, uid)?;
-            Ok(pending(c, org_id, uid)?.len())
+            Ok(match access::shown(c, &user, &scope, None)? {
+                Some(shown) => pending(c, scope.id(), shown.user_id)?.len(),
+                None => 0,
+            })
         })
         .await?;
     Ok((
@@ -1298,20 +1303,24 @@ async fn approve_whole_week(
     State(core): State<Core>,
     Extension(puffin): Extension<Puffin>,
     user: CurrentUser,
+    scope: OrgScope,
     jar: SignedCookieJar,
     body: Bytes,
 ) -> ApiResult<Response> {
     let now = puffin.clock.now();
+    // Approving is the person's own decision, in the organisation of the
+    // request like approving one item: an administrator in another
+    // organisation is nobody there.
+    if scope.foreign {
+        return Err(ApiError::NotFound);
+    }
     let week = form_value(&body, "week")
         .and_then(|w| IsoWeek::parse(w.trim()))
         .ok_or_else(|| ApiError::bad_request(i18n::t("review.err_week")))?;
     let (actor, uid) = (Actor::User(user.id), user.id);
+    let org = scope.org.clone();
     let done = core
-        .with_conn(move |c| {
-            // The person's own week, in their own organisation.
-            let home = org::org(c, org::member_org(c, uid)?)?;
-            Ok(approve_week(c, now, actor, &home, uid, week))
-        })
+        .with_conn(move |c| Ok(approve_week(c, now, actor, &org, uid, week)))
         .await?;
     match done {
         Ok(n) => Ok(back(

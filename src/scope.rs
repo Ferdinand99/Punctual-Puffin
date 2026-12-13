@@ -15,15 +15,18 @@
 use axum::Json;
 use axum::Router;
 use axum::body::Bytes;
+use axum::extract::Request;
 use axum::extract::{FromRequestParts, State};
-use axum::http::header;
 use axum::http::request::Parts;
+use axum::http::{HeaderMap, HeaderValue, Method, header};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get as on_get, post};
 use axum_extra::extract::cookie::{Cookie, SameSite, SignedCookieJar};
 use rusqlite::Connection;
 use serde_json::json;
 use vole_kit::auth::CurrentUser;
+use vole_kit::auth::guard::secure_cookies;
 use vole_kit::auth::session::{base_url_is_https, removal_cookie};
 use vole_kit::http::{ApiError, ApiResult};
 use vole_kit::state::Core;
@@ -75,7 +78,20 @@ pub fn resolve(
     chosen: Option<i64>,
 ) -> rusqlite::Result<OrgScope> {
     let member = org::ensure_member(conn, viewer.id)?;
-    let home_org_id = member.org_id;
+    // The person's own organisation. Should its row be gone (the schema
+    // keeps it from happening), they work in the first one rather than get
+    // "not found" on every page.
+    let (home_org_id, home) = match org::get(conn, member.org_id)? {
+        Some(org) => (member.org_id, org),
+        None => {
+            tracing::warn!(
+                user = viewer.id,
+                org = member.org_id,
+                "the person's organisation does not exist; using the first one"
+            );
+            (org::DEFAULT_ORG_ID, org::org(conn, org::DEFAULT_ORG_ID)?)
+        }
+    };
     if viewer.is_admin()
         && let Some(id) = chosen.filter(|id| *id != home_org_id)
         && let Some(org) = org::get(conn, id)?
@@ -87,14 +103,14 @@ pub fn resolve(
             org_admin: true,
         });
     }
-    // The administrator role counts as it is on this request (a read-only
-    // token caps it), the organisation flag only for those without the role.
-    let org_admin = viewer.is_admin() || (member.is_admin && !viewer.account_role.is_admin());
+    // Puffin has no API tokens, so a request is a session and its role is the
+    // account's: an administrator of the organisation is the instance
+    // administrator role or the organisation flag, which `is_admin` reads.
     Ok(OrgScope {
-        org: org::org(conn, home_org_id)?,
+        org: home,
         home_org_id,
         foreign: false,
-        org_admin,
+        org_admin: member.is_admin,
     })
 }
 
@@ -137,6 +153,21 @@ impl FromRequestParts<Core> for OrgScope {
 // ---------------------------------------------------------------------------
 // The picker's routes
 // ---------------------------------------------------------------------------
+
+/// Signing out ends the choice too: the answer to `POST /logout` also
+/// removes the `pf_org` cookie, so signing in again starts at home.
+pub async fn clear_on_logout(request: Request, next: Next) -> Response {
+    let logout = request.method() == Method::POST && request.uri().path() == "/logout";
+    let mut response = next.run(request).await;
+    if logout {
+        let mut cookie = removal_cookie(ORG_COOKIE);
+        cookie.make_removal();
+        if let Ok(value) = HeaderValue::from_str(&cookie.to_string()) {
+            response.headers_mut().append(header::SET_COOKIE, value);
+        }
+    }
+    response
+}
 
 /// The routes of the organisation picker.
 pub fn router() -> Router<Core> {
@@ -186,6 +217,7 @@ async fn switch(
     State(core): State<Core>,
     user: CurrentUser,
     jar: SignedCookieJar,
+    headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<Response> {
     user.require_admin()?;
@@ -210,7 +242,13 @@ async fn switch(
     let jar = if id == home {
         jar.remove(removal_cookie(ORG_COOKIE))
     } else {
-        jar.add(choice_cookie(uid, id))
+        let mut cookie = choice_cookie(uid, id);
+        // As the session cookie: also `Secure` when the request came in over
+        // https behind a trusted proxy.
+        if secure_cookies(&headers) {
+            cookie.set_secure(true);
+        }
+        jar.add(cookie)
     };
     Ok((jar, Redirect::to("/")).into_response())
 }

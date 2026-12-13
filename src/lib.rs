@@ -178,6 +178,7 @@ pub fn router(puffin: Puffin) -> Router {
         .merge(public)
         .fallback(vole_kit::http::error::not_found)
         .layer(Extension(puffin))
+        .layer(from_fn(scope::clear_on_logout))
         .layer(from_fn_with_state(core.clone(), guard::csrf_guard))
         .layer(from_fn_with_state(core.clone(), vole_kit::i18n::layer))
         .layer(from_fn(vole_kit::http::error::negotiate))

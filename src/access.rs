@@ -119,6 +119,22 @@ pub fn user_query(user_id: i64, mode: Mode, sep: char) -> String {
     }
 }
 
+/// [`shown`] for a request that changes something: in an organisation that
+/// is not the viewer's own, the person must be named (`asked`); a form that
+/// names nobody (the administrator's own form, left open in another tab)
+/// never falls to "the first member". `None` ("not found") then.
+pub fn shown_for_write(
+    conn: &Connection,
+    viewer: &CurrentUser,
+    scope: &OrgScope,
+    asked: Option<&str>,
+) -> rusqlite::Result<Option<Shown>> {
+    if scope.foreign && asked.map(str::trim).is_none_or(str::is_empty) {
+        return Ok(None);
+    }
+    shown(conn, viewer, scope, asked)
+}
+
 /// The person whose pages are shown: `asked` (the `?user=` value) when the
 /// viewer may see that person, else the viewer. In an organisation that is
 /// not the viewer's own, without `?user=`, the first active member of it by
@@ -168,7 +184,9 @@ pub fn shown(
         return Ok(None);
     }
     let member = org::ensure_member(conn, user_id)?;
-    if member.org_id != scope.id() {
+    // The viewer's own page is in their own scope by construction (and stays
+    // so when their organisation row is gone and they work in the first one).
+    if mode == Mode::Other && member.org_id != scope.id() {
         return Ok(None);
     }
     let picker = if sees_others(scope) {

@@ -206,6 +206,7 @@ async fn an_admins_change_in_the_other_org_asks_the_person_to_approve() {
     .await;
     assert_eq!(marked, 1);
     let (a, id) = (fx.alice, fx.bob_entry);
+    // The edit and the mark for review: two rows, in organisation 2.
     let own_org = db(&app, move |c| {
         c.query_row(
             "SELECT COUNT(*) FROM audit_log WHERE subject_kind = 'entry' AND subject_id = ?1
@@ -215,7 +216,7 @@ async fn an_admins_change_in_the_other_org_asks_the_person_to_approve() {
         )
     })
     .await;
-    assert!(own_org >= 1);
+    assert_eq!(own_org, 2);
     let elsewhere = db(&app, move |c| {
         c.query_row(
             "SELECT COUNT(*) FROM audit_log WHERE subject_kind = 'entry' AND subject_id = ?1
@@ -288,7 +289,7 @@ async fn a_switch_needs_a_same_site_post() {
 #[tokio::test]
 async fn the_choice_cookie_is_signed_http_only_and_lasts_the_session() {
     let app = app().await;
-    let (_fx, mut alice, _bob, _carol) = fixture(&app).await;
+    let (fx, mut alice, _bob, _carol) = fixture(&app).await;
     let res = alice.post("/org/switch", &[("org", "2")]).await;
     let set = res
         .headers
@@ -306,10 +307,17 @@ async fn the_choice_cookie_is_signed_http_only_and_lasts_the_session() {
     );
     // Not secure on a plain-http public URL.
     assert!(!set.contains("Secure"), "{set}");
-    // The value is signed, so it is not the bare "<user>:<org>".
-    let value = set.split(';').next().unwrap().trim_start_matches("pf_org=");
-    assert!(!value.contains(':') || value.len() > 8, "{value}");
-    assert_ne!(value, "1:2");
+    // The value is signed: the MAC comes before "<user>:2".
+    let value = set
+        .split(';')
+        .next()
+        .unwrap()
+        .trim_start_matches("pf_org=")
+        .replace("%3A", ":");
+    let plain = format!("{}:2", fx.alice);
+    assert!(value.ends_with(&plain), "{value}");
+    // At least the MAC (some 44 characters, here percent-encoded) in front.
+    assert!(value.len() >= 44 + plain.len(), "{value}");
 }
 
 #[tokio::test]
@@ -537,4 +545,207 @@ async fn an_export_is_only_logged_for_a_member_of_the_organisation() {
             .await,
         1
     );
+}
+
+// ---------------------------------------------------------------------------
+// Writes in another organisation never default to "the first member"
+// ---------------------------------------------------------------------------
+
+async fn open_timers(app: &App, user: i64) -> i64 {
+    db(app, move |c| {
+        c.query_row(
+            "SELECT COUNT(*) FROM time_entries WHERE user_id = ?1 AND end_at IS NULL",
+            [user],
+            |r| r.get(0),
+        )
+    })
+    .await
+}
+
+#[tokio::test]
+async fn the_admins_own_stop_after_a_switch_stops_only_the_admins_own_timer() {
+    let app = app().await;
+    let (fx, mut alice, _bob, _carol) = fixture(&app).await;
+    app.exec(format!(
+        "INSERT INTO time_entries (org_id, user_id, start_at, end_at, source)
+         VALUES (2, {}, '2026-12-20T08:00:00Z', NULL, 'manual')",
+        fx.bob
+    ))
+    .await;
+    app.exec(format!(
+        "INSERT INTO time_entries (org_id, user_id, start_at, end_at, source)
+         VALUES (1, {}, '2026-12-20T09:00:00Z', NULL, 'manual')",
+        fx.alice
+    ))
+    .await;
+    alice.post("/org/switch", &[("org", "2")]).await;
+    // Her own Stop form names nobody.
+    let res = alice.post("/timer/stop", &[]).await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    assert_eq!(res.header("location"), "/");
+    assert_eq!(open_timers(&app, fx.alice).await, 0);
+    assert_eq!(open_timers(&app, fx.bob).await, 1);
+    // Naming bob stops bob's (a stop by another, so he is asked to look).
+    let b = fx.bob.to_string();
+    let res = alice.post("/timer/stop", &[("user", &b)]).await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    assert_eq!(open_timers(&app, fx.bob).await, 0);
+    // Naming a person of the organisation she came from is not found.
+    let c = fx.carol.to_string();
+    let res = alice.post("/timer/stop", &[("user", &c)]).await;
+    assert_eq!(res.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn creating_an_entry_or_absence_in_another_org_needs_the_person_named() {
+    let app = app().await;
+    let (fx, mut alice, _bob, _carol) = fixture(&app).await;
+    alice.post("/org/switch", &[("org", "2")]).await;
+    let entry = [
+        ("date", "2026-12-18"),
+        ("start", "09:00"),
+        ("end", "10:00"),
+        ("description", "mine"),
+    ];
+    let absence = [
+        ("kind", "sickness"),
+        ("day", "2026-12-18"),
+        ("full_day", "false"),
+        ("hours", "3,5"),
+    ];
+    let before = (
+        app.count("SELECT COUNT(*) FROM time_entries").await,
+        app.count("SELECT COUNT(*) FROM absences").await,
+        app.count("SELECT COUNT(*) FROM audit_log").await,
+    );
+    assert_eq!(
+        alice.post("/entries/new", &entry).await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        alice.post("/absences", &absence).await.status,
+        StatusCode::NOT_FOUND
+    );
+    let after = (
+        app.count("SELECT COUNT(*) FROM time_entries").await,
+        app.count("SELECT COUNT(*) FROM absences").await,
+        app.count("SELECT COUNT(*) FROM audit_log").await,
+    );
+    assert_eq!(before, after);
+    // With the person named, both work, in that person's organisation.
+    let b = fx.bob.to_string();
+    let mut with_user = entry.to_vec();
+    with_user.push(("user", &b));
+    let res = alice.post("/entries/new", &with_user).await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    let mut with_user = absence.to_vec();
+    with_user.push(("user", &b));
+    let res = alice.post("/absences", &with_user).await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    assert_eq!(
+        app.count("SELECT COUNT(*) FROM time_entries WHERE description = 'mine' AND org_id = 2")
+            .await,
+        1
+    );
+    assert_eq!(
+        app.count("SELECT COUNT(*) FROM absences WHERE org_id = 2")
+            .await,
+        1
+    );
+    // The same forms work at home without a name.
+    alice.post("/org/switch", &[("org", "1")]).await;
+    let res = alice.post("/entries/new", &entry).await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+}
+
+#[tokio::test]
+async fn the_review_count_and_approve_week_follow_the_scope() {
+    let app = app().await;
+    let (fx, mut alice, mut bob, _carol) = fixture(&app).await;
+    app.exec(format!(
+        "UPDATE time_entries SET status = 'needs_review', review_reason = 'edited_by_other'
+          WHERE id = {}",
+        fx.bob_entry
+    ))
+    .await;
+    // At home alice has nothing to look at; bob has one.
+    assert_eq!(alice.get("/review/count").await.json()["count"], 0);
+    assert_eq!(bob.get("/review/count").await.json()["count"], 1);
+    // In bob's organisation the count is that of the page: bob's list.
+    alice.post("/org/switch", &[("org", "2")]).await;
+    assert_eq!(alice.get("/review/count").await.json()["count"], 1);
+    let page = alice.get("/review").await;
+    assert!(page.body.contains("bob’s list"), "{}", page.body);
+    // Approving the week is the person's own and works in the scope: not
+    // for an administrator who is nobody there.
+    let res = alice
+        .post("/review/approve-week", &[("week", "2026-W50")])
+        .await;
+    assert_eq!(res.status, StatusCode::NOT_FOUND, "{}", res.body);
+    let res = bob
+        .post("/review/approve-week", &[("week", "2026-W50")])
+        .await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    assert_eq!(bob.get("/review/count").await.json()["count"], 0);
+}
+
+#[tokio::test]
+async fn signing_out_ends_the_choice() {
+    let app = app().await;
+    let (fx, mut alice, _bob, _carol) = fixture(&app).await;
+    alice.post("/org/switch", &[("org", "2")]).await;
+    assert!(alice.cookies.contains_key("pf_org"));
+    let res = alice.post("/logout", &[]).await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    assert!(!alice.cookies.contains_key("pf_org"));
+    // Signing in again starts at home.
+    alice
+        .post(
+            "/login",
+            &[("username", "alice"), ("password", common::PASSWORD)],
+        )
+        .await;
+    let res = alice.get(&format!("/entries/{}", fx.bob_entry)).await;
+    assert_eq!(res.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_user_who_does_not_exist_is_a_member_of_nothing() {
+    let app = app().await;
+    let (fx, _alice, _bob, _carol) = fixture(&app).await;
+    let c = fx.carol;
+    let (nobody, nobody2, carol_home, carol_other, bob_home) = db(&app, move |c0| {
+        // carol has no member row yet: she counts for the first organisation.
+        c0.execute("DELETE FROM members WHERE user_id = ?1", [c])?;
+        Ok((
+            punctual_puffin::org::is_member_of(c0, 99_999, 1)?,
+            punctual_puffin::org::is_member_of(c0, 99_999, 2)?,
+            punctual_puffin::org::is_member_of(c0, c, 1)?,
+            punctual_puffin::org::is_member_of(c0, c, 2)?,
+            punctual_puffin::org::is_member_of(c0, fx.bob, 1)?,
+        ))
+    })
+    .await;
+    assert!(!nobody && !nobody2);
+    assert!(carol_home && !carol_other);
+    assert!(!bob_home);
+}
+
+#[tokio::test]
+async fn a_person_whose_organisation_is_gone_works_in_the_first_one() {
+    let app = app().await;
+    let (_fx, _alice, _bob, mut carol) = fixture(&app).await;
+    let c = uid(&app, "carol").await;
+    let org3 = add_org(&app, "Tredje").await;
+    put_in_org(&app, c, org3, false).await;
+    app.exec(format!(
+        "PRAGMA foreign_keys = OFF;
+         DELETE FROM organisations WHERE id = {org3};
+         PRAGMA foreign_keys = ON;"
+    ))
+    .await;
+    let res = carol.get("/entries?week=2026-W50").await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    let json = carol.get("/org/current").await.json();
+    assert_eq!(json["foreign"], false);
 }

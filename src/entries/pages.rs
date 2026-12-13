@@ -647,6 +647,20 @@ async fn shown_person(
         .ok_or(ApiError::NotFound)
 }
 
+/// [`shown_person`] for a form post: in another organisation the person must
+/// be named.
+async fn shown_person_for_write(
+    core: &Core,
+    user: &CurrentUser,
+    scope: &OrgScope,
+    asked: Option<String>,
+) -> ApiResult<Shown> {
+    let (viewer, scope) = (user.clone(), scope.clone());
+    core.with_conn(move |c| access::shown_for_write(c, &viewer, &scope, asked.as_deref()))
+        .await?
+        .ok_or(ApiError::NotFound)
+}
+
 /// The person's id as a hidden form field when it is not the user.
 fn user_field(shown: &Shown) -> String {
     if shown.is_other() {
@@ -1192,8 +1206,13 @@ async fn new_for(
     user: &CurrentUser,
     scope: &OrgScope,
     asked: Option<String>,
+    posting: bool,
 ) -> ApiResult<Whose> {
-    let shown = shown_person(core, user, scope, asked).await?;
+    let shown = if posting {
+        shown_person_for_write(core, user, scope, asked).await?
+    } else {
+        shown_person(core, user, scope, asked).await?
+    };
     access::require_write(user)?;
     Ok(Whose {
         mode: shown.mode,
@@ -1210,7 +1229,7 @@ async fn new_page(
     uri: Uri,
 ) -> ApiResult<impl IntoResponse> {
     let now = puffin.clock.now();
-    let whose = new_for(&core, &user, &scope, query_value(&uri, "user")).await?;
+    let whose = new_for(&core, &user, &scope, query_value(&uri, "user"), false).await?;
     let tz = period::tz_of(&scope.org);
     let form = new_form(query_value(&uri, "start"), period::local_date(now, &tz));
     render_edit(
@@ -1252,7 +1271,7 @@ async fn create(
 ) -> ApiResult<Response> {
     let oid = scope.id();
     let now = puffin.clock.now();
-    let whose = new_for(&core, &user, &scope, form_value(&body, "user")).await?;
+    let whose = new_for(&core, &user, &scope, form_value(&body, "user"), true).await?;
     let tz = period::tz_of(&scope.org);
     let mut form = read_form(&body, new_form(None, period::local_date(now, &tz)));
     let key = match form_times(&form, &tz) {
@@ -1635,9 +1654,10 @@ async fn timer_start(
     }
 }
 
-/// Stops the user's running entry, or with `user=<id>` in the form, the
-/// running entry of a person an administrator may change: that stop is by
-/// another ([`timer::StopReason::Other`]), so the person looks at it.
+/// Stops the user's running entry (in their own organisation, also when an
+/// administrator has chosen another one), or with `user=<id>` in the form,
+/// the running entry of a person an administrator may change: that stop is
+/// by another ([`timer::StopReason::Other`]), so the person looks at it.
 async fn timer_stop(
     State(core): State<Core>,
     Extension(puffin): Extension<Puffin>,
@@ -1648,14 +1668,23 @@ async fn timer_stop(
 ) -> ApiResult<Response> {
     let oid = scope.id();
     let now = puffin.clock.now();
-    let shown = shown_person(&core, &user, &scope, form_value(&body, "user")).await?;
+    // No `user` is the person's own Stop button, never "the first member".
+    let asked = form_value(&body, "user").filter(|v| !v.trim().is_empty());
+    let (person, mode, home) = match asked {
+        None => (user.id, Mode::Own, "/".to_string()),
+        Some(asked) => {
+            let shown = shown_person(&core, &user, &scope, Some(asked)).await?;
+            (shown.user_id, shown.mode, format!("/{}", shown.query('?')))
+        }
+    };
     access::require_write(&user)?;
-    let (actor, person, mode) = (Actor::User(user.id), shown.user_id, shown.mode);
+    let actor = Actor::User(user.id);
     let stopped = core
         .with_conn(move |c| {
             Ok(match mode {
                 Mode::Own => {
-                    timer::stop_timer(c, now, actor, oid, person, timer::StopReason::Person)
+                    let org_id = org::member_org(c, person)?;
+                    timer::stop_timer(c, now, actor, org_id, person, timer::StopReason::Person)
                 }
                 // A stop by another never drops the person's entry: one that
                 // started this very second is left running ("just started",
@@ -1666,7 +1695,6 @@ async fn timer_stop(
             })
         })
         .await?;
-    let home = format!("/{}", shown.query('?'));
     match stopped {
         Ok(Some(_)) => Ok((
             flash(jar, "success", i18n::t("timer.stopped")),

@@ -1028,6 +1028,20 @@ async fn shown_person(
         .ok_or(ApiError::NotFound)
 }
 
+/// [`shown_person`] for a form post: in another organisation the person must
+/// be named.
+async fn shown_person_for_write(
+    core: &Core,
+    user: &CurrentUser,
+    scope: &OrgScope,
+    asked: Option<String>,
+) -> ApiResult<access::Shown> {
+    let (viewer, scope) = (user.clone(), scope.clone());
+    core.with_conn(move |c| access::shown_for_write(c, &viewer, &scope, asked.as_deref()))
+        .await?
+        .ok_or(ApiError::NotFound)
+}
+
 async fn render_list(
     core: &Core,
     user: &CurrentUser,
@@ -1134,7 +1148,7 @@ async fn create(
 ) -> ApiResult<Response> {
     let now = puffin.clock.now();
     let org = &scope.org;
-    let shown = shown_person(&core, &user, &scope, form_value(&body, "user")).await?;
+    let shown = shown_person_for_write(&core, &user, &scope, form_value(&body, "user")).await?;
     access::require_write(&user)?;
     let user_q = shown.query('&');
     let today = period::local_date(now, &period::tz_of(org));

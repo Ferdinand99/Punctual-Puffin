@@ -1254,6 +1254,8 @@ async fn an_admin_of_another_organisation_does_not_see_this_ones_people() {
     let page = dave.get("/entries").await;
     assert_eq!(page.status, StatusCode::OK, "{}", page.body);
     assert!(!page.body.contains("bob"), "{}", page.body);
+    assert!(page.body.contains(r#"name="user""#), "{}", page.body);
+    assert!(page.body.contains("dave"), "{}", page.body);
 }
 
 /// Probe p09: an admin who saves unchanged data marks nothing, also after an

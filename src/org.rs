@@ -191,12 +191,20 @@ pub fn member_org(conn: &Connection, user_id: i64) -> rusqlite::Result<i64> {
     Ok(ensure_member(conn, user_id)?.org_id)
 }
 
-/// Whether `user_id` is a member of organisation `org_id`. A person with no
-/// member row yet counts as a member of [`DEFAULT_ORG_ID`] only.
+/// Whether `user_id` is a member of organisation `org_id`. A user with no
+/// member row yet counts as a member of [`DEFAULT_ORG_ID`] only; a user id
+/// that does not exist is a member of nothing.
 pub fn is_member_of(conn: &Connection, user_id: i64, org_id: i64) -> rusqlite::Result<bool> {
     Ok(match member(conn, user_id)? {
         Some(m) => m.org_id == org_id,
-        None => org_id == DEFAULT_ORG_ID,
+        None => {
+            org_id == DEFAULT_ORG_ID
+                && conn.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM users WHERE id = ?1)",
+                    params![user_id],
+                    |r| r.get::<_, bool>(0),
+                )?
+        }
     })
 }
 
