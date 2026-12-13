@@ -9,18 +9,6 @@
 <form class="form form-narrow" method="post" action="/settings/org">
   <div class="card">
     {{ m::field_text("name", tr("org.name"), form.name, "text", "", "", true, "organization", form.name_error) }}
-    <div class="field{% if !form.timezone_error.is_empty() %} is-invalid{% endif %}">
-      <label class="label" for="f-timezone">{{ tr("org.timezone") }}</label>
-      <select id="f-timezone" name="timezone" aria-describedby="f-timezone-help{% if !form.timezone_error.is_empty() %} f-timezone-error{% endif %}">
-        {%- for z in timezones %}
-        <option value="{{ z.value }}"{% if z.selected %} selected{% endif %}>{{ z.label }}</option>
-        {%- endfor %}
-      </select>
-      <p class="help" id="f-timezone-help">{{ tr("org.timezone_help") }}</p>
-      {%- if !form.timezone_error.is_empty() %}
-      <p class="field-error" id="f-timezone-error">{{ m::icon("alert-circle") }}{{ form.timezone_error }}</p>
-      {%- endif %}
-    </div>
     <div class="field">
       <label class="label" for="f-holiday_calendar">{{ tr("org.calendar") }}</label>
       <select id="f-holiday_calendar" name="holiday_calendar" aria-describedby="f-holiday_calendar-help">

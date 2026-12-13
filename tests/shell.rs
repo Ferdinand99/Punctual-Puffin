@@ -41,7 +41,12 @@ const EVERYONE: [&str; 10] = [
 ];
 
 /// The administrators' section.
-const ADMINS: [&str; 3] = ["/settings/users", "/settings/org", "/settings/general"];
+const ADMINS: [&str; 2] = ["/settings/users", "/settings/general"];
+
+/// The organisation's pages: the menu shows them to editors (an
+/// administrator of the organisation can be an editor); each page asks for
+/// the organisation's administrator itself.
+const ORG_PAGES: [&str; 2] = ["/settings/org", "/settings/import"];
 
 #[tokio::test]
 async fn each_role_sees_its_entries_in_order() {
@@ -60,10 +65,14 @@ async fn each_role_sees_its_entries_in_order() {
             last = at;
         }
         let admin = role == "admin";
+        let editor = role != "viewer";
         for href in ADMINS {
             assert_eq!(side_link(nav, href).is_some(), admin, "{role}: {href}");
         }
-        assert_eq!(nav.contains(">Manage</h2>"), admin, "{role}: {nav}");
+        for href in ORG_PAGES {
+            assert_eq!(side_link(nav, href).is_some(), editor, "{role}: {href}");
+        }
+        assert_eq!(nav.contains(">Manage</h2>"), editor, "{role}: {nav}");
         // The users page has the kit's name in the menu, the same as its
         // title.
         assert_eq!(nav.contains(">Users</span>"), admin, "{role}");
@@ -95,7 +104,7 @@ async fn the_current_page_is_marked() {
         let page = ada.get(path).await;
         assert_eq!(page.status, StatusCode::OK, "{path}: {}", page.body);
         let nav = side_nav(&page.body);
-        for href in EVERYONE.iter().chain(ADMINS.iter()) {
+        for href in EVERYONE.iter().chain(ADMINS.iter()).chain(ORG_PAGES.iter()) {
             let link = side_link(nav, href).unwrap();
             assert_eq!(
                 link.contains(r#"aria-current="page""#),

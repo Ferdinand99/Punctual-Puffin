@@ -28,7 +28,7 @@ use crate::Puffin;
 use crate::audit::Actor;
 use crate::db::parse_ts_at;
 use crate::entries::pages::TagChoice;
-use crate::org::ORG_ID;
+use crate::org::member_org;
 use crate::{org, period, projects, tags};
 
 /// How many events the zone page lists.
@@ -294,12 +294,14 @@ fn fatal(e: ZoneError) -> ApiError {
     }
 }
 
-/// Zone `id` if it is the signed-in person's.
+/// Zone `id` if it is the signed-in person's, in their own organisation
+/// (zones are personal: the organisation an instance administrator switched
+/// to does not matter here).
 async fn own_zone(core: &Core, user: &CurrentUser, id: i64) -> ApiResult<Zone> {
     let uid = user.id;
-    core.with_conn(move |c| super::get(c, id))
-        .await?
-        .filter(|z| z.user_id == uid && z.org_id == ORG_ID)
+    core.with_conn(move |c| Ok((super::get(c, id)?, member_org(c, uid)?)))
+        .await
+        .map(|(zone, own_org)| zone.filter(|z| z.user_id == uid && z.org_id == own_org))?
         .ok_or(ApiError::NotFound)
 }
 
@@ -307,10 +309,11 @@ async fn own_zone(core: &Core, user: &CurrentUser, id: i64) -> ApiResult<Zone> {
 /// zone's own even if it is.
 fn project_choices(
     conn: &Connection,
+    org_id: i64,
     selected: Option<i64>,
 ) -> rusqlite::Result<Vec<ProjectChoice>> {
-    let clients = crate::clients::names(conn, ORG_ID)?;
-    Ok(projects::list(conn, ORG_ID, true)?
+    let clients = crate::clients::names(conn, org_id)?;
+    Ok(projects::list(conn, org_id, true)?
         .into_iter()
         .filter(|p| !p.archived || Some(p.id) == selected)
         .map(|p| ProjectChoice {
@@ -419,13 +422,15 @@ async fn list_page(
     let uid = user.id;
     let rows = core
         .with_conn(move |c| {
-            let names: std::collections::HashMap<i64, String> = projects::list(c, ORG_ID, true)?
+            // Zones are the person's own: their organisation's projects.
+            let own_org = member_org(c, uid)?;
+            let names: std::collections::HashMap<i64, String> = projects::list(c, own_org, true)?
                 .into_iter()
                 .map(|p| (p.id, p.name))
                 .collect();
             Ok(super::list_for_user(c, uid)?
                 .into_iter()
-                .filter(|z| z.org_id == ORG_ID)
+                .filter(|z| z.org_id == own_org)
                 .map(|z| ZoneRow {
                     project: z
                         .project_id
@@ -468,6 +473,7 @@ async fn render_edit(
         None => i18n::t("zones.add").to_string(),
     };
     let selected = form.project_id;
+    let uid = user.id;
     let zone_id = stored.map(|z| z.id);
     let ticked = form.tag_ids.clone();
     let (projects, tag_choices, events) = core
@@ -477,7 +483,8 @@ async fn render_edit(
                 Some(id) => events(c, id, &tz)?,
                 None => Vec::new(),
             };
-            let tag_choices = tags::list(c, ORG_ID)?
+            let own_org = member_org(c, uid)?;
+            let tag_choices = tags::list(c, own_org)?
                 .into_iter()
                 .map(|t| TagChoice {
                     checked: ticked.contains(&t.id),
@@ -485,7 +492,7 @@ async fn render_edit(
                     name: t.name,
                 })
                 .collect();
-            Ok((project_choices(c, selected)?, tag_choices, events))
+            Ok((project_choices(c, own_org, selected)?, tag_choices, events))
         })
         .await?;
     let (ctx, jar) = PageCtx::build(core, Some(user), jar, title.clone(), "zones", "").await;

@@ -15,7 +15,7 @@ use punctual_puffin::calendar::{self, Block, MonthDay};
 use punctual_puffin::clock::ManualClock;
 use punctual_puffin::db::{ReviewReason, Source, Status};
 use punctual_puffin::entries::{self, Entry, EntryInput, EntryView};
-use punctual_puffin::org::{self, ORG_ID};
+use punctual_puffin::org::{self, DEFAULT_ORG_ID as ORG_ID};
 use punctual_puffin::period::{self, HolidayCalendar, IsoWeek};
 use punctual_puffin::projects::{self, Project, ProjectInput};
 use punctual_puffin::summary::AbsenceKind;

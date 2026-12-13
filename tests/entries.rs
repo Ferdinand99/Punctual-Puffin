@@ -21,7 +21,7 @@ use punctual_puffin::entries::timer::{StopReason, close_stale, start_timer, stop
 use punctual_puffin::entries::{
     self, Entry, EntryError, EntryInput, get, insert, list_range, running, update,
 };
-use punctual_puffin::org::{self, ORG_ID};
+use punctual_puffin::org::{self, DEFAULT_ORG_ID as ORG_ID};
 use punctual_puffin::period::{BreakError, BreakSpan};
 use punctual_puffin::projects::{self, ProjectInput};
 use rusqlite::Connection;

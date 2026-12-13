@@ -754,3 +754,519 @@ async fn a_person_whose_organisation_is_gone_works_in_the_first_one() {
     let res = carol.get(&format!("/entries?user={}", fx.alice)).await;
     assert_eq!(res.status, StatusCode::NOT_FOUND, "{}", res.body);
 }
+
+// ---------------------------------------------------------------------------
+// Task 4: settings, projects, clients, tags, import and the person's own
+// pages per organisation
+// ---------------------------------------------------------------------------
+
+/// A row of `table` (projects, clients or tags) in `org`; its id.
+async fn row_in(app: &App, table: &'static str, org: i64, name: &'static str) -> i64 {
+    db(app, move |c| {
+        c.execute(
+            &format!("INSERT INTO {table} (org_id, name) VALUES (?1, ?2)"),
+            rusqlite::params![org, name],
+        )?;
+        Ok(c.last_insert_rowid())
+    })
+    .await
+}
+
+async fn org_name(app: &App, org: i64) -> String {
+    db(app, move |c| {
+        c.query_row("SELECT name FROM organisations WHERE id = ?1", [org], |r| {
+            r.get(0)
+        })
+    })
+    .await
+}
+
+async fn set_language(app: &App, code: &'static str) {
+    db(app, move |c| {
+        vole_kit::db::settings::set(c, vole_kit::db::settings::LANGUAGE, code)
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_org_admin_who_is_an_editor_manages_their_own_org() {
+    let app = app().await;
+    let (_fx, _alice, mut bob, _carol) = fixture(&app).await;
+    let first = org_name(&app, 1).await;
+    assert_eq!(bob.get("/settings/org").await.status, StatusCode::OK);
+    let res = bob
+        .post(
+            "/settings/org",
+            &[
+                ("name", "Andre AS"),
+                ("max_timer_hours", "10"),
+                ("holiday_calendar", "no"),
+            ],
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    assert_eq!(org_name(&app, 2).await, "Andre AS");
+    assert_eq!(org_name(&app, 1).await, first);
+    // The change is audited in the organisation it was made in.
+    assert_eq!(
+        app.count(
+            "SELECT COUNT(*) FROM audit_log WHERE subject_kind = 'org' AND subject_id = 2
+                AND org_id = 2"
+        )
+        .await,
+        1
+    );
+    // The instance pages stay the instance administrator's.
+    assert_eq!(
+        bob.get("/settings/users").await.status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        bob.get("/settings/general").await.status,
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
+async fn the_org_page_has_no_time_zone_field() {
+    let app = app().await;
+    let (_fx, mut alice, mut bob, _carol) = fixture(&app).await;
+    for who in [&mut alice, &mut bob] {
+        let page = who.get("/settings/org").await;
+        assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+        assert!(!page.body.contains("name=\"timezone\""), "{}", page.body);
+    }
+    // A time zone sent anyway changes nothing: it is the instance's.
+    let before = db(&app, |c| punctual_puffin::org::timezone(c)).await;
+    let res = alice
+        .post("/settings/org", &[("timezone", "America/New_York")])
+        .await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    assert_eq!(
+        db(&app, |c| punctual_puffin::org::timezone(c)).await,
+        before
+    );
+}
+
+#[tokio::test]
+async fn an_editor_without_org_admin_cannot_open_org_settings() {
+    let app = app().await;
+    let (fx, _alice, _bob, mut carol) = fixture(&app).await;
+    assert_eq!(
+        carol.get("/settings/org").await.status,
+        StatusCode::FORBIDDEN
+    );
+    let res = carol.post("/settings/org", &[("name", "Mine")]).await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN);
+    let res = carol
+        .get(&format!("/settings/org/people/{}", fx.carol))
+        .await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        carol.get("/settings/import").await.status,
+        StatusCode::FORBIDDEN
+    );
+    assert_ne!(org_name(&app, 1).await, "Mine");
+}
+
+#[tokio::test]
+async fn an_org_admin_with_the_viewer_role_cannot_change_anything() {
+    let app = app().await;
+    let (_fx, _alice, _bob, _carol) = fixture(&app).await;
+    let mut vera = Web::new(&app, "vera", "viewer").await;
+    let id = uid(&app, "vera").await;
+    put_in_org(&app, id, 2, true).await;
+    assert_eq!(vera.get("/settings/org").await.status, StatusCode::OK);
+    let res = vera.post("/settings/org", &[("name", "Mine")]).await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN, "{}", res.body);
+    let res = vera
+        .post(&format!("/settings/org/people/{id}"), &[("target", "30")])
+        .await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN, "{}", res.body);
+    assert_eq!(org_name(&app, 2).await, "Andre");
+}
+
+#[tokio::test]
+async fn the_people_list_tells_org_admins_from_the_instance_administrator() {
+    let app = app().await;
+    let (_fx, mut alice, mut bob, _carol) = fixture(&app).await;
+    // The first organisation: alice is the instance administrator; carol is
+    // nothing special.
+    let page = alice.get("/settings/org").await;
+    assert!(page.body.contains(">Admin<"), "{}", page.body);
+    assert!(!page.body.contains("Organisation admin"), "{}", page.body);
+    // The second: bob administers it only.
+    let page = bob.get("/settings/org").await;
+    assert!(page.body.contains("Organisation admin"), "{}", page.body);
+    assert!(!page.body.contains(">Admin<"), "{}", page.body);
+    // Both languages.
+    set_language(&app, "nb").await;
+    let page = bob.get("/settings/org").await;
+    assert!(
+        page.body.contains("Admin for organisasjonen"),
+        "{}",
+        page.body
+    );
+    let page = alice.get("/settings/org").await;
+    assert!(page.body.contains(">Administrator<"), "{}", page.body);
+}
+
+#[tokio::test]
+async fn the_people_pages_only_know_the_scopes_people() {
+    let app = app().await;
+    let (fx, mut alice, mut bob, _carol) = fixture(&app).await;
+    // The admin page of a person of another organisation: not found, to read
+    // or to save (the target and vacation days stay as they were).
+    for path in [
+        format!("/settings/org/people/{}", fx.alice),
+        format!("/settings/org/people/{}", fx.carol),
+    ] {
+        assert_eq!(bob.get(&path).await.status, StatusCode::NOT_FOUND, "{path}");
+        let res = bob.post(&path, &[("target", "30")]).await;
+        assert_eq!(res.status, StatusCode::NOT_FOUND, "{path}");
+    }
+    assert_eq!(
+        alice
+            .get(&format!("/settings/org/people/{}", fx.bob))
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(app.count("SELECT COUNT(*) FROM member_targets").await, 0);
+    // Their own organisation's person works.
+    let own = format!("/settings/org/people/{}", fx.bob);
+    assert_eq!(bob.get(&own).await.status, StatusCode::OK);
+    let res = bob.post(&own, &[("target", "30")]).await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    assert_eq!(app.count("SELECT COUNT(*) FROM member_targets").await, 1);
+    // The instance administrator after the switch.
+    alice.post("/org/switch", &[("org", "2")]).await;
+    assert_eq!(alice.get(&own).await.status, StatusCode::OK);
+    assert_eq!(
+        alice
+            .get(&format!("/settings/org/people/{}", fx.carol))
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn lists_show_only_the_scopes_projects_clients_and_tags() {
+    let app = app().await;
+    let (_fx, mut alice, mut bob, _carol) = fixture(&app).await;
+    row_in(&app, "projects", 1, "Praksis").await;
+    row_in(&app, "projects", 2, "Kurs").await;
+    row_in(&app, "clients", 1, "Kunde A").await;
+    row_in(&app, "clients", 2, "Kunde B").await;
+    row_in(&app, "tags", 1, "hjemme").await;
+    row_in(&app, "tags", 2, "kveld").await;
+    for (path, mine, other) in [
+        ("/settings/projects", "Kurs", "Praksis"),
+        ("/settings/clients", "Kunde B", "Kunde A"),
+        ("/settings/tags", "kveld", "hjemme"),
+    ] {
+        let body = bob.get(path).await.body;
+        assert!(body.contains(mine) && !body.contains(other), "{path}");
+        let body = alice.get(path).await.body;
+        assert!(body.contains(other) && !body.contains(mine), "{path}");
+    }
+    // After the switch the administrator sees the other organisation's.
+    alice.post("/org/switch", &[("org", "2")]).await;
+    for (path, mine, other) in [
+        ("/settings/projects", "Kurs", "Praksis"),
+        ("/settings/clients", "Kunde B", "Kunde A"),
+        ("/settings/tags", "kveld", "hjemme"),
+    ] {
+        let body = alice.get(path).await.body;
+        assert!(body.contains(mine) && !body.contains(other), "{path}");
+    }
+}
+
+#[tokio::test]
+async fn new_projects_clients_and_tags_belong_to_the_scope() {
+    let app = app().await;
+    let (_fx, mut alice, mut bob, _carol) = fixture(&app).await;
+    let res = bob.post("/settings/clients", &[("name", "Kunde B")]).await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    let res = bob.post("/settings/tags", &[("name", "kveld")]).await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    let res = bob
+        .post("/settings/projects/new", &[("name", "Kurs")])
+        .await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    for table in ["projects", "clients", "tags"] {
+        let sql = format!("SELECT COUNT(*) FROM {table} WHERE org_id = 2");
+        let n = db(&app, move |c| c.query_row(&sql, [], |r| r.get::<_, i64>(0))).await;
+        assert_eq!(n, 1, "{table}");
+        let sql = format!("SELECT COUNT(*) FROM {table} WHERE org_id = 1");
+        let n = db(&app, move |c| c.query_row(&sql, [], |r| r.get::<_, i64>(0))).await;
+        assert_eq!(n, 0, "{table}");
+    }
+    // The administrator in the other organisation adds to that one.
+    alice.post("/org/switch", &[("org", "2")]).await;
+    let res = alice
+        .post("/settings/projects/new", &[("name", "Annet")])
+        .await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    assert_eq!(
+        app.count("SELECT COUNT(*) FROM projects WHERE org_id = 2 AND name = 'Annet'")
+            .await,
+        1
+    );
+    assert_eq!(
+        app.count("SELECT COUNT(*) FROM audit_log WHERE subject_kind = 'project' AND org_id = 2")
+            .await,
+        2
+    );
+}
+
+#[tokio::test]
+async fn another_orgs_projects_clients_and_tags_are_not_found() {
+    let app = app().await;
+    let (_fx, _alice, mut bob, _carol) = fixture(&app).await;
+    let p = row_in(&app, "projects", 1, "Praksis").await;
+    let k = row_in(&app, "clients", 1, "Kunde A").await;
+    let t = row_in(&app, "tags", 1, "hjemme").await;
+    for path in [
+        format!("/settings/projects/{p}"),
+        format!("/settings/projects/{p}/archive"),
+        format!("/settings/clients/{k}"),
+        format!("/settings/clients/{k}/archive"),
+        format!("/settings/tags/{t}"),
+        format!("/settings/tags/{t}/delete"),
+    ] {
+        let res = bob.post(&path, &[("name", "x")]).await;
+        assert_eq!(res.status, StatusCode::NOT_FOUND, "{path}");
+    }
+    assert_eq!(
+        bob.get(&format!("/settings/projects/{p}")).await.status,
+        StatusCode::NOT_FOUND
+    );
+    // A client of the other organisation is no client for a new project.
+    let ks = k.to_string();
+    let res = bob
+        .post(
+            "/settings/projects/new",
+            &[("name", "Kurs"), ("client_id", &ks)],
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", res.body);
+    assert_eq!(
+        app.count("SELECT COUNT(*) FROM projects WHERE org_id = 2")
+            .await,
+        0
+    );
+}
+
+#[tokio::test]
+async fn pins_are_the_persons_own_in_their_own_organisation() {
+    let app = app().await;
+    let (fx, mut alice, mut bob, _carol) = fixture(&app).await;
+    let first = row_in(&app, "projects", 1, "Praksis").await;
+    let second = row_in(&app, "projects", 2, "Kurs").await;
+    // Bob pins his organisation's project; the first organisation's is not
+    // found.
+    let res = bob
+        .post(&format!("/projects/{second}/pin"), &[("pinned", "true")])
+        .await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    let res = bob
+        .post(&format!("/projects/{first}/pin"), &[("pinned", "true")])
+        .await;
+    assert_eq!(res.status, StatusCode::NOT_FOUND, "{}", res.body);
+    assert_eq!(
+        app.count("SELECT COUNT(*) FROM pinned_projects WHERE project_id = 2")
+            .await,
+        1
+    );
+    // Alice, switched to the second organisation, cannot pin its project: a
+    // pin is hers, in hers. Her own organisation's still works.
+    alice.post("/org/switch", &[("org", "2")]).await;
+    let res = alice
+        .post(&format!("/projects/{second}/pin"), &[("pinned", "true")])
+        .await;
+    assert_eq!(res.status, StatusCode::NOT_FOUND, "{}", res.body);
+    let res = alice
+        .post(&format!("/projects/{first}/pin"), &[("pinned", "true")])
+        .await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    let page = alice.get("/settings/projects").await;
+    assert!(
+        !page.body.contains("/pin\""),
+        "no pin button in another organisation: {}",
+        page.body
+    );
+    assert_eq!(app.count("SELECT COUNT(*) FROM pinned_projects").await, 2);
+    let alice_id = fx.alice;
+    let hers = db(&app, move |c| {
+        c.query_row(
+            "SELECT COUNT(*) FROM pinned_projects WHERE user_id = ?1",
+            [alice_id],
+            |r| r.get::<_, i64>(0),
+        )
+    })
+    .await;
+    assert_eq!(hers, 1, "alice's pin");
+}
+
+#[tokio::test]
+async fn own_pages_stay_in_the_home_org_after_a_switch() {
+    let app = app().await;
+    let (fx, mut alice, mut bob, _carol) = fixture(&app).await;
+    let trening = row_in(&app, "projects", 1, "Trening").await;
+    row_in(&app, "projects", 2, "Kurs").await;
+    row_in(&app, "tags", 1, "hjemme").await;
+    row_in(&app, "tags", 2, "kveld").await;
+    // Alice's zone in organisation 1, bob's in 2, made through the pages.
+    let res = alice.post("/zones/new", &[("name", "Alices sone")]).await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    let res = bob.post("/zones/new", &[("name", "Bobs sone")]).await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    assert_eq!(
+        app.count("SELECT org_id FROM zones WHERE name = 'Bobs sone'")
+            .await,
+        2
+    );
+    alice.post("/org/switch", &[("org", "2")]).await;
+    let page = alice.get("/zones").await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    assert!(page.body.contains("Alices sone"), "{}", page.body);
+    assert!(!page.body.contains("Bobs sone"), "{}", page.body);
+    // The zone form offers the home organisation's projects and tags.
+    let page = alice.get("/zones/new").await;
+    assert!(page.body.contains("hjemme"), "{}", page.body);
+    assert!(!page.body.contains("kveld"), "{}", page.body);
+    let id = app
+        .count("SELECT id FROM zones WHERE name = 'Alices sone'")
+        .await;
+    assert_eq!(
+        alice.get(&format!("/zones/{id}")).await.status,
+        StatusCode::OK
+    );
+    // The person's own settings: the home organisation's projects.
+    let page = alice.get("/settings/me").await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    assert!(page.body.contains("Trening"), "{}", page.body);
+    assert!(!page.body.contains("Kurs"), "{}", page.body);
+    let res = alice
+        .post(
+            "/settings/me",
+            &[
+                ("workout_project_id", &trening.to_string()),
+                ("target", "37.5"),
+            ],
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    // Her settings are audited in her organisation, not the one she looks at.
+    let alice_id = fx.alice;
+    let (home, all) = db(&app, move |c| {
+        Ok((
+            c.query_row(
+                "SELECT COUNT(*) FROM audit_log WHERE subject_user_id = ?1 AND org_id = 1",
+                [alice_id],
+                |r| r.get::<_, i64>(0),
+            )?,
+            c.query_row(
+                "SELECT COUNT(*) FROM audit_log WHERE subject_user_id = ?1",
+                [alice_id],
+                |r| r.get::<_, i64>(0),
+            )?,
+        ))
+    })
+    .await;
+    assert!(home >= 1);
+    assert_eq!(home, all);
+    // The quick log for a workout is hers too.
+    let page = alice.get("/workouts/quick").await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    assert!(page.body.contains("Trening"), "{}", page.body);
+    assert!(!page.body.contains("Kurs"), "{}", page.body);
+}
+
+#[tokio::test]
+async fn a_person_in_another_org_has_working_own_pages() {
+    let app = app().await;
+    let (fx, _alice, mut bob, _carol) = fixture(&app).await;
+    let first = row_in(&app, "projects", 1, "Praksis").await;
+    let kurs = row_in(&app, "projects", 2, "Kurs").await;
+    // The settings page and saving it (these were 404 for anyone outside the
+    // first organisation).
+    let page = bob.get("/settings/me").await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    assert!(page.body.contains("Kurs") && !page.body.contains("Praksis"));
+    let res = bob
+        .post("/settings/me", &[("target", "30"), ("vacation_days", "20")])
+        .await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    assert_eq!(app.count("SELECT COUNT(*) FROM member_targets").await, 1);
+    assert!(
+        app.count("SELECT COUNT(*) FROM audit_log WHERE org_id = 2 AND subject_kind = 'member'")
+            .await
+            >= 1
+    );
+    assert_eq!(
+        app.count("SELECT COUNT(*) FROM audit_log WHERE org_id = 1 AND subject_kind = 'member'")
+            .await,
+        0
+    );
+    // A project of another organisation is no choice.
+    let res = bob
+        .post(
+            "/settings/me",
+            &[("workout_project_id", &first.to_string())],
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", res.body);
+    // The quick log: an entry in the person's organisation, on its project.
+    let fields = [
+        ("type", "running"),
+        ("date", "2026-12-14"),
+        ("start", "18:00"),
+        ("minutes", "45"),
+    ];
+    let mut with_project = fields.to_vec();
+    let kurs_id = kurs.to_string();
+    with_project.push(("project_id", &kurs_id));
+    let res = bob.post("/workouts/quick", &with_project).await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    assert_eq!(
+        app.count("SELECT COUNT(*) FROM time_entries WHERE org_id = 2 AND source = 'manual' AND start_at LIKE '2026-12-14%'")
+            .await,
+        1
+    );
+    // A project of another organisation: a fixable mistake, not an error.
+    let mut other = fields.to_vec();
+    let first_id = first.to_string();
+    other.push(("project_id", &first_id));
+    let res = bob.post("/workouts/quick", &other).await;
+    assert_eq!(res.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", res.body);
+    // The privacy page of the person is theirs, wherever they are.
+    let res = bob.get("/settings/me/delete").await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    let _ = fx;
+}
+
+#[tokio::test]
+async fn the_privacy_page_of_another_person_follows_the_scope() {
+    let app = app().await;
+    let (fx, mut alice, mut bob, _carol) = fixture(&app).await;
+    let bobs = format!("/settings/org/people/{}/delete-data", fx.bob);
+    let carols = format!("/settings/org/people/{}/delete-data", fx.carol);
+    // Not found across organisations, whoever asks (an editor with the org
+    // flag is no instance administrator).
+    assert_eq!(alice.get(&bobs).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(alice.post(&bobs, &[]).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(bob.get(&bobs).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(alice.get(&carols).await.status, StatusCode::OK);
+    alice.post("/org/switch", &[("org", "2")]).await;
+    assert_eq!(alice.get(&bobs).await.status, StatusCode::OK);
+    assert_eq!(alice.get(&carols).await.status, StatusCode::NOT_FOUND);
+    // Nothing was deleted by any of it.
+    assert_eq!(
+        app.count("SELECT COUNT(*) FROM time_entries").await,
+        2,
+        "the entries are all still there"
+    );
+}

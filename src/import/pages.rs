@@ -29,16 +29,18 @@ use super::{
 };
 use crate::Puffin;
 use crate::audit::Actor;
-use crate::org::{self, ORG_ID};
+use crate::org;
 use crate::period;
+use crate::scope::OrgScope;
 
-/// The settings tab "Import" (administrators).
+/// The settings tab "Import". Editors see it; the pages are for the
+/// administrators of the organisation and refuse everyone else.
 pub const TAB: SettingsTab = SettingsTab {
     id: "import",
     href: "/settings/import",
     label: "import.title",
     icon: "upload",
-    access: TabAccess::Admins,
+    access: TabAccess::Editors,
 };
 
 /// The routes of the import pages. The upload may be up to
@@ -139,12 +141,13 @@ struct UploadPage {
 async fn render_upload(
     core: &Core,
     user: &CurrentUser,
+    org_id: i64,
     jar: &SignedCookieJar,
     error: String,
 ) -> ApiResult<(SignedCookieJar, HtmlTemplate<UploadPage>)> {
     let tz = time_zone(core).await?;
     let runs = core
-        .with_conn(|c| super::recent_runs(c, ORG_ID, 10))
+        .with_conn(move |c| super::recent_runs(c, org_id, 10))
         .await?
         .into_iter()
         .map(|r| RunRow {
@@ -178,20 +181,22 @@ async fn render_upload(
 async fn upload_page(
     State(core): State<Core>,
     user: CurrentUser,
+    scope: OrgScope,
     jar: SignedCookieJar,
 ) -> ApiResult<impl IntoResponse> {
-    user.require_admin()?;
-    render_upload(&core, &user, &jar, String::new()).await
+    scope.require_org_admin()?;
+    render_upload(&core, &user, scope.id(), &jar, String::new()).await
 }
 
 async fn upload_error(
     core: &Core,
     user: &CurrentUser,
+    org_id: i64,
     jar: &SignedCookieJar,
     status: StatusCode,
     error: String,
 ) -> ApiResult<Response> {
-    let page = render_upload(core, user, jar, error).await?;
+    let page = render_upload(core, user, org_id, jar, error).await?;
     Ok((status, page).into_response())
 }
 
@@ -200,14 +205,25 @@ async fn upload(
     State(core): State<Core>,
     Extension(puffin): Extension<Puffin>,
     user: CurrentUser,
+    scope: OrgScope,
     jar: SignedCookieJar,
     mut form: Multipart,
 ) -> ApiResult<Response> {
-    user.require_admin()?;
+    scope.require_org_admin()?;
+    crate::access::require_write(&user)?;
+    let org_id = scope.id();
     // One upload is received and read at a time (memory stays bounded).
     let Some(_reading) = puffin.imports.reading() else {
         let text = i18n::t("import.err_busy").to_string();
-        return upload_error(&core, &user, &jar, StatusCode::SERVICE_UNAVAILABLE, text).await;
+        return upload_error(
+            &core,
+            &user,
+            org_id,
+            &jar,
+            StatusCode::SERVICE_UNAVAILABLE,
+            text,
+        )
+        .await;
     };
     let mut file: Option<(String, Bytes)> = None;
     loop {
@@ -224,7 +240,7 @@ async fn upload(
                 } else {
                     i18n::t("import.err_upload").to_string()
                 };
-                return upload_error(&core, &user, &jar, status, text).await;
+                return upload_error(&core, &user, org_id, &jar, status, text).await;
             }
         };
         if field.name() != Some("file") {
@@ -243,13 +259,21 @@ async fn upload(
                 } else {
                     i18n::t("import.err_upload").to_string()
                 };
-                return upload_error(&core, &user, &jar, status, text).await;
+                return upload_error(&core, &user, org_id, &jar, status, text).await;
             }
         }
     }
     let Some((name, bytes)) = file.filter(|(_, b)| !b.is_empty()) else {
         let text = i18n::t("import.err_no_file").to_string();
-        return upload_error(&core, &user, &jar, StatusCode::UNPROCESSABLE_ENTITY, text).await;
+        return upload_error(
+            &core,
+            &user,
+            org_id,
+            &jar,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            text,
+        )
+        .await;
     };
     let parsed = tokio::task::spawn_blocking(move || solidtime::parse(&bytes))
         .await
@@ -257,17 +281,33 @@ async fn upload(
     match parsed {
         Ok(bundle) => match puffin
             .imports
-            .put(user.id, puffin.clock.now(), &name, bundle)
+            .put(user.id, org_id, puffin.clock.now(), &name, bundle)
         {
             Some(id) => Ok(Redirect::to(&format!("/settings/import/{id}")).into_response()),
             None => {
                 let text = i18n::t("import.err_busy").to_string();
-                upload_error(&core, &user, &jar, StatusCode::SERVICE_UNAVAILABLE, text).await
+                upload_error(
+                    &core,
+                    &user,
+                    org_id,
+                    &jar,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    text,
+                )
+                .await
             }
         },
         Err(e) => {
             let text = error_text(&e);
-            upload_error(&core, &user, &jar, StatusCode::UNPROCESSABLE_ENTITY, text).await
+            upload_error(
+                &core,
+                &user,
+                org_id,
+                &jar,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                text,
+            )
+            .await
         }
     }
 }
@@ -390,6 +430,7 @@ fn totals(bundle: &Bundle) -> Vec<ReportLine> {
 async fn render_map(
     core: &Core,
     user: &CurrentUser,
+    org_id: i64,
     jar: &SignedCookieJar,
     upload: &Upload,
     mapping: &Mapping,
@@ -402,8 +443,8 @@ async fn render_map(
     let (people, before) = core
         .with_conn(move |c| {
             org::ensure_members(c)?;
-            let people = org::members(c, ORG_ID)?;
-            let before = super::imported_before(c, ORG_ID, &sha)?;
+            let people = org::members(c, org_id)?;
+            let before = super::imported_before(c, org_id, &sha)?;
             Ok((people, before))
         })
         .await?;
@@ -463,14 +504,18 @@ async fn render_map(
 }
 
 /// The upload, or the answer for one that is gone (expired, imported, or
-/// someone else's): back to the upload page with a message.
+/// someone else's): back to the upload page with a message. An upload made
+/// in another organisation is "not found", like anything else of another
+/// organisation.
 fn find_upload(
     puffin: &Puffin,
     user: &CurrentUser,
+    scope: &OrgScope,
     jar: SignedCookieJar,
     id: &str,
 ) -> Result<Upload, Response> {
     match puffin.imports.get(id, user.id, puffin.clock.now()) {
+        Some(upload) if upload.org_id != scope.id() => Err(ApiError::NotFound.into_response()),
         Some(upload) => Ok(upload),
         None => {
             let jar = flash(jar, "error", i18n::t("import.gone"));
@@ -483,11 +528,13 @@ async fn map_page(
     State(core): State<Core>,
     Extension(puffin): Extension<Puffin>,
     user: CurrentUser,
+    scope: OrgScope,
     jar: SignedCookieJar,
     Path(id): Path<String>,
 ) -> ApiResult<Response> {
-    user.require_admin()?;
-    let upload = match find_upload(&puffin, &user, jar.clone(), &id) {
+    scope.require_org_admin()?;
+    let org_id = scope.id();
+    let upload = match find_upload(&puffin, &user, &scope, jar.clone(), &id) {
         Ok(u) => u,
         Err(res) => return Ok(res),
     };
@@ -495,13 +542,14 @@ async fn map_page(
         Some(m) => m.clone(),
         None => {
             let bundle = upload.bundle.clone();
-            core.with_conn(move |c| super::default_mapping(c, ORG_ID, &bundle))
+            core.with_conn(move |c| super::default_mapping(c, org_id, &bundle))
                 .await?
         }
     };
     let page = render_map(
         &core,
         &user,
+        org_id,
         &jar,
         &upload,
         &mapping,
@@ -550,11 +598,11 @@ fn read_mapping(body: &[u8], bundle: &Bundle, people: &[i64]) -> Result<Mapping,
 }
 
 /// The active people one can link a member to.
-async fn people_ids(core: &Core) -> ApiResult<Vec<i64>> {
+async fn people_ids(core: &Core, org_id: i64) -> ApiResult<Vec<i64>> {
     Ok(core
-        .with_conn(|c| {
+        .with_conn(move |c| {
             org::ensure_members(c)?;
-            org::members(c, ORG_ID)
+            org::members(c, org_id)
         })
         .await?
         .into_iter()
@@ -565,10 +613,12 @@ async fn people_ids(core: &Core) -> ApiResult<Vec<i64>> {
 /// Shows what the import would do with `mapping`, and keeps the mapping:
 /// the import button imports with exactly this one. `changed`: the selects
 /// were changed after the last summary, which the page says.
+#[allow(clippy::too_many_arguments)]
 async fn summary(
     core: &Core,
     puffin: &Puffin,
     user: &CurrentUser,
+    org_id: i64,
     jar: &SignedCookieJar,
     upload: &Upload,
     mapping: Mapping,
@@ -577,7 +627,7 @@ async fn summary(
     let now = puffin.clock.now();
     let (bundle, m) = (upload.bundle.clone(), mapping.clone());
     let preview = core
-        .with_conn(move |c| Ok(super::preview(c, now, ORG_ID, &bundle, &m)))
+        .with_conn(move |c| Ok(super::preview(c, now, org_id, &bundle, &m)))
         .await?;
     match preview {
         Ok(report) => {
@@ -592,6 +642,7 @@ async fn summary(
             let page = render_map(
                 core,
                 user,
+                org_id,
                 jar,
                 upload,
                 &mapping,
@@ -605,8 +656,18 @@ async fn summary(
         Err(ImportError::Db(e)) => Err(ApiError::internal(e)),
         Err(e) => {
             let text = error_text(&e);
-            let page =
-                render_map(core, user, jar, upload, &mapping, None, text, String::new()).await?;
+            let page = render_map(
+                core,
+                user,
+                org_id,
+                jar,
+                upload,
+                &mapping,
+                None,
+                text,
+                String::new(),
+            )
+            .await?;
             Ok((StatusCode::UNPROCESSABLE_ENTITY, page).into_response())
         }
     }
@@ -617,16 +678,28 @@ async fn summary(
 async fn posted_mapping(
     core: &Core,
     user: &CurrentUser,
+    org_id: i64,
     jar: &SignedCookieJar,
     upload: &Upload,
     body: &[u8],
 ) -> ApiResult<Result<Mapping, Response>> {
-    let people = people_ids(core).await?;
+    let people = people_ids(core, org_id).await?;
     match read_mapping(body, &upload.bundle, &people) {
         Ok(m) => Ok(Ok(m)),
         Err(m) => {
             let text = i18n::t("import.err_unknown_person").to_string();
-            let page = render_map(core, user, jar, upload, &m, None, text, String::new()).await?;
+            let page = render_map(
+                core,
+                user,
+                org_id,
+                jar,
+                upload,
+                &m,
+                None,
+                text,
+                String::new(),
+            )
+            .await?;
             Ok(Err((StatusCode::UNPROCESSABLE_ENTITY, page).into_response()))
         }
     }
@@ -638,20 +711,23 @@ async fn check(
     State(core): State<Core>,
     Extension(puffin): Extension<Puffin>,
     user: CurrentUser,
+    scope: OrgScope,
     jar: SignedCookieJar,
     Path(id): Path<String>,
     body: Bytes,
 ) -> ApiResult<Response> {
-    user.require_admin()?;
-    let upload = match find_upload(&puffin, &user, jar.clone(), &id) {
+    scope.require_org_admin()?;
+    crate::access::require_write(&user)?;
+    let org_id = scope.id();
+    let upload = match find_upload(&puffin, &user, &scope, jar.clone(), &id) {
         Ok(u) => u,
         Err(res) => return Ok(res),
     };
-    let mapping = match posted_mapping(&core, &user, &jar, &upload, &body).await? {
+    let mapping = match posted_mapping(&core, &user, org_id, &jar, &upload, &body).await? {
         Ok(m) => m,
         Err(res) => return Ok(res),
     };
-    summary(&core, &puffin, &user, &jar, &upload, mapping, false).await
+    summary(&core, &puffin, &user, org_id, &jar, &upload, mapping, false).await
 }
 
 /// Imports, once, with the mapping in the form, when it is the one the
@@ -661,22 +737,25 @@ async fn apply(
     State(core): State<Core>,
     Extension(puffin): Extension<Puffin>,
     user: CurrentUser,
+    scope: OrgScope,
     jar: SignedCookieJar,
     Path(id): Path<String>,
     body: Bytes,
 ) -> ApiResult<Response> {
-    user.require_admin()?;
+    scope.require_org_admin()?;
+    crate::access::require_write(&user)?;
+    let org_id = scope.id();
     let now = puffin.clock.now();
-    let upload = match find_upload(&puffin, &user, jar.clone(), &id) {
+    let upload = match find_upload(&puffin, &user, &scope, jar.clone(), &id) {
         Ok(u) => u,
         Err(res) => return Ok(res),
     };
-    let mapping = match posted_mapping(&core, &user, &jar, &upload, &body).await? {
+    let mapping = match posted_mapping(&core, &user, org_id, &jar, &upload, &body).await? {
         Ok(m) => m,
         Err(res) => return Ok(res),
     };
     if upload.mapping.as_ref() != Some(&mapping) {
-        return summary(&core, &puffin, &user, &jar, &upload, mapping, true).await;
+        return summary(&core, &puffin, &user, org_id, &jar, &upload, mapping, true).await;
     }
     // Taken out before the import, so a second click cannot import twice.
     if puffin.imports.take(&id, user.id, now).is_none() {
@@ -687,9 +766,9 @@ async fn apply(
     let bundle = upload.bundle.clone();
     let result = core
         .with_conn(move |c| {
-            let result = super::apply(c, now, actor, ORG_ID, &bundle, &mapping);
+            let result = super::apply(c, now, actor, org_id, &bundle, &mapping);
             if let Err(e) = &result {
-                super::record_failure(c, now, actor, ORG_ID, &bundle.file_sha256, &e.to_string())?;
+                super::record_failure(c, now, actor, org_id, &bundle.file_sha256, &e.to_string())?;
             }
             Ok(result)
         })
@@ -702,7 +781,15 @@ async fn apply(
         Err(ImportError::Db(e)) => Err(ApiError::internal(e)),
         Err(e) => {
             let text = error_text(&e);
-            upload_error(&core, &user, &jar, StatusCode::UNPROCESSABLE_ENTITY, text).await
+            upload_error(
+                &core,
+                &user,
+                org_id,
+                &jar,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                text,
+            )
+            .await
         }
     }
 }
@@ -723,13 +810,15 @@ struct DonePage {
 async fn run_page(
     State(core): State<Core>,
     user: CurrentUser,
+    scope: OrgScope,
     jar: SignedCookieJar,
     Path(run): Path<i64>,
 ) -> ApiResult<Response> {
-    user.require_admin()?;
+    scope.require_org_admin()?;
+    let org_id = scope.id();
     let tz = time_zone(&core).await?;
     let found: Option<ImportRun> = core
-        .with_conn(move |c| super::get_run(c, ORG_ID, run))
+        .with_conn(move |c| super::get_run(c, org_id, run))
         .await?;
     let Some(found) = found else {
         return Err(ApiError::NotFound);

@@ -32,7 +32,7 @@ use crate::Puffin;
 use crate::absences;
 use crate::audit::{Actor, Subject, record_at};
 use crate::db::write;
-use crate::org::{self, DEFAULT_VACATION_DAYS, ORG_ID, Org};
+use crate::org::{self, DEFAULT_VACATION_DAYS, Org};
 use crate::period;
 use crate::projects::{self, Project, ProjectError};
 
@@ -673,13 +673,14 @@ async fn render(
 ) -> ApiResult<(SignedCookieJar, HtmlTemplate<MePage>)> {
     let workout = form.workout_project_id;
     let uid = user.id;
+    let org_id = org.id;
     let (all, (steps, years)) = core
         .with_conn(move |c| {
-            let mut all = projects::list(c, ORG_ID, false)?;
+            let mut all = projects::list(c, org_id, false)?;
             // An archived workout project stays in its picker.
             if let Some(pid) = workout
                 && !all.iter().any(|p| p.id == pid)
-                && let Some(p) = projects::get(c, ORG_ID, pid)?
+                && let Some(p) = projects::get(c, org_id, pid)?
             {
                 all.push(p);
             }
@@ -744,9 +745,13 @@ async fn render(
     ))
 }
 
-/// The organisation and the local date now.
-async fn today_of(core: &Core, puffin: &Puffin) -> ApiResult<(Org, civil::Date)> {
-    let org = core.with_conn(|c| org::org(c, org::ORG_ID)).await?;
+/// The person's own organisation (not the one an instance administrator
+/// switched to: the settings page is about the person) and the local date
+/// now.
+async fn today_of(core: &Core, puffin: &Puffin, uid: i64) -> ApiResult<(Org, civil::Date)> {
+    let org = core
+        .with_conn(move |c| org::org(c, org::member_org(c, uid)?))
+        .await?;
     let today = period::local_date(puffin.clock.now(), &period::tz_of(&org));
     Ok((org, today))
 }
@@ -758,7 +763,7 @@ async fn page(
     jar: SignedCookieJar,
 ) -> ApiResult<impl IntoResponse> {
     let uid = user.id;
-    let (org, today) = today_of(&core, &puffin).await?;
+    let (org, today) = today_of(&core, &puffin, uid).await?;
     let org_id = org.id;
     let stored = core.with_conn(move |c| load(c, org_id, uid, today)).await?;
     render(&core, &user, &jar, &org, today, MeForm::of(&stored)).await
@@ -774,7 +779,7 @@ async fn submit(
     crate::access::require_write(&user)?;
     let now = puffin.clock.now();
     let uid = user.id;
-    let (org, today) = today_of(&core, &puffin).await?;
+    let (org, today) = today_of(&core, &puffin, uid).await?;
     let org_id = org.id;
     let stored = core.with_conn(move |c| load(c, org_id, uid, today)).await?;
     let (mut form, wanted) = read_form(&body, &stored);

@@ -10,7 +10,7 @@ use punctual_puffin::db::{ReviewReason, Source, Status, parse_ts, ts};
 use punctual_puffin::entries::{self, EntryError, EntryInput};
 use punctual_puffin::hooks::keys::{self, HookKind};
 use punctual_puffin::me;
-use punctual_puffin::org::{self, ORG_ID};
+use punctual_puffin::org::{self, DEFAULT_ORG_ID as ORG_ID};
 use punctual_puffin::privacy;
 use punctual_puffin::summary::AbsenceKind;
 use punctual_puffin::zones::{self, ZoneError, ZoneInput};

@@ -17,7 +17,7 @@ use punctual_puffin::audit::Actor;
 use punctual_puffin::clock::ManualClock;
 use punctual_puffin::db::Source;
 use punctual_puffin::entries::{self, EntryInput};
-use punctual_puffin::org::{self, ORG_ID};
+use punctual_puffin::org::{self, DEFAULT_ORG_ID as ORG_ID};
 use punctual_puffin::period::{self, IsoWeek};
 use punctual_puffin::projects::{self, ProjectInput};
 use punctual_puffin::summary::{self, AbsenceKind};

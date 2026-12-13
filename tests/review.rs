@@ -16,7 +16,7 @@ use punctual_puffin::clock::ManualClock;
 use punctual_puffin::db::{ReviewReason, Source, Status};
 use punctual_puffin::entries::breaks::breaks_for;
 use punctual_puffin::entries::{self, Entry, EntryInput};
-use punctual_puffin::org::{self, ORG_ID};
+use punctual_puffin::org::{self, DEFAULT_ORG_ID as ORG_ID};
 use punctual_puffin::period::{HolidayCalendar, IsoWeek};
 use punctual_puffin::review::{self, ReviewError};
 use punctual_puffin::summary::AbsenceKind;
@@ -592,36 +592,20 @@ async fn approve_week_clears_auto_closed() {
 }
 
 #[tokio::test]
-async fn org_timezone_change_validated() {
+async fn the_org_page_no_longer_sets_the_time_zone() {
     let app = app().await;
     let mut admin = Web::new(&app, "root", "admin").await;
-    let res = admin
-        .post("/settings/org", &[("timezone", "Mars/Olympus")])
-        .await;
-    assert_eq!(res.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", res.body);
-    assert!(res.body.contains("Pick a time zone"), "{}", res.body);
-    let res = admin
-        .post("/settings/org", &[("timezone", "America/New_York")])
-        .await;
-    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
-    let tz = db(&app, |c| org::org(c, ORG_ID)).await.timezone;
-    assert_eq!(tz, "America/New_York");
-    let res = admin
-        .post("/settings/org", &[("timezone", "Europe/Oslo")])
-        .await;
-    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
-    // The kit's setting follows.
-    let kit: Option<String> = db(&app, |c| {
-        vole_kit::db::settings::get(c, vole_kit::db::settings::TIMEZONE)
-    })
-    .await;
-    assert_eq!(kit.as_deref(), Some("Europe/Oslo"));
+    let before = db(&app, |c| org::org(c, ORG_ID)).await.timezone;
+    // The zone is the instance's (Settings, General): a field sent to the
+    // organisation page is not read, whatever it says.
+    for zone in ["Mars/Olympus", "America/New_York"] {
+        let res = admin.post("/settings/org", &[("timezone", zone)]).await;
+        assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    }
+    assert_eq!(db(&app, |c| org::org(c, ORG_ID)).await.timezone, before);
+    // Nothing changed, so nothing was audited.
     let log = db(&app, |c| for_subject(c, Subject::Org(1))).await;
-    assert_eq!(log.len(), 2);
-    assert_eq!(
-        log[1].before.as_ref().unwrap()["timezone"],
-        "America/New_York"
-    );
+    assert!(log.is_empty(), "{log:?}");
 }
 
 // ---------------------------------------------------------------------------
@@ -646,8 +630,13 @@ async fn org_settings_are_admin_only_and_checked() {
     assert!(page.body.contains("bob"), "{}", page.body);
     let tab = admin.get("/settings/me").await;
     assert!(tab.body.contains(r#"href="/settings/org""#), "{}", tab.body);
+    // Editors see the tab (the page asks for an administrator of the
+    // organisation); a viewer does not.
     let member_tab = bob.get("/settings/me").await;
-    assert!(!member_tab.body.contains(r#"href="/settings/org""#));
+    assert!(member_tab.body.contains(r#"href="/settings/org""#));
+    let mut vera = Web::new(&app, "vera", "viewer").await;
+    let viewer_tab = vera.get("/settings/me").await;
+    assert!(!viewer_tab.body.contains(r#"href="/settings/org""#));
 
     let res = admin
         .post(
@@ -1542,7 +1531,6 @@ async fn the_admins_person_form_leaves_the_persons_own_settings() {
 #[tokio::test]
 async fn the_time_zone_is_the_kits_setting() {
     let app = app().await;
-    let mut admin = Web::new(&app, "root", "admin").await;
     db(&app, |c| {
         vole_kit::db::settings::set(c, vole_kit::db::settings::TIMEZONE, "America/New_York")
     })
@@ -1550,13 +1538,6 @@ async fn the_time_zone_is_the_kits_setting() {
     assert_eq!(
         db(&app, |c| org::org(c, ORG_ID)).await.timezone,
         "America/New_York"
-    );
-    let page = admin.get("/settings/org").await;
-    assert!(
-        page.body
-            .contains(r#"<option value="America/New_York" selected>"#),
-        "{}",
-        page.body
     );
     let gone = app
         .puffin
@@ -1958,8 +1939,9 @@ async fn undo_is_refused_after_the_app_changed_it() {
     assert!(entry(&app, id).await.unwrap().end.is_some());
 }
 
-/// Nit N5: a kit administrator whose member row is in another organisation
-/// does not reach this organisation's settings or people.
+/// Nit N5: an administrator whose member row is in another organisation
+/// works in that organisation (the settings of it are his), and does not
+/// reach this organisation's settings or people.
 #[tokio::test]
 async fn an_admin_of_another_organisation_does_not_reach_these_settings() {
     let app = app().await;
@@ -1980,11 +1962,19 @@ async fn an_admin_of_another_organisation_does_not_reach_these_settings() {
         )
         .await;
     assert_eq!(res.status, StatusCode::SEE_OTHER);
+    let first = db(&app, |c| org::org(c, ORG_ID)).await;
     let before = fingerprint(&app).await;
+    // The people of the first organisation are not his to see or change.
     let person = format!("/settings/org/people/{b}");
-    for path in ["/settings/org", person.as_str()] {
-        assert_eq!(dave.get(path).await.status, StatusCode::NOT_FOUND, "{path}");
-    }
+    assert_eq!(dave.get(&person).await.status, StatusCode::NOT_FOUND);
+    let res = dave.post(&person, &[("target", "10")]).await;
+    assert_eq!(res.status, StatusCode::NOT_FOUND);
+    assert_eq!(before, fingerprint(&app).await);
+    // The organisation page is his own organisation's, with its people.
+    let page = dave.get("/settings/org").await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    assert!(page.body.contains("dave"), "{}", page.body);
+    assert!(!page.body.contains("bob"), "{}", page.body);
     let res = dave
         .post(
             "/settings/org",
@@ -1996,10 +1986,10 @@ async fn an_admin_of_another_organisation_does_not_reach_these_settings() {
             ],
         )
         .await;
-    assert_eq!(res.status, StatusCode::NOT_FOUND);
-    let res = dave.post(&person, &[("target", "10")]).await;
-    assert_eq!(res.status, StatusCode::NOT_FOUND);
-    assert_eq!(before, fingerprint(&app).await);
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    // It changed his organisation, not the first one.
+    assert_eq!(db(&app, |c| org::org(c, 2)).await.name, "Taken");
+    assert_eq!(db(&app, |c| org::org(c, ORG_ID)).await, first);
 }
 
 /// Nit N6: a viewer's settings are shown read-only, and their review list

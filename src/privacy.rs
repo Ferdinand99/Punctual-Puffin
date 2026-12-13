@@ -53,7 +53,8 @@ use vole_kit::state::Core;
 use crate::Puffin;
 use crate::audit::{Actor, Subject, record_at};
 use crate::db::{ts, write};
-use crate::org::{self, ORG_ID};
+use crate::org;
+use crate::scope::OrgScope;
 use crate::zones::machine;
 
 // ---------------------------------------------------------------------------
@@ -561,13 +562,14 @@ struct Person {
     username: String,
 }
 
-/// Person `id` in the organisation, if there is one.
-fn person(conn: &Connection, id: i64) -> rusqlite::Result<Option<Person>> {
+/// Person `id` when they are a member of organisation `org_id`; `None` for
+/// anyone else.
+fn person(conn: &Connection, org_id: i64, id: i64) -> rusqlite::Result<Option<Person>> {
     let Some(user) = kit_users::get_user(conn, id)? else {
         return Ok(None);
     };
     let member = org::ensure_member(conn, id)?;
-    Ok((member.org_id == ORG_ID).then_some(Person {
+    Ok((member.org_id == org_id).then_some(Person {
         id,
         name: member.display_name,
         username: user.username,
@@ -805,27 +807,26 @@ async fn submit(
 /// The signed-in person themself.
 async fn me(core: &Core, user: &CurrentUser) -> ApiResult<Person> {
     let id = user.id;
-    core.with_conn(move |c| person(c, id))
+    // The person's own organisation, whichever one an instance
+    // administrator has switched to.
+    core.with_conn(move |c| person(c, org::member_org(c, id)?, id))
         .await?
         .ok_or(ApiError::NotFound)
 }
 
-/// Person `id`, for an administrator of their organisation.
-async fn for_admin(core: &Core, user: &CurrentUser, id: i64) -> ApiResult<Person> {
+/// Person `id`, for an instance administrator, when they are a member of
+/// the organisation the request works in. Anyone else is "not found".
+async fn for_admin(
+    core: &Core,
+    user: &CurrentUser,
+    scope: &OrgScope,
+    id: i64,
+) -> ApiResult<Person> {
     user.require_admin()?;
-    let admin = user.id;
-    let (same_org, who) = core
-        .with_conn(move |c| {
-            Ok((
-                org::ensure_member(c, admin)?.org_id == ORG_ID,
-                person(c, id)?,
-            ))
-        })
-        .await?;
-    if !same_org {
-        return Err(ApiError::Forbidden);
-    }
-    who.ok_or(ApiError::NotFound)
+    let org_id = scope.id();
+    core.with_conn(move |c| person(c, org_id, id))
+        .await?
+        .ok_or(ApiError::NotFound)
 }
 
 async fn my_page(
@@ -853,10 +854,11 @@ async fn my_submit(
 async fn person_page(
     State(core): State<Core>,
     user: CurrentUser,
+    scope: OrgScope,
     jar: SignedCookieJar,
     Path(id): Path<i64>,
 ) -> ApiResult<impl IntoResponse> {
-    let who = for_admin(&core, &user, id).await?;
+    let who = for_admin(&core, &user, &scope, id).await?;
     render(&core, &user, &jar, who, Typed::default()).await
 }
 
@@ -864,10 +866,11 @@ async fn person_submit(
     State(core): State<Core>,
     Extension(puffin): Extension<Puffin>,
     user: CurrentUser,
+    scope: OrgScope,
     jar: SignedCookieJar,
     Path(id): Path<i64>,
     body: Bytes,
 ) -> ApiResult<Response> {
-    let who = for_admin(&core, &user, id).await?;
+    let who = for_admin(&core, &user, &scope, id).await?;
     submit(&core, &puffin, &user, jar, who, &body).await
 }

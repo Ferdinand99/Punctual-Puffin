@@ -92,7 +92,7 @@ Each flag has an environment variable. Everything else is set in the app.
 | `PUFFIN_SETUP_TOKEN` | | (random, logged at the first start) | `/setup` only opens with `?token=<value>` until the first administrator exists. |
 | `PUFFIN_SETUP_OPEN` | | off | `1`: `/setup` needs no token (scripted installs). |
 | `PUID` / `PGID` | | `1000` / `1000` | The user the app runs as in the container. The data folder is handed to it at start. |
-| `TZ` | | UTC | The time zone of log timestamps. The pages use the organisation's time zone (Settings → Organisation). |
+| `TZ` | | UTC | The time zone of log timestamps. The pages use the instance's time zone (Settings → General). |
 | `RUST_LOG` | | `info` | Log filter, such as `info,punctual_puffin=debug`. |
 
 ## Reaching Puffin
@@ -111,9 +111,9 @@ password. The webhooks only take requests with a webhook key, and they are rate 
 
 ## After the first sign-in
 
-1. **Settings → General**: the site name and the public URL.
-2. **Settings → Organisation**: the name, the time zone (days, weeks and midnight follow it), the public holiday
-   calendar (Norway or none), the longest timer, and whether administrators see everyone's time.
+1. **Settings → General**: the site name, the public URL and the time zone (days, weeks and midnight follow it).
+2. **Settings → Organisation**: the name, the public holiday calendar (Norway or none), the longest timer, and
+   whether administrators see everyone's time.
 3. **Settings → Users**: add the other people. Roles are admin, editor and viewer (a viewer can read but not change).
    Then set each person's weekly target and vacation days under **Settings → Organisation → People**, or let each
    person do it under **Settings → Me**.

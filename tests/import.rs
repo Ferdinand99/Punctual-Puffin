@@ -19,7 +19,7 @@ use punctual_puffin::clock::ManualClock;
 use punctual_puffin::db::{MIGRATIONS, ReviewReason, Source, Status};
 use punctual_puffin::entries::{self, EntryInput};
 use punctual_puffin::import::{self, Bundle, ImportError, ImportReport, Mapping, solidtime};
-use punctual_puffin::org::{self, ORG_ID};
+use punctual_puffin::org::{self, DEFAULT_ORG_ID as ORG_ID};
 use punctual_puffin::summary;
 use rusqlite::{Connection, params};
 use vole_kit::db::migrate::{self, MigrationError, MigrationSet, apply_migrations_with};
@@ -1865,4 +1865,111 @@ async fn an_import_audits_in_the_org_it_runs_in() {
         all, in_second,
         "every project row is in the importing organisation"
     );
+}
+
+// ---------------------------------------------------------------------------
+// The pages in more than one organisation
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn an_upload_is_not_used_in_another_org() {
+    let app = app().await;
+    let alice = add_user(&app, "alice@example.com", "editor").await;
+    let mut admin = Web::new(&app, "admin", "admin").await;
+    let second = add_org(&app, "Andre").await;
+    // The upload is made in the first organisation.
+    let res = admin.send(multipart(&Export::standard().zip(), true)).await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    let map_url = res.header("location").to_string();
+    assert_eq!(admin.get(&map_url).await.status, StatusCode::OK);
+    // The administrator switches to the second organisation: the upload is
+    // not found there, to read, to check or to use.
+    let res = admin
+        .post("/org/switch", &[("org", &second.to_string())])
+        .await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER);
+    let alice_field = format!("m-{}", member(1));
+    let value = alice.to_string();
+    let form = [(alice_field.as_str(), value.as_str())];
+    assert_eq!(admin.get(&map_url).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        admin.post(&map_url, &form).await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        admin.post(&format!("{map_url}/apply"), &form).await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(app.count("SELECT COUNT(*) FROM time_entries").await, 0);
+    // Back home it is still there, and it can be used.
+    admin.post("/org/switch", &[("org", "1")]).await;
+    assert_eq!(admin.get(&map_url).await.status, StatusCode::OK);
+    let res = admin.post(&map_url, &form).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+}
+
+#[tokio::test]
+async fn an_import_report_is_not_found_in_another_org() {
+    let app = app().await;
+    let alice = add_user(&app, "alice@example.com", "editor").await;
+    let mut admin = Web::new(&app, "admin", "admin").await;
+    let second = add_org(&app, "Andre").await;
+    let res = admin.send(multipart(&Export::standard().zip(), true)).await;
+    let map_url = res.header("location").to_string();
+    let alice_field = format!("m-{}", member(1));
+    let bob_field = format!("m-{}", member(2));
+    let value = alice.to_string();
+    let form = [
+        (alice_field.as_str(), value.as_str()),
+        (bob_field.as_str(), ""),
+    ];
+    admin.post(&map_url, &form).await;
+    let res = admin.post(&format!("{map_url}/apply"), &form).await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    let report_url = res.header("location").to_string();
+    assert_eq!(admin.get(&report_url).await.status, StatusCode::OK);
+    // The runs of the first organisation are not listed in, or reachable
+    // from, the second.
+    admin
+        .post("/org/switch", &[("org", &second.to_string())])
+        .await;
+    assert_eq!(admin.get(&report_url).await.status, StatusCode::NOT_FOUND);
+    let page = admin.get("/settings/import").await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    assert!(!page.body.contains(&report_url), "{}", page.body);
+}
+
+#[tokio::test]
+async fn an_org_admin_who_is_an_editor_imports_into_their_own_org() {
+    let app = app().await;
+    let mut admin = Web::new(&app, "admin", "admin").await;
+    let mut bob = Web::new(&app, "bob", "editor").await;
+    let (a, b) = (
+        app.count("SELECT id FROM users WHERE username = 'admin'")
+            .await,
+        app.count("SELECT id FROM users WHERE username = 'bob'")
+            .await,
+    );
+    let second = add_org(&app, "Andre").await;
+    put_in_org(&app, b, second, true).await;
+    assert_eq!(bob.get("/settings/import").await.status, StatusCode::OK);
+    let res = bob.send(multipart(&Export::standard().zip(), true)).await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    let map_url = res.header("location").to_string();
+    let page = bob.get(&map_url).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    // Only the organisation's own people can be linked.
+    let alice_field = format!("m-{}", member(1));
+    let own = b.to_string();
+    let res = bob
+        .post(&map_url, &[(alice_field.as_str(), own.as_str())])
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    let other = a.to_string();
+    let res = bob
+        .post(&map_url, &[(alice_field.as_str(), other.as_str())])
+        .await;
+    assert_eq!(res.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", res.body);
+    // Nobody else's upload is bob's: the administrator cannot open it.
+    assert_eq!(admin.get(&map_url).await.status, StatusCode::SEE_OTHER);
 }

@@ -238,9 +238,12 @@ pub const PEOPLE_TAB: SettingsTab = SettingsTab::USERS;
 /// the person's own settings, and for administrators the organisation's.
 ///
 /// An entry for administrators must be a settings tab with
-/// [`TabAccess::Admins`](vole_kit::page::TabAccess::Admins): the kit shows a
-/// plain navigation entry to everybody and hides a tab from a user who may not
-/// see it. The menu hides; each page still checks the role itself.
+/// [`TabAccess::Admins`](vole_kit::page::TabAccess::Admins), and one for the
+/// administrators of an organisation with
+/// [`TabAccess::Editors`](vole_kit::page::TabAccess::Editors) (they can be
+/// editors): the kit shows a plain navigation entry to everybody and hides a
+/// tab from a user who may not see it. The menu hides; each page still checks
+/// the role itself.
 pub static SIDEBAR: Sidebar = Sidebar {
     switcher: None,
     sections: &[

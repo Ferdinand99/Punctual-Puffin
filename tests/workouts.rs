@@ -18,7 +18,7 @@ use punctual_puffin::clock::ManualClock;
 use punctual_puffin::db::{ReviewReason, Source, Status};
 use punctual_puffin::entries::{self, Entry, EntryInput};
 use punctual_puffin::hooks::keys::{self, HookKind};
-use punctual_puffin::org::{self, ORG_ID};
+use punctual_puffin::org::{self, DEFAULT_ORG_ID as ORG_ID};
 use punctual_puffin::workouts::{self, types};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};

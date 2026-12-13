@@ -1,7 +1,10 @@
-//! The organisation's settings (`/settings/org`, administrators): its name,
-//! time zone, public holiday calendar, whether administrators see everyone's
-//! time and how long a forgotten timer runs; and each person's weekly target
-//! and vacation days (`/settings/org/people/{id}`).
+//! The organisation's settings (`/settings/org`, administrators of the
+//! organisation): its name, public holiday calendar, whether administrators
+//! see everyone's time and how long a forgotten timer runs; and each person's
+//! weekly target and vacation days (`/settings/org/people/{id}`). The time
+//! zone is the instance's (Settings, General). The page works in the
+//! organisation of the request ([`OrgScope`]): the viewer's own, or the one
+//! an instance administrator switched to.
 
 use askama::Template;
 use axum::body::Bytes;
@@ -24,16 +27,18 @@ use crate::Puffin;
 use crate::audit::{Actor, Subject, record_at};
 use crate::db::write;
 use crate::me::{self, MeError};
-use crate::org::{self, DEFAULT_VACATION_DAYS, ORG_ID, Org};
+use crate::org::{self, DEFAULT_VACATION_DAYS, Org};
 use crate::period::{self, HolidayCalendar};
+use crate::scope::OrgScope;
 
-/// The settings tab "Organisation" (administrators).
+/// The settings tab "Organisation". Editors see it; the page itself is for
+/// the administrators of the organisation and refuses everyone else.
 pub const TAB: SettingsTab = SettingsTab {
     id: "org",
     href: "/settings/org",
     label: "org.title",
     icon: "globe",
-    access: TabAccess::Admins,
+    access: TabAccess::Editors,
 };
 
 /// The longest organisation name, in characters.
@@ -53,7 +58,6 @@ pub fn router() -> Router<Core> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrgInput {
     pub name: String,
-    pub timezone: String,
     pub admin_sees_all: bool,
     pub max_timer_hours: i64,
     pub holiday_calendar: HolidayCalendar,
@@ -64,8 +68,6 @@ pub struct OrgInput {
 pub enum OrgError {
     /// Empty, or longer than [`MAX_NAME_CHARS`].
     Name,
-    /// Not an IANA time zone.
-    Timezone,
     /// Not 1 to 24 hours.
     MaxTimerHours,
 }
@@ -74,7 +76,6 @@ impl OrgError {
     fn key(&self) -> &'static str {
         match self {
             OrgError::Name => "org.err_name",
-            OrgError::Timezone => "org.err_timezone",
             OrgError::MaxTimerHours => "org.err_max_hours",
         }
     }
@@ -83,36 +84,32 @@ impl OrgError {
 fn org_snapshot(o: &Org) -> Value {
     json!({
         "name": o.name,
-        "timezone": o.timezone,
         "admin_sees_all": o.admin_sees_all,
         "max_timer_hours": o.max_timer_hours,
         "holiday_calendar": o.holiday_calendar.as_str(),
     })
 }
 
-/// Saves the organisation's settings, checked, with an audit row (subject:
-/// the organisation). Saving what is there writes nothing.
+/// Saves the settings of organisation `org_id`, checked, with an audit row
+/// (subject: the organisation). Saving what is there writes nothing.
 pub fn save_org(
     conn: &Connection,
     now: Timestamp,
     actor: Actor,
+    org_id: i64,
     input: &OrgInput,
 ) -> Result<(), SaveError> {
     let name = input.name.trim().to_string();
     if name.is_empty() || name.chars().count() > MAX_NAME_CHARS {
         return Err(SaveError::Invalid(OrgError::Name));
     }
-    if !vole_kit::tz::valid_timezone(&input.timezone) {
-        return Err(SaveError::Invalid(OrgError::Timezone));
-    }
     if !(1..=24).contains(&input.max_timer_hours) {
         return Err(SaveError::Invalid(OrgError::MaxTimerHours));
     }
     write(conn, || {
-        let before = org::org(conn, org::ORG_ID)?;
+        let before = org::org(conn, org_id)?;
         let after = Org {
             name,
-            timezone: input.timezone.clone(),
             admin_sees_all: input.admin_sees_all,
             max_timer_hours: input.max_timer_hours,
             holiday_calendar: input.holiday_calendar,
@@ -158,8 +155,6 @@ impl From<rusqlite::Error> for SaveError {
 pub struct OrgForm {
     pub name: String,
     pub name_error: String,
-    pub timezone: String,
-    pub timezone_error: String,
     pub admin_sees_all: bool,
     pub max_timer_hours: String,
     pub max_hours_error: String,
@@ -172,8 +167,6 @@ impl OrgForm {
         OrgForm {
             name: o.name.clone(),
             name_error: String::new(),
-            timezone: o.timezone.clone(),
-            timezone_error: String::new(),
             admin_sees_all: o.admin_sees_all,
             max_timer_hours: o.max_timer_hours.to_string(),
             max_hours_error: String::new(),
@@ -205,7 +198,6 @@ pub struct PersonRow {
 struct OrgPage {
     ctx: PageCtx,
     form: OrgForm,
-    timezones: Vec<Choice>,
     calendars: Vec<Choice>,
     people: Vec<PersonRow>,
     year: i16,
@@ -222,26 +214,6 @@ fn truthy(v: &str) -> bool {
     matches!(v.trim(), "true" | "on" | "1" | "yes")
 }
 
-async fn load_org(core: &Core) -> ApiResult<Org> {
-    core.with_conn(|c| org::org(c, org::ORG_ID)).await
-}
-
-/// The organisation, for an administrator who is a member of it; anyone
-/// else is refused (a kit administrator whose member row is in another
-/// organisation gets "not found", as on the time pages).
-async fn org_for_admin(core: &Core, user: &CurrentUser) -> ApiResult<Org> {
-    user.require_admin()?;
-    let org = load_org(core).await?;
-    let id = user.id;
-    let member_org = core
-        .with_conn(move |c| Ok(org::ensure_member(c, id)?.org_id))
-        .await?;
-    if member_org != org.id {
-        return Err(ApiError::NotFound);
-    }
-    Ok(org)
-}
-
 fn today_in(org: &Org, now: Timestamp) -> civil::Date {
     period::local_date(now, &period::tz_of(org))
 }
@@ -250,6 +222,7 @@ async fn render_org(
     core: &Core,
     user: &CurrentUser,
     jar: &SignedCookieJar,
+    org_id: i64,
     today: civil::Date,
     form: OrgForm,
 ) -> ApiResult<(SignedCookieJar, HtmlTemplate<OrgPage>)> {
@@ -258,12 +231,25 @@ async fn render_org(
         .with_conn(move |c| {
             let mut rows = Vec::new();
             org::ensure_members(c)?;
-            for m in org::members(c, ORG_ID)? {
+            for m in org::members(c, org_id)? {
                 let target = org::target_plan(c, m.user_id)?.at(today);
+                // The instance administrator role, told apart from an
+                // administrator of this organisation only.
+                let instance_admin: bool = c.query_row(
+                    "SELECT role = 'admin' FROM users WHERE id = ?1",
+                    [m.user_id],
+                    |r| r.get(0),
+                )?;
                 rows.push((
                     m.user_id,
                     m.display_name,
-                    m.is_admin,
+                    if instance_admin {
+                        Some(false)
+                    } else if m.is_admin {
+                        Some(true)
+                    } else {
+                        None
+                    },
                     target,
                     org::vacation_days(c, m.user_id, year)?,
                 ));
@@ -272,28 +258,16 @@ async fn render_org(
         })
         .await?
         .into_iter()
-        .map(|(id, name, is_admin, target, days)| PersonRow {
+        .map(|(id, name, admin, target, days)| PersonRow {
             href: format!("/settings/org/people/{id}"),
             name,
-            role: if is_admin {
-                i18n::t("role.admin").to_string()
-            } else {
-                String::new()
+            role: match admin {
+                Some(false) => i18n::t("role.admin").to_string(),
+                Some(true) => i18n::t("org.role_org_admin").to_string(),
+                None => String::new(),
             },
             target: target.map(me::fmt_weekly_target).unwrap_or_default(),
             vacation_days: days,
-        })
-        .collect();
-    let mut zones = vole_kit::tz::timezones();
-    if !zones.contains(&form.timezone) {
-        zones.push(form.timezone.clone());
-    }
-    let timezones = zones
-        .into_iter()
-        .map(|z| Choice {
-            selected: z == form.timezone,
-            label: z.clone(),
-            value: z,
         })
         .collect();
     let calendars = [
@@ -321,7 +295,6 @@ async fn render_org(
         HtmlTemplate(OrgPage {
             ctx,
             form,
-            timezones,
             calendars,
             people,
             year,
@@ -333,11 +306,20 @@ async fn org_page(
     State(core): State<Core>,
     Extension(puffin): Extension<Puffin>,
     user: CurrentUser,
+    scope: OrgScope,
     jar: SignedCookieJar,
 ) -> ApiResult<impl IntoResponse> {
-    let org = org_for_admin(&core, &user).await?;
-    let today = today_in(&org, puffin.clock.now());
-    render_org(&core, &user, &jar, today, OrgForm::of(&org)).await
+    scope.require_org_admin()?;
+    let today = today_in(&scope.org, puffin.clock.now());
+    render_org(
+        &core,
+        &user,
+        &jar,
+        scope.id(),
+        today,
+        OrgForm::of(&scope.org),
+    )
+    .await
 }
 
 /// The form on top of the stored settings; a field left out keeps its value.
@@ -347,9 +329,6 @@ fn read_org_form(body: &[u8], stored: &Org) -> (OrgForm, Result<OrgInput, ()>) {
     let mut ok = true;
     if let Some(name) = form_value(body, "name") {
         form.name = name.trim().to_string();
-    }
-    if let Some(tz) = form_value(body, "timezone") {
-        form.timezone = tz.trim().to_string();
     }
     if let Some(v) = form_value(body, "admin_sees_all") {
         form.admin_sees_all = truthy(&v);
@@ -372,7 +351,6 @@ fn read_org_form(body: &[u8], stored: &Org) -> (OrgForm, Result<OrgInput, ()>) {
     form.holiday_calendar = calendar.as_str().to_string();
     let input = OrgInput {
         name: form.name.clone(),
-        timezone: form.timezone.clone(),
         admin_sees_all: form.admin_sees_all,
         max_timer_hours: max_hours,
         holiday_calendar: calendar,
@@ -384,20 +362,23 @@ async fn org_submit(
     State(core): State<Core>,
     Extension(puffin): Extension<Puffin>,
     user: CurrentUser,
+    scope: OrgScope,
     jar: SignedCookieJar,
     body: Bytes,
 ) -> ApiResult<Response> {
-    let org = org_for_admin(&core, &user).await?;
+    scope.require_org_admin()?;
+    crate::access::require_write(&user)?;
+    let (org, org_id) = (&scope.org, scope.id());
     let now = puffin.clock.now();
-    let (mut form, input) = read_org_form(&body, &org);
+    let (mut form, input) = read_org_form(&body, org);
     let Ok(input) = input else {
         // A picker value that is not one.
-        let page = render_org(&core, &user, &jar, today_in(&org, now), form).await?;
+        let page = render_org(&core, &user, &jar, org_id, today_in(org, now), form).await?;
         return Ok((StatusCode::UNPROCESSABLE_ENTITY, page).into_response());
     };
     let actor = Actor::User(user.id);
     let saved = core
-        .with_conn(move |c| Ok(save_org(c, now, actor, &input)))
+        .with_conn(move |c| Ok(save_org(c, now, actor, org_id, &input)))
         .await?;
     match saved {
         Ok(()) => {
@@ -408,10 +389,9 @@ async fn org_submit(
             let text = i18n::t(e.key()).to_string();
             match e {
                 OrgError::Name => form.name_error = text,
-                OrgError::Timezone => form.timezone_error = text,
                 OrgError::MaxTimerHours => form.max_hours_error = text,
             }
-            let page = render_org(&core, &user, &jar, today_in(&org, now), form).await?;
+            let page = render_org(&core, &user, &jar, org_id, today_in(org, now), form).await?;
             Ok((StatusCode::UNPROCESSABLE_ENTITY, page).into_response())
         }
         Err(SaveError::Db(e)) => Err(ApiError::internal(e)),
@@ -442,8 +422,9 @@ struct PersonPage {
     year: i16,
 }
 
-/// The name of person `id` in the organisation, if there is one.
-fn person_name(conn: &Connection, id: i64) -> rusqlite::Result<Option<String>> {
+/// The name of person `id` when they are a member of organisation `org_id`;
+/// `None` for anyone else, also for a person who does not exist.
+fn person_name(conn: &Connection, org_id: i64, id: i64) -> rusqlite::Result<Option<String>> {
     let exists: Option<i64> = conn
         .query_row("SELECT id FROM users WHERE id = ?1", params![id], |r| {
             r.get(0)
@@ -453,7 +434,7 @@ fn person_name(conn: &Connection, id: i64) -> rusqlite::Result<Option<String>> {
         return Ok(None);
     }
     let member = org::ensure_member(conn, id)?;
-    Ok((member.org_id == ORG_ID).then_some(member.display_name))
+    Ok((member.org_id == org_id).then_some(member.display_name))
 }
 
 async fn render_person(
@@ -484,12 +465,13 @@ async fn render_person(
 /// such person.
 async fn load_person(
     core: &Core,
+    org_id: i64,
     id: i64,
     today: civil::Date,
 ) -> ApiResult<(String, me::MySettings)> {
     core.with_conn(move |c| {
-        Ok(match person_name(c, id)? {
-            Some(name) => Some((name, me::load(c, ORG_ID, id, today)?)),
+        Ok(match person_name(c, org_id, id)? {
+            Some(name) => Some((name, me::load(c, org_id, id, today)?)),
             None => None,
         })
     })
@@ -513,12 +495,13 @@ async fn person_page(
     State(core): State<Core>,
     Extension(puffin): Extension<Puffin>,
     user: CurrentUser,
+    scope: OrgScope,
     jar: SignedCookieJar,
     Path(id): Path<i64>,
 ) -> ApiResult<impl IntoResponse> {
-    let org = org_for_admin(&core, &user).await?;
-    let today = today_in(&org, puffin.clock.now());
-    let (name, stored) = load_person(&core, id, today).await?;
+    scope.require_org_admin()?;
+    let today = today_in(&scope.org, puffin.clock.now());
+    let (name, stored) = load_person(&core, scope.id(), id, today).await?;
     render_person(&core, &user, &jar, id, name, today, person_form(&stored)).await
 }
 
@@ -529,14 +512,17 @@ async fn person_submit(
     State(core): State<Core>,
     Extension(puffin): Extension<Puffin>,
     user: CurrentUser,
+    scope: OrgScope,
     jar: SignedCookieJar,
     Path(id): Path<i64>,
     body: Bytes,
 ) -> ApiResult<Response> {
-    let org = org_for_admin(&core, &user).await?;
+    scope.require_org_admin()?;
+    crate::access::require_write(&user)?;
+    let org_id = scope.id();
     let now = puffin.clock.now();
-    let today = today_in(&org, now);
-    let (name, stored) = load_person(&core, id, today).await?;
+    let today = today_in(&scope.org, now);
+    let (name, stored) = load_person(&core, org_id, id, today).await?;
     let mut form = person_form(&stored);
     let mut wanted = stored.clone();
     let mut ok = true;
@@ -566,7 +552,7 @@ async fn person_submit(
         let saved = core
             .with_conn(move |c| {
                 Ok(me::save_target_and_days(
-                    c, now, actor, ORG_ID, id, today, target, days,
+                    c, now, actor, org_id, id, today, target, days,
                 ))
             })
             .await?;

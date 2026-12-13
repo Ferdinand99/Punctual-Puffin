@@ -9,7 +9,7 @@ use axum::http::StatusCode;
 use common::{App, Web, add_user};
 use punctual_puffin::audit::{Actor, Subject, for_subject};
 use punctual_puffin::clock::ManualClock;
-use punctual_puffin::org::ORG_ID;
+use punctual_puffin::org::DEFAULT_ORG_ID as ORG_ID;
 use punctual_puffin::projects::{
     self, Project, ProjectError, ProjectInput, get, insert, list, pin, pinned, set_archived, update,
 };

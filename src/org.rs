@@ -11,10 +11,6 @@ use crate::period::{HolidayCalendar, TargetPlan};
 /// The id of the first organisation: the one a new member goes to.
 pub const DEFAULT_ORG_ID: i64 = 1;
 
-/// The id the code used while there was one organisation. Callers move to
-/// the organisation of the request one by one; this goes when the last has.
-pub const ORG_ID: i64 = DEFAULT_ORG_ID;
-
 /// The time zone when none is set.
 pub const DEFAULT_TIMEZONE: &str = "Europe/Oslo";
 
