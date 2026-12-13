@@ -5,7 +5,10 @@ entries. The import can be repeated: the same export imported twice changes noth
 new and updates what changed in solidtime. So you can keep using solidtime for a while and import again before you
 switch.
 
-Only administrators can import.
+Only administrators can import: the instance administrator and the administrator of an organisation. The import goes
+to the organisation the request works in. An organisation administrator can link people to themselves only, unless
+the organisation lets administrators see everyone's time (Settings → Organisation); the instance administrator can
+always link anyone.
 
 ## 1. Make the people first
 
@@ -47,7 +50,7 @@ done, you get a report, and **Settings → Import** keeps a list of earlier impo
   colour becomes the nearest Puffin colour.
 - **Time entries** keep their description, start and end, project, task, tags, and whether they are billable with
   their rate. They are marked as imported. solidtime and Puffin both store times in UTC; the pages show them in the
-  organisation's time zone.
+  instance's time zone (Settings → General).
 - **What you did in Puffin wins.** An imported entry that someone changed in Puffin since (any change, an approval
   or added breaks included) is left as it is. One that was deleted in Puffin is never brought back. Clients,
   projects, tasks and tags that already exist are never renamed or changed, and one that was imported and later

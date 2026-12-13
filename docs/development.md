@@ -37,7 +37,7 @@ templates/, static/, locales/ (en, nb), assets/fonts/ (Noto Sans for the PDF fil
 tests/                # in-process app tests, one file per area, with tests/common
 ```
 
-All times are stored in UTC as `YYYY-MM-DDTHH:MM:SSZ`. The organisation's time zone (Europe/Oslo by default) is used
+All times are stored in UTC as `YYYY-MM-DDTHH:MM:SSZ`. The instance's time zone (Settings → General, Europe/Oslo by default) is used
 only for showing them, for where days and weeks begin, and for midnight.
 
 ## Build and test

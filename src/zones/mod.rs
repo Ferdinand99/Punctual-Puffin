@@ -506,7 +506,7 @@ pub fn get_by_public_id(
     .transpose()
 }
 
-/// The rules of `zone` in the organisation's time zone `tz`.
+/// The rules of `zone` in the instance's time zone `tz`.
 pub fn rules(zone: &Zone, tz: TimeZone) -> Rules {
     Rules {
         enter_delay: SignedDuration::from_secs(zone.enter_delay_s),

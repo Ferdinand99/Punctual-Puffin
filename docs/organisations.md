@@ -25,8 +25,8 @@ organisation answers "not found", as if it did not exist.
   its administrator in the move, see [Move to own organisation](#move-to-own-organisation)). They see and change the
   people, the settings and the import of their own organisation, and nothing of the others. There is no page yet for
   making someone else an administrator of an organisation.
-- Everyone else does not see **Organisation**, **Import** or the **Manage** heading in the side menu. The pages
-  refuse them as well.
+- Everyone else does not get **Organisation** or **Import**: the page script hides the two tabs and the **Manage**
+  heading in the side menu, and the pages themselves answer 403 (forbidden) whether or not the script has run.
 
 New users are put in the first organisation. Moving someone to an organisation of their own is a separate step, see
 [Move to own organisation](#move-to-own-organisation).

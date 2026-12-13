@@ -147,7 +147,7 @@ workout webhook is ready for other senders.
   person can delete their own data in the app (an administrator can too), with no soft delete and no undo.
 - Passkeys, same-origin checks and rate limits on sign-in come from the Hedgerow kit. Webhook keys are rate limited and
   stored as hashes.
-- Everything is on your own server. All times are stored in UTC; the organisation's time zone (Europe/Oslo by default)
+- Everything is on your own server. All times are stored in UTC; the instance's time zone (Settings → General, Europe/Oslo by default)
   decides how they are shown and where the days and weeks begin, daylight saving time included.
 
 The full list of what is stored and for how long is in [docs/privacy.md](docs/privacy.md), and on the privacy page in

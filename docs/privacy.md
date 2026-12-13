@@ -39,7 +39,7 @@ Changes you made to other people's time or to shared projects stay in their hist
 
 ## The nightly clean-up
 
-Once a night, at 03:00 in the organisation's time zone (or as soon as Puffin runs after that time), Puffin removes:
+Once a night, at 03:00 in the instance's time zone (Settings → General) (or as soon as Puffin runs after that time), Puffin removes:
 
 - zone events, and the notes about stays, older than 90 days;
 - export log rows older than 730 days;
