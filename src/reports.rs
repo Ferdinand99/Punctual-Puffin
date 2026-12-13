@@ -38,8 +38,9 @@ use crate::access::{self, Want};
 use crate::audit::{Actor, Subject, record_at};
 use crate::db::{Status, ts, write};
 use crate::entries::{self, EntryView};
-use crate::org::{self, Org};
+use crate::org;
 use crate::period::{self, IsoWeek};
+use crate::scope::OrgScope;
 use crate::timesheet::csv::{self, Dialect};
 use crate::timesheet::{self, PeriodError, check_period, docx, pdf};
 
@@ -236,7 +237,7 @@ fn name_of(
 /// organisation, is "not found".
 fn people(
     conn: &Connection,
-    org: &Org,
+    scope: &OrgScope,
     viewer: &CurrentUser,
     user_ids: &[i64],
 ) -> Result<Vec<(i64, String)>, ApiError> {
@@ -246,7 +247,7 @@ fn people(
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for &id in user_ids {
-        access::check(conn, viewer, org, id, Want::View)?;
+        access::check(conn, viewer, scope, id, Want::View)?;
         let exists: Option<i64> = conn
             .query_row("SELECT id FROM users WHERE id = ?1", params![id], |r| {
                 r.get(0)
@@ -257,7 +258,7 @@ fn people(
             return Err(ApiError::NotFound);
         }
         let member = org::ensure_member(conn, id).map_err(ApiError::internal)?;
-        if member.org_id != org.id {
+        if member.org_id != scope.id() {
             return Err(ApiError::NotFound);
         }
         if seen.insert(id) {
@@ -309,7 +310,7 @@ fn made_text(lang: Lang, z: &ZonedDateTime) -> String {
 /// `access::check` allows; see [`people`].
 pub fn build(
     conn: &Connection,
-    org: &Org,
+    scope: &OrgScope,
     viewer: &CurrentUser,
     q: &Query,
     now: Timestamp,
@@ -324,7 +325,8 @@ pub fn build(
             },
         ))
     })?;
-    let who = people(conn, org, viewer, &q.user_ids)?;
+    let who = people(conn, scope, viewer, &q.user_ids)?;
+    let org = &scope.org;
     let internal = ApiError::internal;
     let tz = period::tz_of(org);
     let (start, _) = period::day_bounds(q.from, &tz);
@@ -704,6 +706,12 @@ pub fn log_export(
     needs_review: usize,
     extra: serde_json::Value,
 ) -> rusqlite::Result<()> {
+    // The file is about a person of the organisation it is filed under.
+    if let Some(p) = person
+        && !org::is_member_of(conn, p, org_id)?
+    {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
     write(conn, || {
         conn.execute(
             "INSERT INTO exports (org_id, subject_user_id, requested_by, kind, format,
@@ -855,22 +863,24 @@ fn file_message(key: &'static str) -> &'static str {
 }
 
 /// The ids of the people asked for. `All` is everyone in the organisation
-/// for a viewer who sees others, and "not found" for anyone else.
+/// for a viewer who sees others, and "not found" for anyone else. A viewer
+/// in an organisation that is not their own is not a person there, so `Me`
+/// means everyone, as `All` does.
 fn user_ids(
     conn: &Connection,
     viewer: &CurrentUser,
-    org: &Org,
+    scope: &OrgScope,
     who: &Who,
 ) -> Result<Vec<i64>, ApiError> {
     match who {
-        Who::Me => Ok(vec![viewer.id]),
+        Who::Me if !scope.foreign => Ok(vec![viewer.id]),
         Who::One(id) => Ok(vec![*id]),
-        Who::All => {
-            if !access::sees_others(conn, viewer, org).map_err(ApiError::internal)? {
+        Who::Me | Who::All => {
+            if !access::sees_others(scope) {
                 return Err(ApiError::NotFound);
             }
             org::ensure_members(conn).map_err(ApiError::internal)?;
-            Ok(org::members(conn, org.id)
+            Ok(org::members(conn, scope.id())
                 .map_err(ApiError::internal)?
                 .into_iter()
                 .map(|m| m.user_id)
@@ -987,13 +997,13 @@ async fn page(
     State(core): State<Core>,
     Extension(puffin): Extension<Puffin>,
     user: CurrentUser,
+    scope: OrgScope,
     jar: SignedCookieJar,
     uri: Uri,
 ) -> ApiResult<impl IntoResponse> {
     let now = puffin.clock.now();
     let lang = i18n::current();
-    let org = core.with_conn(|c| org::org(c, org::ORG_ID)).await?;
-    let today = period::local_date(now, &period::tz_of(&org));
+    let today = period::local_date(now, &period::tz_of(&scope.org));
     let (asked, error) = match asked(&uri, today) {
         Ok(a) => (a, String::new()),
         Err(key) => {
@@ -1015,12 +1025,18 @@ async fn page(
             )
         }
     };
-    let (viewer, org2) = (user.clone(), org.clone());
-    let a = asked;
+    let (viewer, scope2) = (user.clone(), scope.clone());
+    let mut a = asked;
+    // An administrator in an organisation not their own is not one of its
+    // people: the default is everyone there.
+    if scope.foreign && matches!(a.who, Who::Me) {
+        a.who = Who::All;
+    }
     let query = query_string(&a);
     let (report, people, projects, clients, tags) = core
         .with_conn(move |c| {
-            let ids = match user_ids(c, &viewer, &org2, &a.who) {
+            let org2 = &scope2.org;
+            let ids = match user_ids(c, &viewer, &scope2, &a.who) {
                 Ok(ids) => ids,
                 Err(e) => return Ok(Err(e)),
             };
@@ -1031,19 +1047,21 @@ async fn page(
                 group_by: a.group_by,
                 filter: a.filter,
             };
-            let report = match build(c, &org2, &viewer, &q, now, lang) {
+            let report = match build(c, &scope2, &viewer, &q, now, lang) {
                 Ok(r) => r,
                 Err(e) => return Ok(Err(e)),
             };
-            let sees = access::sees_others(c, &viewer, &org2)?;
+            let sees = access::sees_others(&scope2);
             let mut people = Vec::new();
             if sees {
                 org::ensure_members(c)?;
-                people.push(Choice {
-                    value: String::new(),
-                    label: i18n::t("reports.person_me").to_string(),
-                    selected: matches!(a.who, Who::Me),
-                });
+                if !scope2.foreign {
+                    people.push(Choice {
+                        value: String::new(),
+                        label: i18n::t("reports.person_me").to_string(),
+                        selected: matches!(a.who, Who::Me),
+                    });
+                }
                 for m in org::members(c, org2.id)? {
                     if m.user_id == viewer.id {
                         continue;
@@ -1148,6 +1166,7 @@ async fn download(
     State(core): State<Core>,
     Extension(puffin): Extension<Puffin>,
     user: CurrentUser,
+    scope: OrgScope,
     jar: SignedCookieJar,
     method: Method,
     uri: Uri,
@@ -1155,20 +1174,24 @@ async fn download(
     let format = Format::of_path(uri.path()).ok_or(ApiError::NotFound)?;
     let now = puffin.clock.now();
     let lang = i18n::current();
-    let org = core.with_conn(|c| org::org(c, org::ORG_ID)).await?;
-    let today = period::local_date(now, &period::tz_of(&org));
-    let a = asked(&uri, today).map_err(|key| {
+    let today = period::local_date(now, &period::tz_of(&scope.org));
+    let mut a = asked(&uri, today).map_err(|key| {
         if key == "reports.err_person" {
             ApiError::NotFound
         } else {
             ApiError::bad_request(i18n::t(file_message(key)))
         }
     })?;
+    // As on the page: in an organisation that is not their own, an
+    // administrator's default is everyone there.
+    if scope.foreign && matches!(a.who, Who::Me) {
+        a.who = Who::All;
+    }
     let query = query_string(&a);
-    let (viewer, org2) = (user.clone(), org.clone());
+    let (viewer, scope2) = (user.clone(), scope.clone());
     let (report, ids) = core
         .with_conn(move |c| {
-            let ids = match user_ids(c, &viewer, &org2, &a.who) {
+            let ids = match user_ids(c, &viewer, &scope2, &a.who) {
                 Ok(ids) => ids,
                 Err(e) => return Ok(Err(e)),
             };
@@ -1179,7 +1202,7 @@ async fn download(
                 group_by: a.group_by,
                 filter: a.filter,
             };
-            Ok(build(c, &org2, &viewer, &q, now, lang).map(|r| (r, ids)))
+            Ok(build(c, &scope2, &viewer, &q, now, lang).map(|r| (r, ids)))
         })
         .await??;
 
@@ -1220,7 +1243,7 @@ async fn download(
     let name = file_name(&report, single, format);
     if method != Method::HEAD {
         let person = single.then(|| ids[0]);
-        let (viewer, org_id) = (user.id, org.id);
+        let (viewer, org_id) = (user.id, scope.id());
         let period = (report.from, report.to);
         let needs_review = report.needs_review;
         let extra = json!({

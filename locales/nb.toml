@@ -537,6 +537,8 @@ editing = "Dette hører til {name}. Det du endrer, blir {name} bedt om å godkje
 
 [org]
 title = "Organisasjon"
+switch = "Bytt organisasjon"
+current = "Gjeldende organisasjon"
 sub = "Organisasjonens navn, tidssone og helligdager, og hva administratorer ser."
 saved = "Organisasjonen er lagret."
 name = "Navn"

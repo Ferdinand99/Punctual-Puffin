@@ -28,6 +28,7 @@ pub mod product;
 pub mod projects;
 pub mod reports;
 pub mod review;
+pub mod scope;
 pub mod server;
 pub mod shell;
 pub mod summary;
@@ -156,6 +157,7 @@ pub fn router(puffin: Puffin) -> Router {
         .merge(reports::router())
         .merge(admin::router())
         .merge(privacy::router())
+        .merge(scope::router())
         .merge(zones::pages::router())
         .merge(hooks::router())
         .merge(workouts::pages::router())

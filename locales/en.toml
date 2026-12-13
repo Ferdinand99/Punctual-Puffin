@@ -537,6 +537,8 @@ editing = "This belongs to {name}. What you change, {name} is asked to approve."
 
 [org]
 title = "Organisation"
+switch = "Switch organisation"
+current = "Current organisation"
 sub = "The organisation’s name, time zone and public holidays, and what administrators see."
 saved = "The organisation is saved."
 name = "Name"

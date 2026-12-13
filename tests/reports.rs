@@ -23,6 +23,7 @@ use punctual_puffin::org::{self, ORG_ID};
 use punctual_puffin::period;
 use punctual_puffin::projects::{self, ProjectInput};
 use punctual_puffin::reports::{self, Filter, GroupBy, Query, Report};
+use punctual_puffin::scope;
 use punctual_puffin::summary::{self, AbsenceKind};
 use punctual_puffin::timesheet::csv::{Dialect, TIMESHEET_COLUMNS, report_csv, timesheet_csv};
 use punctual_puffin::timesheet::pdf::{self, DocInfo, LineKind, PdfLine};
@@ -236,8 +237,8 @@ async fn report(
     app.puffin
         .core
         .with_conn(move |c| {
-            let o = org::org(c, ORG_ID)?;
-            Ok(reports::build(c, &o, &viewer, &q, t0(), lang))
+            let scope = scope::resolve(c, &viewer, None)?;
+            Ok(reports::build(c, &scope, &viewer, &q, t0(), lang))
         })
         .await
         .unwrap()

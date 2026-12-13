@@ -1215,7 +1215,7 @@ async fn an_admin_never_reaches_another_organisations_people() {
 }
 
 /// Probe p06: a kit administrator who is a member of another organisation is
-/// no administrator of this one.
+/// no administrator of this one (and sees only the people of his own).
 #[tokio::test]
 async fn an_admin_of_another_organisation_does_not_see_this_ones_people() {
     let app = app().await;
@@ -1249,8 +1249,11 @@ async fn an_admin_of_another_organisation_does_not_see_this_ones_people() {
         .post(&format!("/entries/{id}"), &edit_form("09:00"))
         .await;
     assert_eq!(res.status, StatusCode::NOT_FOUND);
+    // He administers his own organisation now: the picker is there, and
+    // names only the people of that one.
     let page = dave.get("/entries").await;
-    assert!(!page.body.contains(r#"name="user""#), "{}", page.body);
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    assert!(!page.body.contains("bob"), "{}", page.body);
 }
 
 /// Probe p09: an admin who saves unchanged data marks nothing, also after an
