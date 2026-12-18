@@ -38,7 +38,7 @@ flate2 = "1.1.11"
 jiff = "1.1.1"
 # The PDF timesheet and reports: a small PDF writer, and the embedded Noto
 # Sans fonts read (cmap, advances) and cut down to the glyphs a file uses.
-pdf-writer = "0.15.0"
+pdf-writer = "0.16.0"
 subsetter = { version = "0.2.6", default-features = false }
 skrifa = { version = "0.50.0", default-features = false, features = ["std"] }
 # Random public ids for zones (already in the tree through vole-kit).
